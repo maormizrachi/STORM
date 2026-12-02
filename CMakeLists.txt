@@ -365,6 +365,10 @@ if(BUILD_TESTING)
     add_test(NAME storm_polarized_thomson_kernel_test COMMAND storm_polarized_thomson_kernel_test)
   endif()
 
+  add_executable(storm_postprocess_weight_split_test tests/postprocess_weight_split_test.cpp)
+  target_link_libraries(storm_postprocess_weight_split_test PRIVATE storm)
+  add_test(NAME storm_postprocess_weight_split_test COMMAND storm_postprocess_weight_split_test)
+
   add_executable(storm_ddmc_interface_test tests/ddmc_interface_test.cpp)
   target_link_libraries(storm_ddmc_interface_test PRIVATE storm)
   add_test(NAME storm_ddmc_interface_test COMMAND storm_ddmc_interface_test)

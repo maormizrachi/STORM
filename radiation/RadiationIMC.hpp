@@ -706,6 +706,7 @@ public:
     inline std::size_t getPostProcessSplitEvents(void) const { return this->postProcessSplitCounters_.events; }
     inline std::size_t getPostProcessSplitCopies(void) const { return this->postProcessSplitCounters_.copies; }
     inline std::size_t getPostProcessSplitCapped(void) const { return this->postProcessSplitCounters_.capped; }
+    inline std::size_t getPostProcessSplitFactorLimited(void) const { return this->postProcessSplitCounters_.factorLimited; }
     inline std::size_t getPostProcessSplitRefused(void) const { return this->postProcessSplitCounters_.refused; }
     // Steps since setPostProcessWeightSplit that a packet heavier than the
     // smallest window (maxWeight, importance 1) took without a split

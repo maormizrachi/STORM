@@ -45,15 +45,21 @@ struct GroupWindow
     double shadowMinMaxWeight = 0.0;
 };
 
+// Largest lineage split factor (Particle::splitFactor, a float) that is still
+// an exact integer.
+constexpr double kMaxSplitFactor = 16777216.0;
+
 // Since the last installation of the scalar window: split events, copies,
-// events capped at maxCopies, events the copy budget reduced or refused, and
-// steps a packet heavier than the smallest window took without a split
-// opportunity (DDMC resident or pending flux; cell without importance).
+// events capped at maxCopies, events the lineage split-factor limit reduced
+// or refused, events the copy budget reduced or refused, and steps a packet
+// heavier than the smallest window took without a split opportunity (DDMC
+// resident or pending flux; cell without importance).
 struct ScalarCounters
 {
     std::size_t events = 0;
     std::size_t copies = 0;
     std::size_t capped = 0;
+    std::size_t factorLimited = 0;
     std::size_t refused = 0;
     std::size_t skippedResident = 0;
     std::size_t skippedNoImportance = 0;
@@ -138,7 +144,7 @@ struct Inputs
 
 // One split check at the start of a step. A packet heavier than its window
 // W / I(c) becomes ceil(|w| I / W) equal packets (at most maxCopies, within
-// the copy budget): weight and initial weight divided, splitFactor multiplied,
+// the copy budget, the lineage splitFactor at most kMaxSplitFactor): weight and initial weight divided, splitFactor multiplied,
 // the extra copies appended to particlesToAdd with fresh RNG streams from
 // initRng (the original keeps its stream). DDMC residents and packets with a
 // pending DDMC flux never split. labGroup(frequency) gives the lab-frame
@@ -255,6 +261,24 @@ std::size_t apply(ParticleT &particle,
         ++counters.capped;
         capped = true;
     }
+    // splitFactor is a float: the lineage product stays an exact integer, at
+    // most 2^24. A packet whose lineage reaches it splits into fewer copies
+    // (none at the limit) and keeps the rest of its weight.
+    double const splitFactor = static_cast<double>(particle.splitFactor);
+    if(!(splitFactor >= 1.0) || !(splitFactor <= kMaxSplitFactor))
+    {
+        StormError eo("Weight-window split factor outside [1, 2^24]");
+        eo.addEntry("Split factor", splitFactor);
+        eo.addEntry("Weight", particle.weight);
+        eo.addEntry("Cell index", cell);
+        throw eo;
+    }
+    double const factorRoom = std::floor(kMaxSplitFactor / splitFactor);
+    if(static_cast<double>(copies) > factorRoom)
+    {
+        copies = static_cast<std::size_t>(factorRoom);
+        ++counters.factorLimited;
+    }
     if(copies < 2)
     {
         return 0;
@@ -276,22 +300,6 @@ std::size_t apply(ParticleT &particle,
             return 0;
         }
         copies = room + 1;
-    }
-    if(groupWindow.active)
-    {
-        // splitFactor is a float: keep the product an exact integer.
-        double const product = static_cast<double>(particle.splitFactor) * static_cast<double>(copies);
-        if(!std::isfinite(product) || product > 16777216.0)
-        {
-            StormError eo("Weight-window split factor exceeds the exact float range");
-            eo.addEntry("Split factor", particle.splitFactor);
-            eo.addEntry("Copies", copies);
-            eo.addEntry("Weight", particle.weight);
-            eo.addEntry("Window", window);
-            eo.addEntry("Group", group);
-            eo.addEntry("Cell index", cell);
-            throw eo;
-        }
     }
     double const scale = 1.0 / static_cast<double>(copies);
     particle.weight *= scale;
