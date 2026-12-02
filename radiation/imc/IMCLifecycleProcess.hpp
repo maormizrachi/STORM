@@ -1,6 +1,9 @@
 #ifndef STORM_RADIATION_IMCLIFECYCLE_PROCESS_HPP
 #define STORM_RADIATION_IMCLIFECYCLE_PROCESS_HPP
 
+#include <cmath>
+#include <limits>
+
 #include "../imc/IMCComponentBase.hpp"
 #include "../../gpu/ProfileRegion.hpp"
 
@@ -646,7 +649,7 @@ public:
         std::unordered_map<std::size_t, double> scores, double strength, double maxFactor,
         double learnedReserveFrac, double learnedMinFactor,
         double observerBudgetMultiplier, std::size_t learnedMinPhotons,
-        std::size_t learnedMaxPhotons, double scorePower)
+        std::size_t learnedMaxPhotons, double scorePower, double globalScoreSum)
     {
 
             owner_.adaptiveSourceScores_ = std::move(scores);
@@ -659,13 +662,19 @@ public:
             owner_.adaptiveSourceLearnedMaxPhotons_ = learnedMaxPhotons;
             owner_.adaptiveSourceScorePower_ =
                 (scorePower > 0.0 && std::isfinite(scorePower)) ? scorePower : 1.0;
-            owner_.adaptiveSourceScoresEnabled_ = !owner_.adaptiveSourceScores_.empty();
+            // With a global sum the map holds only this rank's cells (the
+            // caller's learned set is sharded), and a rank with no learned
+            // cell of its own still runs the learned allocation.
+            owner_.adaptiveSourceGlobalScoreSum_ = globalScoreSum;
+            owner_.adaptiveSourceScoresEnabled_ = !owner_.adaptiveSourceScores_.empty() ||
+                (std::isfinite(globalScoreSum) && globalScoreSum > 0.0);
     }
 
     void clearAdaptiveSourceCellScores()
     {
 
             owner_.adaptiveSourceScores_.clear();
+            owner_.adaptiveSourceGlobalScoreSum_ = std::numeric_limits<double>::quiet_NaN();
             owner_.adaptiveSourceScoresEnabled_ = false;
             owner_.adaptiveSourceStrength_ = 0.0;
             owner_.adaptiveSourceMaxFactor_ = 1.0;

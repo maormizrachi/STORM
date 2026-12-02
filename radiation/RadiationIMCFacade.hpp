@@ -536,12 +536,12 @@ void RadiationIMC<PointT, GridT, CellT, ExtensivesT, EOST, NumGroups, OpacityT,
     std::unordered_map<std::size_t, double> scores, double strength,
     double maxFactor, double learnedReserveFrac, double learnedMinFactor,
     double observerBudgetMultiplier, std::size_t learnedMinPhotons,
-    std::size_t learnedMaxPhotons, double scorePower)
+    std::size_t learnedMaxPhotons, double scorePower, double globalScoreSum)
 {
     this->lifecycleProcess_->setAdaptiveSourceCellScores(
         std::move(scores), strength, maxFactor, learnedReserveFrac,
         learnedMinFactor, observerBudgetMultiplier, learnedMinPhotons,
-        learnedMaxPhotons, scorePower);
+        learnedMaxPhotons, scorePower, globalScoreSum);
 }
 
 template<typename PointT, typename GridT, typename CellT, typename ExtensivesT,

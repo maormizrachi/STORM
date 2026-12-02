@@ -541,12 +541,19 @@ public:
         if(owner_.sourceEmissionControlEnabled_)
         {
             double scoreSum = 0.0;
-            for(std::pair<std::size_t const, double> const &kv : owner_.adaptiveSourceScores_)
+            if(std::isfinite(owner_.adaptiveSourceGlobalScoreSum_))
             {
-                if(std::isfinite(kv.second) && kv.second > 0.0)
+                scoreSum = owner_.adaptiveSourceGlobalScoreSum_;
+            }
+            else
+            {
+                for(std::pair<std::size_t const, double> const &kv : owner_.adaptiveSourceScores_)
                 {
-                    scoreSum += std::pow(
-                        kv.second, owner_.adaptiveSourceScorePower_);
+                    if(std::isfinite(kv.second) && kv.second > 0.0)
+                    {
+                        scoreSum += std::pow(
+                            kv.second, owner_.adaptiveSourceScorePower_);
+                    }
                 }
             }
 

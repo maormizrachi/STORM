@@ -744,7 +744,8 @@ public:
                                      double observerBudgetMultiplier,
                                      std::size_t learnedMinPhotons = 0,
                                      std::size_t learnedMaxPhotons = 0,
-                                     double scorePower = 1.0);
+                                     double scorePower = 1.0,
+                                     double globalScoreSum = std::numeric_limits<double>::quiet_NaN());
     void clearAdaptiveSourceCellScores();
     void setAdaptiveSourceCellGroupScores(std::unordered_map<std::size_t, GroupArray> scores,
                                           double strength,

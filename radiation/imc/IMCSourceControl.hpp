@@ -3,6 +3,7 @@
 
 #include <array>
 #include <cstddef>
+#include <limits>
 #include <unordered_map>
 
 namespace STORM::radiation_imc_detail {
@@ -23,6 +24,9 @@ struct IMCSourceControl
     std::size_t adaptiveSourceLearnedMinPhotons_ = 0;
     std::size_t adaptiveSourceLearnedMaxPhotons_ = 0;
     double adaptiveSourceScorePower_ = 1.0;
+    // Sum of score^power over the learned cells of every rank when
+    // adaptiveSourceScores_ holds only this rank's cells; NaN: sum the map.
+    double adaptiveSourceGlobalScoreSum_ = std::numeric_limits<double>::quiet_NaN();
     std::unordered_map<std::size_t, GroupArray> adaptiveSourceCellGroupScores_;
     bool adaptiveSourceCellGroupScoresEnabled_ = false;
     double adaptiveGroupStrength_ = 0.0;
