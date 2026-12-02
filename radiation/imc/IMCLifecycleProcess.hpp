@@ -1007,14 +1007,36 @@ public:
             const double sourceDt = this->preparePreStepTables(fullDt);
             const double transportDt = owner_.parameters_.postProcess.enabled
                 ? owner_.parameters_.postProcess.transportTime : fullDt;
-            std::vector<MCParticle> newParticles = owner_.generateParticles(sourceDt);
-            if(owner_.parameters_.postProcess.enabled)
+            auto startTransport = [this, transportDt](std::vector<MCParticle> &particles)
             {
-                for(MCParticle &particle : newParticles)
+                if(owner_.parameters_.postProcess.enabled)
                 {
-                    particle.timeLeft = transportDt * owner_.randomUnitOpen(particle);
+                    for(MCParticle &particle : particles)
+                    {
+                        particle.timeLeft = transportDt * owner_.randomUnitOpen(particle);
+                    }
                 }
+            };
+            // Generation batching: the source loop hands each finished batch
+            // here; it gets its transport times and emitted energy like the
+            // last batch below and goes to the manager's sink.
+            struct FlushReset
+            {
+                Owner &owner;
+                ~FlushReset() { owner.sourceBatchFlush_ = nullptr; }
+            } flushReset{owner_};
+            if(owner_.generationBatchSink_)
+            {
+                owner_.sourceBatchFlush_ = [this, startTransport](std::vector<MCParticle> &batch)
+                {
+                    startTransport(batch);
+                    this->recordEmittedEnergy(batch, 0.0);
+                    owner_.generationBatchSink_(batch);
+                };
             }
+            std::vector<MCParticle> newParticles = owner_.generateParticles(sourceDt);
+            owner_.sourceBatchFlush_ = nullptr;
+            startTransport(newParticles);
             this->appendBoundaryParticles(newParticles, fullDt, transportDt);
             this->recordEmittedEnergy(newParticles, 0.0);
             owner_.preStepInitialized_ = true;

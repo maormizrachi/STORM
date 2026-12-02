@@ -13,6 +13,7 @@
 #include <iostream>
 #include <limits>
 #include <map>
+#include <functional>
 #include <memory>
 #include <numeric>
 #include <random>
@@ -325,6 +326,13 @@ public:
                  std::uint64_t seed = 42);
 
     std::vector<MCParticle> preStep(double fullDt) override;
+    // Generation batching (MonteCarloPhysics::setGenerationBatchSink): the
+    // post-process per-packet source loop hands over batches of whole cells.
+    void setGenerationBatchSink(typename Base::GenerationBatchSink sink, std::size_t maxPerRank) override
+    {
+        this->generationBatchSink_ = std::move(sink);
+        this->generationBatchMaxPerRank_ = this->generationBatchSink_ ? maxPerRank : 0;
+    }
     void updateGridData(void) override;
     Functionality step(MCParticle &particle, std::vector<MCParticle> &particlesToAdd) override;
     Functionality stepImpl(MCParticle &particle, std::vector<MCParticle> &particlesToAdd);
@@ -995,6 +1003,12 @@ private:
     std::unordered_map<std::size_t, double> postProcessExternalSourceSpectrumTemperature_;
     std::vector<std::uint8_t> postProcessVolumeEmissionMask_;
     std::vector<double> postProcessVolumeEmissionScale_;
+    // Generation batching: the manager's sink and the per-rank batch size
+    // (setGenerationBatchSink); sourceBatchFlush_ is set by preStep while the
+    // source loop runs and hands one finished batch to the sink.
+    typename Base::GenerationBatchSink generationBatchSink_;
+    std::size_t generationBatchMaxPerRank_ = 0;
+    std::function<void(std::vector<MCParticle> &)> sourceBatchFlush_;
     bool postProcessGroupFleck_ = false;
     std::vector<std::uint16_t> postProcessGroupOutsideBits_;
     double postProcessVolumeEmissionSubsample_ = 1.0;

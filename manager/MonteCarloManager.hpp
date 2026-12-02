@@ -272,6 +272,11 @@ private:
     size_t initialParticleCount = 0;
     size_t preStepParticleCount = 0;
     std::vector<size_t> beginningParticleCount;
+    // Generation batching within one step (TransportGenerated).
+    bool stepBatchGeneration = false;
+    size_t stepPendingInitialParticles = 0;
+    size_t stepGenerationBatches = 0;
+    double stepLoopSeconds = 0.0;
     size_t handlerMemoryBytes = 0;
     mutable std::vector<MCParticle> ownedParticles;
     mutable bool hostParticlesValid = true;
@@ -426,6 +431,8 @@ private:
     void StampNewParticles(std::vector<MCParticle> &particles);
 
     void PrintMemoryDiagnostics(size_t initialParticlesNum, size_t preStepParticlesNum);
+    void TransportGenerated(std::vector<MCParticle> &&newParticles, std::size_t deviceEmitted,
+                            MonteCarloStepFinalData &data, dt_t fullDt);
 };
 
 #include "MonteCarloTransport.hpp"

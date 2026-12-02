@@ -48,6 +48,23 @@ public:
         {
             queue.clear();
         }
+        MakeBuffers();
+    }
+
+    // A step may run several transport epochs (generation batches), each
+    // closed by EndTransport, which frees the buffers; the next epoch needs
+    // them back before its first Send.
+    void BeginTransport() override
+    {
+        if(!buffers)
+        {
+            MakeBuffers();
+        }
+    }
+
+private:
+    void MakeBuffers()
+    {
         buffers = std::make_unique<BuffersManager<WireParticle>>(
             comm, [this](const WireParticle *particles, size_t count, rank_t source)
             {
@@ -68,6 +85,7 @@ public:
             8817, std::max<size_t>(1000, 2 * config.sendBufferMinSize) * sizeof(WireParticle), config.sendBufferMinSize * sizeof(WireParticle), dispatchCycles, size, neighbors);
     }
 
+public:
     void Progress() override
     {
         if(buffers)

@@ -5,6 +5,7 @@
 #include <cstdint>
 #endif
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <string>
@@ -32,6 +33,17 @@ public:
     virtual void updateGridData(void);
 
     virtual std::vector<MCParticle> preStep(double fullDt) = 0;
+
+    // Generation batching (MonteCarloManager::step, maxGeneratedParticlesPerRank).
+    // The manager installs a sink before preStep and removes it after. A
+    // physics that supports batching hands its new particles to the sink in
+    // batches of about maxPerRank, ready for transport, and returns only the
+    // last batch; the sink transports a batch collectively, so every rank
+    // must call it the same number of times. The default ignores the sink and
+    // returns every particle from preStep.
+    using GenerationBatchSink = std::function<void(std::vector<MCParticle> &)>;
+    virtual void setGenerationBatchSink(GenerationBatchSink /*sink*/, std::size_t /*maxPerRank*/)
+    {}
 
     virtual StepResult step(MCParticle &particle, std::vector<MCParticle> &particlesToAdd) = 0;
 

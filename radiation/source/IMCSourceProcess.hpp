@@ -764,7 +764,15 @@ public:
             owner_.lastSourceAllocationSummary_.learnedMinPhotons = 0;
         }
 
-        newParticles.reserve(owner_.lastSourceAllocationSummary_.totalPhotons);
+        // Generation batching (owner_.sourceBatchFlush_, set by preStep): the
+        // per-packet loop below hands over whole cells in batches and reserves
+        // per batch.
+        bool const batching = static_cast<bool>(owner_.sourceBatchFlush_) &&
+                              owner_.generationBatchMaxPerRank_ > 0;
+        if(!batching)
+        {
+            newParticles.reserve(owner_.lastSourceAllocationSummary_.totalPhotons);
+        }
 
         source::Plan &plan = owner_.lastSourcePlan_;
         plan.reset(owner_.sourceRngStreamCounter_);
@@ -799,8 +807,83 @@ public:
         // debited through them like the shared emitter.
         std::vector<double> legacyFourMomentum(4 * plan.entryCount(), 0.0);
         std::size_t legacyEntry = 0;
+
+        // Generation batching: consecutive cells with about
+        // generationBatchMaxPerRank_ packets per batch, each handed to
+        // sourceBatchFlush_ (transported to completion) before the next is
+        // generated; the last batch is returned. The batch count is the
+        // largest over the ranks and every rank flushes that many minus one
+        // (some possibly empty), since the transport is collective. The
+        // packets are those of the unbatched loop, but split copies made
+        // while a batch is transported draw random streams from the same
+        // counter, so later batches use different (still unique) streams.
+        std::vector<std::size_t> batchCellEnds;
+        std::vector<std::size_t> batchSizes;
+        if(batching)
+        {
+            this->cacheCreationRank();
+            std::size_t localPlanned = 0;
+            for(std::size_t i = 0; i < Ncells; ++i)
+            {
+                localPlanned += nPhotonsVec[i];
+            }
+            unsigned long long maxPlanned = static_cast<unsigned long long>(localPlanned);
+    #ifdef STORM_WITH_MPI
+            MPI_Allreduce(MPI_IN_PLACE, &maxPlanned, 1, MPI_UNSIGNED_LONG_LONG, MPI_MAX, MPI_COMM_WORLD);
+    #endif
+            unsigned long long const limit = owner_.generationBatchMaxPerRank_;
+            std::size_t const batches = static_cast<std::size_t>(
+                std::max<unsigned long long>(1, (maxPlanned + limit - 1) / limit));
+            std::size_t cumulative = 0;
+            std::size_t batch = 1;
+            std::size_t batchStart = 0;
+            for(std::size_t i = 0; i < Ncells && batch < batches; ++i)
+            {
+                // Batch b ends before the first cell at which the packets of
+                // the cells before it reach b / batches of the local total.
+                while(batch < batches &&
+                      static_cast<double>(cumulative) * static_cast<double>(batches) >=
+                          static_cast<double>(batch) * static_cast<double>(localPlanned))
+                {
+                    batchCellEnds.push_back(i);
+                    batchSizes.push_back(cumulative - batchStart);
+                    batchStart = cumulative;
+                    ++batch;
+                }
+                cumulative += nPhotonsVec[i];
+            }
+            while(batchCellEnds.size() + 1 < batches)
+            {
+                batchCellEnds.push_back(Ncells);
+                batchSizes.push_back(localPlanned - batchStart);
+                batchStart = localPlanned;
+            }
+            batchSizes.push_back(localPlanned - batchStart);
+            if(owner_.creationRank_ == 0 && batches > 1)
+            {
+                std::cout << "SOURCE_GENERATION_BATCHES batches=" << batches
+                          << " max_rank_packets=" << maxPlanned
+                          << " batch_limit=" << limit << std::endl;
+            }
+            newParticles.reserve(batchSizes.front());
+        }
+        std::size_t nextBatch = 0;
+        // Flushes every batch that ends at or before `cell`.
+        auto flushBatchesBefore = [&](std::size_t cell)
+        {
+            while(nextBatch < batchCellEnds.size() && batchCellEnds[nextBatch] <= cell)
+            {
+                owner_.sourceBatchFlush_(newParticles);
+                // The sink moves the batch out; reserve the next one.
+                std::vector<MCParticle>().swap(newParticles);
+                ++nextBatch;
+                newParticles.reserve(batchSizes[nextBatch]);
+            }
+        };
+
         for(std::size_t i = 0; i < Ncells; ++i)
         {
+            flushBatchesBefore(i);
             CellT &cell = owner_.cells_[i];
             double energyToCreate = energyToCreateVec[i];
             std::size_t nPhotonsCell = nPhotonsVec[i];
@@ -1509,6 +1592,7 @@ public:
             legacyFourMomentum[4 * legacyEntry + 3] = cellLabMomentum.z;
             ++legacyEntry;
         }
+        flushBatchesBefore(Ncells);
         this->debitPlanEmission(plan, legacyFourMomentum);
 
         return newParticles;

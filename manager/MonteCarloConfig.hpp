@@ -41,6 +41,11 @@ public:
     // Bound one local compute slice so the host returns regularly to MPI/RMA
     // progress.  This is also the initial host-to-device packet batch size.
     size_t localTransportBatchSize    = 4096;
+    // Generation batching: when positive, a physics that supports it
+    // (setGenerationBatchSink) generates a step's particles in batches of
+    // about this many per rank, each transported to completion before the
+    // next is generated. 0 generates and transports everything at once.
+    size_t maxGeneratedParticlesPerRank = 0;
     // Fixed allocations during transport; growth and shrinking happen only
     // after the previous step has completed on every rank.
     bool rdmaFixedStepQueues          = false;
