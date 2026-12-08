@@ -40,10 +40,12 @@ ReallocationAgent::~ReallocationAgent()
     if(this->incomingRequest != MPI_REQUEST_NULL)
     {
         MPI_Cancel(&this->incomingRequest);
+        MPI_Wait(&this->incomingRequest, MPI_STATUS_IGNORE);
     }
     if(this->incomingAsyncRequest != MPI_REQUEST_NULL)
     {
         MPI_Cancel(&this->incomingAsyncRequest);
+        MPI_Wait(&this->incomingAsyncRequest, MPI_STATUS_IGNORE);
     }
 }
 
@@ -318,6 +320,10 @@ void ReallocationAgent::ProgressAsyncReallocations(void)
     {
         return;
     }
+
+    // Native RDMA handlers can still fall back to the synchronous protocol,
+    // for example for peers that share a node and need no remote allocation.
+    this->HandleAllWaitingReallocations();
 
     this->asyncProgressCalls++;
     bool hasOutgoingSends = (not this->pendingFactorSends.empty()) or

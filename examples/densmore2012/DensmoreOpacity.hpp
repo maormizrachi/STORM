@@ -8,8 +8,8 @@
 #include <vector>
 #include "radiation/RadiationOpacityModel.hpp"
 #include "radiation/RadiationCell.hpp"
+#include "radiation/ddmc/DDMCSampling.hpp"
 #include <units/units.hpp>
-#include "utils/LinearInterpolation.hpp"
 #include <planck_integral/planck_integral.hpp>
 
 namespace STORM {
@@ -18,19 +18,29 @@ namespace examples {
 constexpr size_t N_DENSMORE_GROUPS = 30;
 
 template<typename PointT, typename GridT>
-class DensmoreOpacity : public RadiationOpacityModel<PointT, GridT, RadiationCell, N_DENSMORE_GROUPS>
+class DensmoreOpacity final : public RadiationOpacityModel<PointT, GridT, RadiationCell, N_DENSMORE_GROUPS>
 {
 public:
+    STORM::PortableAbsorptionLaw GetPortableAbsorptionLaw() const override
+    { return STORM::PortableAbsorptionLaw::InverseCube; }
+    STORM::ThermalFrequencyLaw GetPortableThermalFrequencyLaw() const override
+    { return STORM::ThermalFrequencyLaw::BoseEinstein0; }
+
     using Base = RadiationOpacityModel<PointT, GridT, RadiationCell, N_DENSMORE_GROUPS>;
     using GroupArray = typename Base::GroupArray;
     using GroupBoundaries = typename Base::GroupBoundaries;
     using GroupCdf = std::array<double, N_DENSMORE_GROUPS + 1>;
 
-    DensmoreOpacity(const std::vector<int> &regionFlags, const std::vector<RadiationCell> &cells)
+    DensmoreOpacity(
+        const std::vector<int> &regionFlags,
+        const std::vector<RadiationCell> &cells,
+        const double opacityScale = 1.0)
         : regionFlags_(regionFlags), cells_(&cells)
     {
-        sigma0_left_ = 10.0 * std::pow(units::kev, 3.5);
-        sigma0_right_ = 1000.0 * std::pow(units::kev, 3.5);
+        sigma0_left_ =
+            opacityScale * 10.0 * std::pow(units::kev, 3.5);
+        sigma0_right_ =
+            opacityScale * 1000.0 * std::pow(units::kev, 3.5);
     }
 
     double CalcPlanckOpacity(const RadiationCell &cell) override
@@ -38,21 +48,42 @@ public:
         std::size_t idx = cellIndex(cell);
         double sigma0 = regionFlags_[idx] ? sigma0_left_ : sigma0_right_;
         double kT = units::k_boltz * std::max(cell.temperature, 1.0);
-        double sqrtKT = std::sqrt(kT);
+        const GroupBoundaries &bounds = groupBounds_;
 
-        double weightedSum = 0;
-        double totalWeight = 0;
+        double weightedOpacityIntegral = 0.0;
+        double planckWeight = 0.0;
         for(size_t g = 0; g < N_DENSMORE_GROUPS; ++g)
         {
-            double Ec = 0.5 * (groupBounds_[g] + groupBounds_[g + 1]);
-            double sigma_g = sigma0 / (sqrtKT * Ec * Ec * Ec);
-            double a = groupBounds_[g] / kT;
-            double b = groupBounds_[g + 1] / kT;
-            double Bg = (a > 0.0 && b > a) ? planck_integral::planck_integral(a, b) : 0.0;
-            weightedSum += sigma_g * Bg;
-            totalWeight += Bg;
+            double a = bounds[g] / kT;
+            double b = bounds[g + 1] / kT;
+            if(!(a > 0.0 && b > a))
+            {
+                continue;
+            }
+            const double bose0 = ddmc::BoseEinstein0Integral(a, b);
+            const double planck = planck_integral::planck_integral(a, b);
+            if(bose0 > 0.0 && std::isfinite(bose0))
+            {
+                weightedOpacityIntegral += bose0;
+            }
+            if(planck > 0.0 && std::isfinite(planck))
+            {
+                planckWeight += planck;
+            }
         }
-        return (totalWeight > 0) ? weightedSum / totalWeight : 1e-20;
+        if(!(planckWeight > 0.0) || !(weightedOpacityIntegral > 0.0))
+        {
+            return 1e-20;
+        }
+        // σ(E)B(E)dE / B(E)dE, with B ∝ x^3/(e^x-1) and σ ∝ E^{-3}.
+        // planck_integral includes 15/π^4, so restore that factor on ∫dx/(e^x-1).
+        constexpr double pi = 3.14159265358979323846;
+        constexpr double planckNorm = 15.0 / (pi * pi * pi * pi);
+        const double kT3 = kT * kT * kT;
+        const double sigmaP =
+            (sigma0 / (std::sqrt(kT) * kT3)) *
+            (planckNorm * weightedOpacityIntegral / planckWeight);
+        return (std::isfinite(sigmaP) && sigmaP > 0.0) ? sigmaP : 1e-20;
     }
 
     double CalcAbsorptionOpacity(const RadiationCell &cell, double frequency) override
@@ -71,35 +102,38 @@ public:
     double GetThermalEnergy(const RadiationCell &cell, double random,
                             const GroupBoundaries &boundaries) const override
     {
-        GroupCdf cumulative = computeCumulativePlanck(cell, boundaries);
+        GroupCdf cumulative = computeCumulativeOpacityWeightedPlanck(cell, boundaries);
         double total = cumulative[N_DENSMORE_GROUPS];
         if(!(total > 0.0) || !std::isfinite(total))
         {
             return Base::GetThermalEnergy(cell, random, boundaries);
         }
-        double r = clampUnitOpen(random);
-        return LinearInterpolation(cumulative, boundaries, r * total);
+        double r = clampUnitOpen(random) * total;
+        std::size_t group = 0;
+        while(group + 1 < N_DENSMORE_GROUPS && cumulative[group + 1] < r)
+        {
+            ++group;
+        }
+        const double lower = cumulative[group];
+        const double width = cumulative[group + 1] - lower;
+        const double local =
+            (width > 0.0 && std::isfinite(width)) ? (r - lower) / width : 0.5;
+        return SampleThermalEnergyInGroup(cell, group, local, boundaries);
     }
 
     double SampleThermalEnergyInGroup(const RadiationCell &cell, std::size_t group, double random,
                                        const GroupBoundaries &boundaries) const override
     {
         group = std::min<std::size_t>(group, N_DENSMORE_GROUPS - 1);
-        GroupCdf cumulative = computeCumulativePlanck(cell, boundaries);
-        double c0 = cumulative[group];
-        double c1 = cumulative[group + 1];
-        if(c1 <= c0 || !std::isfinite(c1 - c0))
-        {
-            return 0.5 * (boundaries[group] + boundaries[group + 1]);
-        }
-        double r = clampUnitOpen(random);
-        return LinearInterpolation(cumulative, boundaries, c0 + r * (c1 - c0));
+        double kT = units::k_boltz * std::max(cell.temperature, 1.0);
+        return ddmc::SampleBoseEinstein0FrequencyInGroup(
+            boundaries.data(), N_DENSMORE_GROUPS, group, kT, clampUnitOpen(random));
     }
 
     GroupArray GetThermalGroupPdf(const RadiationCell &cell, const GroupBoundaries &boundaries) const override
     {
         GroupArray pdf{};
-        GroupCdf cumulative = computeCumulativePlanck(cell, boundaries);
+        GroupCdf cumulative = computeCumulativeOpacityWeightedPlanck(cell, boundaries);
         double total = cumulative[N_DENSMORE_GROUPS];
         if(!(total > 0.0) || !std::isfinite(total))
         {
@@ -116,7 +150,7 @@ public:
     GroupArray GetCumulativeOpacity(const RadiationCell &cell, const GroupBoundaries &boundaries) const override
     {
         GroupArray cumulativeUpper{};
-        GroupCdf cumulative = computeCumulativePlanck(cell, boundaries);
+        GroupCdf cumulative = computeCumulativeOpacityWeightedPlanck(cell, boundaries);
         for(std::size_t g = 0; g < N_DENSMORE_GROUPS; ++g)
         {
             cumulativeUpper[g] = cumulative[g + 1];
@@ -141,23 +175,17 @@ private:
         return static_cast<std::size_t>(&cell - cells_->data());
     }
 
-    GroupCdf computeCumulativePlanck(const RadiationCell &cell, const GroupBoundaries &boundaries) const
+    GroupCdf computeCumulativeOpacityWeightedPlanck(const RadiationCell &cell, const GroupBoundaries &boundaries) const
     {
         GroupCdf cdf{};
         cdf[0] = 0.0;
-        std::size_t idx = cellIndex(cell);
-        double sigma0 = regionFlags_[idx] ? sigma0_left_ : sigma0_right_;
         double kT = units::k_boltz * std::max(cell.temperature, 1.0);
-        double sqrtKT = std::sqrt(kT);
         for(std::size_t g = 0; g < N_DENSMORE_GROUPS; ++g)
         {
             double a = boundaries[g] / kT;
             double b = boundaries[g + 1] / kT;
-            double bg = (a > 0.0 && b > a) ? planck_integral::planck_integral(a, b) : 0.0;
-            double Ec = 0.5 * (boundaries[g] + boundaries[g + 1]);
-            double sigma_g = sigma0 / (sqrtKT * Ec * Ec * Ec);
-            double weight = (sigma_g > 0.0 && std::isfinite(sigma_g) && std::isfinite(bg)) ? sigma_g * bg : 0.0;
-            cdf[g + 1] = cdf[g] + weight;
+            const double weight = ddmc::BoseEinstein0Integral(a, b);
+            cdf[g + 1] = cdf[g] + ((weight > 0.0 && std::isfinite(weight)) ? weight : 0.0);
         }
         return cdf;
     }

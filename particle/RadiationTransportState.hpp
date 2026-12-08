@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <limits>
+#include "../types.hpp"
 
 namespace STORM {
 
@@ -18,12 +19,16 @@ struct RadiationTransportState
         DDMCMode = 1u << 0,
         DDMCCellResident = 1u << 1,
         DDMCComovingFrame = 1u << 2,
-        PendingFlux = 1u << 3
+        PendingFlux = 1u << 3,
+        // Set when the DDMC compression shift carried the packet across the
+        // top of its cell's diffusive band and converted it to IMC; kept for
+        // the rest of the packet's life (escape diagnostics).
+        CompressionConverted = 1u << 4
     };
 
     std::uint8_t flags = 0;
     PointT pendingFlux{};
-    std::size_t bypassCellID = std::numeric_limits<std::size_t>::max();
+    cell_id_t bypassCellID = std::numeric_limits<cell_id_t>::max();
 #ifdef MONTECARLO_POLARIZATION
     double pendingMeanScatterings = 0.0;
 #endif
@@ -62,7 +67,7 @@ struct RadiationTransportState
             this->flags & ~static_cast<std::uint8_t>(
                 DDMCMode | DDMCCellResident | DDMCComovingFrame | PendingFlux));
         this->pendingFlux = PointT{};
-        this->bypassCellID = std::numeric_limits<std::size_t>::max();
+        this->bypassCellID = std::numeric_limits<cell_id_t>::max();
 #ifdef MONTECARLO_POLARIZATION
         this->pendingMeanScatterings = 0.0;
 #endif

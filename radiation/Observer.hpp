@@ -2,6 +2,7 @@
 #define STORM_RADIATION_OBSERVER_HPP
 
 #include <cstddef>
+#include <cstdint>
 #include <limits>
 
 #include "elementary/PointOps.hpp"
@@ -14,6 +15,11 @@ struct ObserverCrossing
     bool hit = false;
     double time = std::numeric_limits<double>::infinity();
     PointT point{};
+    // Outward unit normal of the observer surface at point. Transport uses it
+    // to push the packet clear of the surface after recording the crossing;
+    // an observer that leaves it zero gets the largest (most conservative)
+    // push.
+    PointT normal{};
 };
 
 template<typename PointT>
@@ -24,6 +30,18 @@ struct ObserverCrossingRecord
     double weight = 0.0;
     double frequency = 0.0;
     std::size_t sourceCellID = std::numeric_limits<std::size_t>::max();
+    // Emission weight and transport steps of the packet, for diagnostics.
+    double initialWeight = 0.0;
+    std::size_t steps = 0;
+    // Weight-window split factor of the packet (Particle::splitFactor).
+    double splitFactor = 1.0;
+    // The packet reached the band through the DDMC compression cutoff
+    // (RadiationTransportState::CompressionConverted).
+    bool compressionConverted = false;
+    // Packet provenance (particle/PacketProvenance.hpp), diagnostic only.
+    std::uint8_t birthGroup = 255;
+    std::uint8_t provenance0 = 0;
+    std::uint8_t provenance1 = 0;
 #ifdef MONTECARLO_POLARIZATION
     double stokesQ = 0.0;
     double stokesU = 0.0;
@@ -59,6 +77,13 @@ public:
     virtual void addBoxEscapeEnergy(double energy) = 0;
     virtual void addTimedOutEnergy(double energy) = 0;
     virtual void addCutoffEnergy(double energy) = 0;
+    // Signed work of the comoving-frame compression (positive) and expansion
+    // (negative) on DDMC packets. It changes packet weights without a source
+    // or sink, so the energy budget lists it. Default: ignored.
+    virtual void addCompressionWork(double energy)
+    {
+        (void) energy;
+    }
     virtual void resetTallies() = 0;
     // Transport owns the polarization switch.  Observers that expose
     // polarization tallies may override this; other observers can ignore it.

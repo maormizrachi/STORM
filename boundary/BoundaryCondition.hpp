@@ -3,13 +3,37 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include "../particle/Particle.hpp"
 #include "../particle/ParticleStatus.hpp"
 #include "../elementary/PointOps.hpp"
+#ifdef STORM_WITH_MPI
+#include <mpi.h>
+#endif
 
 namespace STORM {
 
 using namespace STORM::fallback;
+
+// Seed for a boundary source's private generator: distinct per MPI rank (so
+// ranks do not draw identical sequences) and per source type (salt).  Call it
+// lazily, after MPI_Init.
+inline std::uint64_t BoundarySourceSeed(std::uint64_t salt)
+{
+    int rank = 0;
+#ifdef STORM_WITH_MPI
+    int initialized = 0;
+    MPI_Initialized(&initialized);
+    if(initialized)
+    {
+        MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    }
+#endif
+    std::uint64_t z = salt + 0x9E3779B97F4A7C15ULL * (static_cast<std::uint64_t>(rank) + 1);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
+}
 
 // DDMCBoundaryFaceBehavior describes how DDMC should treat an outside-box
 // face adjacent to a candidate DDMC cell.
@@ -22,8 +46,23 @@ using namespace STORM::fallback;
 //   The face is a rigid reflecting wall. In DDMC this is a zero-normal-current
 //   boundary. No leakage event should be added through this face, but the cell
 //   should not be excluded solely because of this face.
+//
+// ThermalSource:
+//   The face supplies incident thermal packets and absorbs packets leaving the
+//   domain. DDMC may apply the reciprocal asymptotic boundary condition.
 enum class DDMCBoundaryFaceBehavior {
     Unsupported,
+    ReflectingRigid,
+    ThermalSource
+};
+
+// A boundary may opt a face into a simple device-side action. HostOnly is the
+// correctness-preserving default: arbitrary boundary implementations may
+// inspect or mutate application state and therefore must receive a host
+// Particle. ReflectingRigid opts into the device kernel's specular reflection
+// and established two-stage affine nudge toward the current cell centre.
+enum class DeviceBoundaryFaceBehavior : std::uint8_t {
+    HostOnly,
     ReflectingRigid
 };
 
@@ -35,7 +74,7 @@ public:
 
     virtual ~BoundaryCondition() = default;
 
-    virtual ParticleStatus apply(Particle<T, Grid> &particle) = 0;
+    virtual ParticleStatus apply(Particle<T> &particle) = 0;
 
     // A REMOVE result can mean absorption/thermalization as well as escape;
     // concrete boundaries identify the latter explicitly.
@@ -45,7 +84,18 @@ public:
         return false;
     }
 
-    virtual std::vector<Particle<T, Grid>> generateNewBoundaryParticles(double fullDt) = 0;
+    virtual std::vector<Particle<T>> generateNewBoundaryParticles(double fullDt) = 0;
+
+    virtual DeviceBoundaryFaceBehavior getDeviceBoundaryFaceBehavior(
+        size_t faceIdx,
+        size_t insideCellIndex,
+        size_t outsidePointIndex) const
+    {
+        (void)faceIdx;
+        (void)insideCellIndex;
+        (void)outsidePointIndex;
+        return DeviceBoundaryFaceBehavior::HostOnly;
+    }
 
     virtual DDMCBoundaryFaceBehavior getDDMCBoundaryFaceBehavior(
         size_t faceIdx,
@@ -93,7 +143,7 @@ protected:
     }
 
     bool reflectParticleOnBoxFace(
-        Particle<T, Grid> &particle,
+        Particle<T> &particle,
         const typename Grid::Face_T &face) const
     {
         T normal;

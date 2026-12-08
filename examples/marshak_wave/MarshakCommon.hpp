@@ -11,18 +11,21 @@
 #include <string>
 #include <numeric>
 #include <algorithm>
+#include <utility>
 #include "examples/Vector3D.hpp"
 #include "MadCart/CartesianMesh3D.hpp"
 #include <units/units.hpp>
 #include "radiation/RadiationIMC.hpp"
 #include "radiation/RadiationCell.hpp"
 #include "population/CombPopulationControl.hpp"
-#include "manager/MonteCarloManagerSerial.hpp"
+#include "manager/MonteCarloManager.hpp"
 #include "MarshakOpacity.hpp"
 #include "MarshakBoundary.hpp"
 
-namespace STORM {
-namespace examples {
+namespace STORM
+{
+namespace examples
+{
 
 using MarshakGrid = MadCart::CartesianMesh3D<Vector3D>;
 
@@ -57,59 +60,59 @@ inline ProblemParams GetProblemParams(int problem)
 
     switch(problem)
     {
-        case 1:
-            p.domainLength = 0.2;
-            p.kappaP0 = 0.1;
-            p.kappaR0 = 100.0;
-            p.alpha = 3.0;
-            p.betaRho = 0.0;
-            p.f_eos = 6.860085e14 / std::pow(keV_K, 4.0);
-            p.eosBeta = 4.0;
-            p.eosMu = 0.0;
-            p.T_bath_coeff = 1.008038;
-            p.T_bath_exponent = 1.0 / 3.0;
-            break;
-        case 2:
-            p.domainLength = 0.2;
-            p.kappaP0 = 100.0;
-            p.kappaR0 = 100.0;
-            p.alpha = 3.0;
-            p.betaRho = 0.0;
-            p.f_eos = 6.860085e14 / std::pow(keV_K, 4.0);
-            p.eosBeta = 4.0;
-            p.eosMu = 0.0;
-            p.T_bath_coeff = 1.014565;
-            p.T_bath_exponent = 1.0 / 3.0;
-            break;
-        case 3:
-            p.domainLength = 1.0;
-            p.kappaP0 = 0.1;
-            p.kappaR0 = 40.0;
-            p.alpha = 1.5;
-            p.betaRho = 1.2;
-            p.f_eos = 1e14 / std::pow(keV_K, 3.4);
-            p.eosBeta = 3.4;
-            p.eosMu = 0.14;
-            p.T_bath_coeff = 1.0470478;
-            p.T_bath_exponent = 86.0 / 57.0;
-            break;
-        case 4:
-            p.domainLength = 1.0;
-            p.xOffset = 1e-5;
-            p.kappaP0 = 0.001;
-            p.kappaR0 = 2.0;
-            p.alpha = 4.5;
-            p.betaRho = 1.9;
-            p.f_eos = 1e14 / std::pow(keV_K, 6.0);
-            p.eosBeta = 6.0;
-            p.eosMu = 0.3;
-            p.T_bath_coeff = 1.01008116;
-            p.T_bath_exponent = 14.0 / 139.0;
-            p.initialDt = 1e-17;
-            break;
-        default:
-            std::cerr << "Unknown problem number: " << problem << " (must be 1-4)" << std::endl;
-            exit(1);
+    case 1:
+        p.domainLength = 0.2;
+        p.kappaP0 = 0.1;
+        p.kappaR0 = 100.0;
+        p.alpha = 3.0;
+        p.betaRho = 0.0;
+        p.f_eos = 6.860085e14 / std::pow(keV_K, 4.0);
+        p.eosBeta = 4.0;
+        p.eosMu = 0.0;
+        p.T_bath_coeff = 1.008038;
+        p.T_bath_exponent = 1.0 / 3.0;
+        break;
+    case 2:
+        p.domainLength = 0.2;
+        p.kappaP0 = 100.0;
+        p.kappaR0 = 100.0;
+        p.alpha = 3.0;
+        p.betaRho = 0.0;
+        p.f_eos = 6.860085e14 / std::pow(keV_K, 4.0);
+        p.eosBeta = 4.0;
+        p.eosMu = 0.0;
+        p.T_bath_coeff = 1.014565;
+        p.T_bath_exponent = 1.0 / 3.0;
+        break;
+    case 3:
+        p.domainLength = 1.0;
+        p.kappaP0 = 0.1;
+        p.kappaR0 = 40.0;
+        p.alpha = 1.5;
+        p.betaRho = 1.2;
+        p.f_eos = 1e14 / std::pow(keV_K, 3.4);
+        p.eosBeta = 3.4;
+        p.eosMu = 0.14;
+        p.T_bath_coeff = 1.0470478;
+        p.T_bath_exponent = 86.0 / 57.0;
+        break;
+    case 4:
+        p.domainLength = 1.0;
+        p.xOffset = 1e-5;
+        p.kappaP0 = 0.001;
+        p.kappaR0 = 2.0;
+        p.alpha = 4.5;
+        p.betaRho = 1.9;
+        p.f_eos = 1e14 / std::pow(keV_K, 6.0);
+        p.eosBeta = 6.0;
+        p.eosMu = 0.3;
+        p.T_bath_coeff = 1.01008116;
+        p.T_bath_exponent = 14.0 / 139.0;
+        p.initialDt = 1e-17;
+        break;
+    default:
+        std::cerr << "Unknown problem number: " << problem << " (must be 1-4)" << std::endl;
+        exit(1);
     }
     return p;
 }
@@ -118,10 +121,15 @@ inline double ComputeDensity(int problem, double x)
 {
     switch(problem)
     {
-        case 1: case 2: return 1.0;
-        case 3: return std::pow(std::max(x, 1e-30), 20.0 / 19.0);
-        case 4: return std::pow(std::max(x, 1e-30), -40.0 / 139.0);
-        default: return 1.0;
+    case 1:
+    case 2:
+        return 1.0;
+    case 3:
+        return std::pow(std::max(x, 1e-30), 20.0 / 19.0);
+    case 4:
+        return std::pow(std::max(x, 1e-30), -40.0 / 139.0);
+    default:
+        return 1.0;
     }
 }
 
@@ -151,7 +159,10 @@ inline double BathTemperature(const ProblemParams &p, double t)
 class MarshakEOS
 {
 public:
-    MarshakEOS(const ProblemParams &params) : params_(params) {}
+    MarshakEOS(const ProblemParams &params)
+        : params_(params)
+    {
+    }
 
     double dT2cv(double density, double temperature,
                  const std::vector<double> &, const std::vector<std::string> &) const
@@ -193,7 +204,7 @@ inline std::vector<ReferencePoint> LoadReference(const std::string &path)
 }
 
 inline double ComputeL1(const std::vector<double> &simX, const std::vector<double> &simT,
-                         const std::vector<ReferencePoint> &ref, bool useGas)
+                        const std::vector<ReferencePoint> &ref, bool useGas)
 {
     if(ref.empty() or simX.empty())
     {
@@ -235,7 +246,7 @@ inline std::vector<double> BuildGeometricMeshEdges(double xOffset, double xMax)
 
     std::vector<double> edges;
     edges.push_back(xOffset);
-    for(size_t i = 1; ; ++i)
+    for(size_t i = 1;; ++i)
     {
         double xi = xOffset + scale * (std::pow(ratio, static_cast<double>(i)) - 1.0);
         if(xi >= xMax)
@@ -267,11 +278,20 @@ inline std::vector<double> BuildMarshak4MeshEdges(double xOffset, double xMax)
 
 inline int RunMarshakWave(int problem, int argc, char *argv[])
 {
-    using IMC = RadiationIMC<Vector3D, MarshakGrid, RadiationCell, SimpleExtensives, MarshakEOS, 1>;
+    using IMC = RadiationIMC<Vector3D, MarshakGrid, RadiationCell, SimpleExtensives,
+                             MarshakEOS, 1, MarshakOpacity<Vector3D, MarshakGrid>>;
 
     size_t Nx = (argc >= 2) ? std::stoul(argv[1]) : 256;
     size_t newPhotonsPerCell = (argc >= 3) ? std::stoul(argv[2]) : 15;
     size_t boundaryPhotonsPerCell = (argc >= 4) ? std::stoul(argv[3]) : 100;
+    // Scales the initial step, the ramp and the ceiling together, so the whole
+    // history is refined uniformly rather than only its first cycles.
+    double dtFactor = (argc >= 5) ? std::stod(argv[4]) : 1.0;
+    if(dtFactor <= 0.0)
+    {
+        std::cerr << "dt_factor must be positive, got " << dtFactor << std::endl;
+        return 2;
+    }
 
     ProblemParams params = GetProblemParams(problem);
 
@@ -291,7 +311,7 @@ inline int RunMarshakWave(int problem, int argc, char *argv[])
     size_t Ncells = grid.GetPointNo();
 
     double keV_K = units::kev_kelvin;
-    double T_init = 1e-3 * keV_K;
+    double T_init = 1e-2 * keV_K;
 
     std::cout << "Marshak wave problem " << problem << ": " << Ncells << " cells, domain [0, " << xMax << "] cm" << std::endl;
 
@@ -329,15 +349,16 @@ inline int RunMarshakWave(int problem, int argc, char *argv[])
     std::shared_ptr<CombPopulationControl<Vector3D, MarshakGrid>> popControl =
         std::make_shared<CombPopulationControl<Vector3D, MarshakGrid>>(grid, 15, 6.0);
 
-    MonteCarloManagerSerial<Vector3D, MarshakGrid> manager(grid, physics, popControl, boundary);
-    std::vector<Particle<Vector3D, MarshakGrid>> particles;
+    MonteCarloManager<Vector3D, MarshakGrid> manager(grid, physics, popControl, boundary);
+    manager.getParticles().clear();
 
-    double dt = params.initialDt;
+    double dt = params.initialDt * dtFactor;
     double simTime = 0;
     size_t cycle = 0;
 
     std::cout << "T_bath(t_final) = " << BathTemperature(params, params.tf) / keV_K << " keV" << std::endl;
-    std::cout << "new_per_cell=" << newPhotonsPerCell << ", boundary_per_cell=" << boundaryPhotonsPerCell << std::endl;
+    std::cout << "new_per_cell=" << newPhotonsPerCell << ", boundary_per_cell=" << boundaryPhotonsPerCell
+              << ", dt_factor=" << dtFactor << ", initial dt=" << dt << " s" << std::endl;
     std::cout << std::endl;
 
     while(simTime < params.tf)
@@ -347,13 +368,13 @@ inline int RunMarshakWave(int problem, int argc, char *argv[])
         boundary->SetTemperature(T_bath);
 
         dt = std::min(dt, params.tf - simTime);
-        particles = manager.step(std::move(particles), dt);
+        manager.step(dt);
 
         simTime += dt;
         cycle++;
 
-        double newDt = std::max(params.initialDt, simTime * 1e-3);
-        dt = std::min(newDt, 5e-11);
+        double newDt = std::max(params.initialDt, simTime * 1e-3) * dtFactor;
+        dt = std::min(newDt, 5e-11 * dtFactor);
 
         if(cycle % 50 == 0 or simTime >= params.tf)
         {
@@ -364,7 +385,7 @@ inline int RunMarshakWave(int problem, int argc, char *argv[])
             }
             int pct = static_cast<int>(simTime / params.tf * 100);
             std::cout << "Cycle " << cycle << " (" << pct << "%)  t=" << simTime * 1e9 << "/" << params.tf * 1e9 << " ns  dt=" << dt
-                      << "  particles=" << particles.size() << "  maxT=" << maxT_keV << " keV"
+                      << "  particles=" << std::as_const(manager).getParticles().size() << "  maxT=" << maxT_keV << " keV"
                       << "  T_bath=" << T_bath / keV_K << " keV" << std::endl;
         }
     }
@@ -374,9 +395,10 @@ inline int RunMarshakWave(int problem, int argc, char *argv[])
     std::vector<double> simX(Ncells), simT(Ncells), simTrad(Ncells);
     std::vector<size_t> idx(Ncells);
     std::iota(idx.begin(), idx.end(), 0);
-    std::sort(idx.begin(), idx.end(), [&](size_t a, size_t b) {
-        return grid.GetMeshPoint(a).x < grid.GetMeshPoint(b).x;
-    });
+    std::sort(idx.begin(), idx.end(), [&](size_t a, size_t b)
+              {
+                  return grid.GetMeshPoint(a).x < grid.GetMeshPoint(b).x;
+              });
     for(size_t i = 0; i < Ncells; i++)
     {
         size_t k = idx[i];
@@ -397,6 +419,9 @@ inline int RunMarshakWave(int problem, int argc, char *argv[])
         std::cout << "\nWrote " << profilePath << std::endl;
     }
 
+#ifndef STORM_DATA_DIR
+#define STORM_DATA_DIR "."
+#endif
     std::string refPath = std::string(STORM_DATA_DIR) + "/reference.txt";
     std::vector<ReferencePoint> ref = LoadReference(refPath);
     if(!ref.empty())

@@ -8,6 +8,7 @@
 #include <numeric>
 #include <filesystem>
 #include <chrono>
+#include <utility>
 #include <mpi.h>
 #include <boost/random/mersenne_twister.hpp>
 #include <boost/random/uniform_real_distribution.hpp>
@@ -111,10 +112,11 @@ static bool IsMaterial(double x, double r)
 }
 
 using Grid = MadVoro::Voronoi3D<Vector3D>;
-using ParticleT = STORM::Particle<Vector3D, Grid>;
+using ParticleT = STORM::Particle<Vector3D>;
 
+template<typename Physics>
 static bool Rebalance(Grid &grid,
-                      STORM::MonteCarloManager<Vector3D, Grid> &manager,
+                      STORM::MonteCarloManager<Vector3D, Grid, Physics> &manager,
                       std::vector<STORM::RadiationCell> &cells,
                       std::vector<STORM::SimpleExtensives> &extensives,
                       std::vector<int> &materialFlags,
@@ -302,7 +304,8 @@ int main(int argc, char *argv[])
     MPI_Comm_size(MPI_COMM_WORLD, &nprocs);
 
     using IMC = STORM::RadiationIMC<Vector3D, Grid, STORM::RadiationCell, STORM::SimpleExtensives,
-                                    STORM::examples::HohlraumEOS, 1>;
+                                    STORM::examples::HohlraumEOS, 1,
+                                    STORM::examples::HohlraumOpacity<Vector3D, Grid>>;
 
     size_t N_base = 15000;
     size_t newPhotonsPerCell = 5;
@@ -498,10 +501,10 @@ int main(int argc, char *argv[])
     std::shared_ptr<STORM::CombPopulationControl<Vector3D, Grid>> popControl =
         std::make_shared<STORM::CombPopulationControl<Vector3D, Grid>>(grid, minPhotonsPerCell, 6.0);
 
-    STORM::MonteCarloManager<Vector3D, Grid> manager = STORM::CreateMonteCarloManager<Vector3D, Grid>(
+    STORM::MonteCarloManager<Vector3D, Grid, IMC> manager = STORM::CreateMonteCarloManager<Vector3D, Grid>(
         grid, physics, popControl, boundary);
 
-    std::vector<STORM::Particle<Vector3D, Grid>> particles;
+    manager.getParticles().clear();
 
     double dt = 1e-11;
     const double t_final = 3e-9;
@@ -529,14 +532,15 @@ int main(int argc, char *argv[])
     {
         if(step > 0 and (step % rebalanceInterval == 0 or step <= 2))
         {
-            if(Rebalance(grid, manager, cells, extensives, materialFlags, particles, rank))
+            if(Rebalance(grid, manager, cells, extensives, materialFlags,
+                         manager.getParticles(), rank))
             {
                 Ncells = grid.GetPointNo();
             }
         }
 
         auto stepStart = std::chrono::high_resolution_clock::now();
-        particles = manager.step(std::move(particles), dt);
+        manager.step(dt);
         double computeSec = std::chrono::duration<double>(std::chrono::high_resolution_clock::now() - stepStart).count();
         computeTotal += computeSec;
 
@@ -562,7 +566,8 @@ int main(int argc, char *argv[])
             }
             double globalMaxT = 0;
             double globalSumT = 0;
-            size_t localParticles = particles.size();
+            size_t localParticles =
+                std::as_const(manager).getParticles().size();
             size_t globalParticles = 0;
             MPI_Reduce(&localMaxT, &globalMaxT, 1, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
             MPI_Reduce(&localSumT, &globalSumT, 1, MPI_DOUBLE, MPI_SUM, 0, MPI_COMM_WORLD);

@@ -11,6 +11,7 @@
 #include "utils/RandomOnFace.hpp"
 #include "elementary/PointOps.hpp"
 #include "DensmoreOpacity.hpp"
+#include "radiation/ddmc/DDMCSampling.hpp"
 #include <planck_integral/planck_integral.hpp>
 
 namespace STORM {
@@ -40,7 +41,7 @@ public:
     void SetTemperature(double temp) { temperature_ = temp; }
     double GetTemperature() const { return temperature_; }
 
-    ParticleStatus apply(Particle<T, Grid> &particle) override
+    ParticleStatus apply(Particle<T> &particle) override
     {
         const auto &[ll, ur] = this->grid.GetBoxCoordinates();
         ParticleStatus status = ParticleStatus::DONE;
@@ -76,11 +77,35 @@ public:
     DDMCBoundaryFaceBehavior getDDMCBoundaryFaceBehavior(
         size_t faceIdx, size_t insideCellIndex, size_t outsidePointIndex) const override
     {
-        (void)faceIdx; (void)insideCellIndex; (void)outsidePointIndex;
+        (void)faceIdx;
+        T const outward = this->grid.GetMeshPoint(outsidePointIndex) -
+            this->grid.GetMeshPoint(insideCellIndex);
+        if(outward.x < -0.99 * fastabs(outward))
+        {
+            return DDMCBoundaryFaceBehavior::ThermalSource;
+        }
         return DDMCBoundaryFaceBehavior::ReflectingRigid;
     }
 
-    std::vector<Particle<T, Grid>> generateNewBoundaryParticles(double fullDt) override
+    DeviceBoundaryFaceBehavior getDeviceBoundaryFaceBehavior(
+        size_t faceIdx,
+        size_t insideCellIndex,
+        size_t outsidePointIndex) const override
+    {
+        (void)insideCellIndex;
+        (void)outsidePointIndex;
+        const auto &[ll, ur] = this->grid.GetBoxCoordinates();
+        const T faceCentre = this->grid.FaceCM(faceIdx);
+        const double scale =
+            std::max(1.0, std::abs(ll.x) + std::abs(ur.x));
+        if(std::abs(faceCentre.x - ll.x) <= 1.0e-12 * scale)
+        {
+            return DeviceBoundaryFaceBehavior::HostOnly;
+        }
+        return DeviceBoundaryFaceBehavior::ReflectingRigid;
+    }
+
+    std::vector<Particle<T>> generateNewBoundaryParticles(double fullDt) override
     {
         double T4 = boost::math::pow<4>(temperature_);
         std::uniform_real_distribution<double> unif(0, 1);
@@ -98,7 +123,7 @@ public:
         }
         double total = cdf[N_DENSMORE_GROUPS];
 
-        std::vector<Particle<T, Grid>> newParticles;
+        std::vector<Particle<T>> newParticles;
         size_t N = this->grid.GetPointNo();
 
         for(size_t i = 0; i < N; i++)
@@ -117,7 +142,7 @@ public:
                         for(size_t j = 0; j < Npercell_; j++)
                         {
                             newParticles.emplace_back();
-                            Particle<T, Grid> &p = newParticles.back();
+                            Particle<T> &p = newParticles.back();
                             p.location = RandomPointOnFace<T, Grid>(this->grid, faceIdx);
                             double mu = std::sqrt(unif(re));
                             p.velocity.x = mu;
@@ -134,7 +159,7 @@ public:
                                 {
                                     ++g;
                                 }
-                                p.frequency = boundaries_[g] + unif(re) * (boundaries_[g + 1] - boundaries_[g]);
+                                p.frequency = ddmc::SamplePlanckFrequencyInGroup(boundaries_.data(), N_DENSMORE_GROUPS, g, kT, unif(re));
                             }
                             else
                             {

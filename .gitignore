@@ -13,7 +13,29 @@ examples/marshak_wave_3/marshak_wave_3
 examples/marshak_wave_4/marshak_wave_4
 examples/densmore2012/densmore2012
 examples/moving_slab/moving_slab
+examples/moving_slab_mc_32/moving_slab_mc_32
+examples/ddmc_advection_pulse/ddmc_advection_pulse
+examples/ddmc_advection_interface/ddmc_advection_interface
+examples/crooked_pipe/crooked_pipe
 examples/till_compton_mc/till_compton_mc
 examples/*/output
 *.out
 *.err
+
+# Crash dumps and NFS silly-rename leftovers
+core
+core.*
+.nfs*
+
+# Example run artifacts (comparison binaries, plots, profiles)
+examples/**/densmore2012_*
+examples/densmore2012/densmore_gpu_vs_ref.png
+examples/**/*.pdf
+examples/*/*_run/*.png
+examples/**/*_profile*.txt
+
+# Olson benchmark executables (MPI and serial)
+examples/su_olson/su_olson
+examples/su_olson/su_olson_serial
+examples/olson_2d_2020/olson_2d_2020
+examples/olson_2d_2020/olson_2d_2020_serial

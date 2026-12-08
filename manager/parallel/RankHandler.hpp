@@ -36,7 +36,7 @@ class RankHandler
 {
 public:
     using index_t = uint32_t;
-    using MCParticle = MonteCarloParticle<T, Grid>;
+    using MCParticle = MonteCarloParticle<T>;
 
     RankHandler(size_t buffsize, const MPI_Comm &comm_world, const MPI_Comm &private_comm, std::shared_ptr<ReallocationAgent> &reallocationAgent, RDMA_Type rdma_type = RDMA_Type::AUTO_RDMA,
                 size_t minimalBuffSize = 50);
@@ -76,6 +76,8 @@ public:
     void UpdatePeerRemoteInfo(const ReallocationMetadata &metadata);
 
     bool UsesAsyncReallocation(void) const;
+
+    bool SupportsShrinkingReallocation(void) const;
 
     // todo: necessary?
     inline void LockSelfBuffer(void)
@@ -162,9 +164,9 @@ RankHandler<T, Grid>::RankHandler(size_t buffsize, const MPI_Comm &comm_world, c
     {
         this->other_rank = 1 - this->rank_internal;
 
-        this->particles_agent = RMAFactory::Create<MCParticle>(this->rdma_type, this->buffsize, this->comm);
-        this->av_agent = RMAFactory::Create<index_t>(this->rdma_type, this->buffsize, this->comm);
-        this->th_agent = RMAFactory::Create<index_t>(this->rdma_type, this->buffsize, this->comm);
+        this->particles_agent = RMAFactory::CreateResizable<MCParticle>(this->rdma_type, this->buffsize, this->comm);
+        this->av_agent = RMAFactory::CreateResizable<index_t>(this->rdma_type, this->buffsize, this->comm);
+        this->th_agent = RMAFactory::CreateResizable<index_t>(this->rdma_type, this->buffsize, this->comm);
         this->lengths_agent = RMAFactory::CreateOver<int>(this->rdma_type, this->lengths_storage, 2, this->comm);
 
         this->particles = this->particles_agent->GetLocalPointer();
@@ -708,7 +710,7 @@ void RankHandler<T, Grid>::Reallocate(double factor)
 
             if(this->buffsize >= oldBuffSize)
             {
-                std::memcpy(new_particles, this->particles, oldBuffSize * sizeof(MCParticle));
+                std::copy(this->particles, this->particles + oldBuffSize, new_particles);
                 std::memcpy(new_th, this->th, this->th_length * sizeof(index_t));
                 size_t difference = this->buffsize - oldBuffSize;
                 std::memcpy(new_av + difference, this->av, oldBuffSize * sizeof(index_t));
@@ -718,7 +720,7 @@ void RankHandler<T, Grid>::Reallocate(double factor)
             }
             else
             {
-                std::memcpy(new_particles, this->particles, this->buffsize * sizeof(MCParticle));
+                std::copy(this->particles, this->particles + this->buffsize, new_particles);
                 std::memcpy(new_th, this->th, this->buffsize * sizeof(index_t));
                 std::iota(new_av, new_av + this->buffsize, 0);
                 this->av_length = static_cast<int>(this->buffsize);
@@ -754,6 +756,12 @@ bool RankHandler<T, Grid>::UsesAsyncReallocation(void) const
            this->av_agent->SupportsAsyncReallocation() and
            this->th_agent->SupportsAsyncReallocation() and
            this->lengths_agent->SupportsAsyncReallocation();
+}
+
+template<typename T, typename Grid>
+bool RankHandler<T, Grid>::SupportsShrinkingReallocation(void) const
+{
+    return this->size_internal <= 1 or this->particles_agent->SupportsShrinkingReallocation();
 }
 
 template<typename T, typename Grid>
@@ -897,15 +905,16 @@ bool RankHandler<T, Grid>::TransferParticles(const std::vector<MCParticle> &part
             this->requestedFactor = static_cast<double>(peerUsed + Np) /
                                     static_cast<double>(this->peer_buffsize) * 1.5;
 
+            // The peer may deregister and replace all four regions as soon
+            // as it handles this request. Complete every operation posted
+            // with the old address/key before releasing the resize mutex.
+            this->particles_agent->QuiesceTarget(this->other_rank);
+            this->av_agent->QuiesceTarget(this->other_rank);
+            this->th_agent->QuiesceTarget(this->other_rank);
+            this->lengths_agent->QuiesceTarget(this->other_rank);
+
             if(this->UsesAsyncReallocation())
             {
-                // The peer may deregister and replace all four regions as soon
-                // as it handles this request. Complete every operation posted
-                // with the old address/key before releasing the resize mutex.
-                this->particles_agent->QuiesceTarget(this->other_rank);
-                this->av_agent->QuiesceTarget(this->other_rank);
-                this->th_agent->QuiesceTarget(this->other_rank);
-                this->lengths_agent->QuiesceTarget(this->other_rank);
                 this->remoteTHMutex->Unlock();
                 this->reallocationAgent->RequestReallocationAsync(this->peer_rank_world, this->requestedFactor);
                 this->requestedFactor = 1;

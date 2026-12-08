@@ -35,6 +35,8 @@ project(STORM
   DESCRIPTION "Scalable Three-dimensional Optimized RDMA Monte Carlo"
 )
 
+include(CTest)
+
 if(CMAKE_CXX_COMPILER_ID MATCHES "^(Intel|IntelLLVM)$")
   add_compile_options(-fp-model precise)
 endif()
@@ -78,6 +80,14 @@ option(STORM_WITH_VTK    "Build with VTK support for mesh output (requires MadVo
 option(STORM_WITH_HDF5   "Build with HDF5 support" OFF)
 option(STORM_BUILD_EXAMPLES "Build example programs" OFF)
 option(STORM_WITH_COMPTON "Build internal CMMC Compton support" ON)
+option(STORM_MONTECARLO_POLARIZATION
+       "Carry linear polarization (Stokes Q/U) on Monte Carlo packets" OFF)
+option(STORM_WITH_GPU     "Build Kokkos GPU transport support" OFF)
+option(STORM_GPU_PROFILING "Compile Kokkos profiling regions (requires STORM_WITH_GPU)" OFF)
+
+if(STORM_GPU_PROFILING AND NOT STORM_WITH_GPU)
+  message(FATAL_ERROR "STORM_GPU_PROFILING requires STORM_WITH_GPU=ON")
+endif()
 
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 
@@ -253,6 +263,10 @@ if(STORM_WITH_MPI)
   endif()
 endif()
 
+if(STORM_WITH_HDF5 AND EXISTS "${STORM_MADVORO_DIR}/io/hdf5/hdf5_utils.cpp")
+  list(APPEND STORM_SOURCES "${STORM_MADVORO_DIR}/io/hdf5/hdf5_utils.cpp")
+endif()
+
 if(STORM_SOURCES)
   add_library(storm ${STORM_SOURCES})
 else()
@@ -267,13 +281,113 @@ target_include_directories(storm INTERFACE
   $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
 )
 target_link_libraries(storm INTERFACE Boost::boost)
+option(STORM_OPTIMIZE_CPU_TRANSPORT
+  "Optimize CPU transport for x86-64-v3 (requires AVX2-compatible execution nodes)" OFF)
+if(STORM_OPTIMIZE_CPU_TRANSPORT)
+  if(STORM_WITH_GPU OR NOT CMAKE_CXX_COMPILER_ID MATCHES "^(GNU|Clang)$")
+    message(FATAL_ERROR "STORM_OPTIMIZE_CPU_TRANSPORT requires a CPU-only GNU or Clang build")
+  endif()
+  include(CheckCXXCompilerFlag)
+  check_cxx_compiler_flag("-march=x86-64-v3" STORM_COMPILER_HAS_X86_64_V3)
+  if(NOT STORM_COMPILER_HAS_X86_64_V3)
+    message(FATAL_ERROR "The compiler does not support -march=x86-64-v3")
+  endif()
+  # Keep Voronoi predicate arithmetic unfused. ISA tuning with the default
+  # contraction setting fails mesh construction on Crooked Pipe.
+  target_compile_options(storm INTERFACE
+    $<$<COMPILE_LANGUAGE:CXX>:-march=x86-64-v3>
+    $<$<COMPILE_LANGUAGE:CXX>:-ffp-contract=off>)
+  target_compile_definitions(storm INTERFACE STORM_CPU_VECTOR_INTERSECTION)
+endif()
+option(STORM_CPU_DIRECT_LOG
+  "Use direct log for CPU IMC exponential sampling (may change last-bit rounding)" OFF)
+if(STORM_CPU_DIRECT_LOG)
+  if(STORM_WITH_GPU)
+    message(FATAL_ERROR "STORM_CPU_DIRECT_LOG is currently validated for CPU-only builds")
+  endif()
+  target_compile_definitions(storm INTERFACE STORM_CPU_DIRECT_LOG)
+endif()
 if(OpenMP_CXX_FOUND)
   target_link_libraries(storm INTERFACE OpenMP::OpenMP_CXX)
+endif()
+
+if(STORM_WITH_GPU)
+  find_package(Kokkos CONFIG REQUIRED)
+  get_target_property(_storm_gpu_target_type storm TYPE)
+  if(_storm_gpu_target_type STREQUAL "INTERFACE_LIBRARY")
+    set(_storm_gpu_scope INTERFACE)
+  else()
+    set(_storm_gpu_scope PUBLIC)
+  endif()
+  target_compile_definitions(storm ${_storm_gpu_scope} STORM_WITH_GPU)
+
+  if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND
+     CMAKE_CXX_COMPILER MATCHES "(hipcc|amdclang\\+\\+)$")
+    target_compile_options(
+      storm ${_storm_gpu_scope} -fno-optimize-sibling-calls)
+  endif()
+
+  if(STORM_GPU_PROFILING)
+    target_compile_definitions(storm ${_storm_gpu_scope} STORM_GPU_PROFILING)
+  endif()
+  target_link_libraries(storm ${_storm_gpu_scope} Kokkos::kokkos)
+endif()
+
+if(STORM_MONTECARLO_POLARIZATION)
+  # Gates the Stokes state on Particle and the whole of radiation/Polarization.hpp.
+  # RICH defines the same macro from its own RICH_MONTECARLO_POLARIZATION option;
+  # defining it from both sides is harmless (identical -D), and this option is what
+  # lets a standalone STORM build -- and STORM's own regression tests -- exercise
+  # polarized transport without RICH.
+  if(STORM_SOURCES)
+    target_compile_definitions(storm PUBLIC MONTECARLO_POLARIZATION)
+  else()
+    target_compile_definitions(storm INTERFACE MONTECARLO_POLARIZATION)
+  endif()
 endif()
 
 if(STORM_WITH_MPI)
   target_compile_definitions(storm PUBLIC STORM_WITH_MPI MADVORO_WITH_MPI RICH_MPI SPATIAL_DS_WITH_MPI __WITH_MPI)
   target_link_libraries(storm PUBLIC MPI::MPI_CXX)
+  add_library(storm_static_physics_compile_test OBJECT EXCLUDE_FROM_ALL
+    examples/static_physics_compile.cpp)
+  target_link_libraries(storm_static_physics_compile_test PRIVATE storm)
+endif()
+
+if(BUILD_TESTING)
+  add_executable(storm_counter_rng_test tests/counter_rng_test.cpp)
+  target_link_libraries(storm_counter_rng_test PRIVATE storm)
+  add_test(NAME storm_counter_rng_test COMMAND storm_counter_rng_test)
+
+  if(STORM_MONTECARLO_POLARIZATION)
+    add_executable(storm_polarized_thomson_kernel_test tests/polarized_thomson_kernel_test.cpp)
+    target_link_libraries(storm_polarized_thomson_kernel_test PRIVATE storm)
+    add_test(NAME storm_polarized_thomson_kernel_test COMMAND storm_polarized_thomson_kernel_test)
+  endif()
+
+  add_executable(storm_postprocess_weight_split_test tests/postprocess_weight_split_test.cpp)
+  target_link_libraries(storm_postprocess_weight_split_test PRIVATE storm)
+  add_test(NAME storm_postprocess_weight_split_test COMMAND storm_postprocess_weight_split_test)
+
+  add_executable(storm_ddmc_interface_test tests/ddmc_interface_test.cpp)
+  target_link_libraries(storm_ddmc_interface_test PRIVATE storm)
+  add_test(NAME storm_ddmc_interface_test COMMAND storm_ddmc_interface_test)
+
+  add_test(NAME storm_mpi_launcher_config_test
+    COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_mpi_from_cmake_test.sh"
+            "${CMAKE_CURRENT_SOURCE_DIR}/regression_tests/run_mpi_from_cmake.sh")
+
+  if(STORM_WITH_MPI)
+    add_executable(storm_reallocation_agent_test tests/reallocation_agent_test.cpp)
+    target_link_libraries(storm_reallocation_agent_test PRIVATE storm)
+    add_test(NAME storm_reallocation_agent_test
+      COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 4
+              ${MPIEXEC_PREFLAGS} $<TARGET_FILE:storm_reallocation_agent_test>
+              ${MPIEXEC_POSTFLAGS})
+    set_tests_properties(storm_reallocation_agent_test PROPERTIES
+      PROCESSORS 4
+      TIMEOUT 15)
+  endif()
 endif()
 
 set(STORM_CMMC_DIR "${CMAKE_CURRENT_SOURCE_DIR}/deps/CMMC/src")
@@ -291,7 +405,8 @@ if(STORM_WITH_COMPTON)
       "${STORM_CMMC_DIR}. Run git submodule update --init --recursive")
   endif()
   target_sources(storm_cmmc PRIVATE
-    "${STORM_CMMC_DIR}/compton_matrix_mc.cpp")
+    "${STORM_CMMC_DIR}/compton_matrix_mc.cpp"
+    radiation/compton/ComptonDetailedBalance.cpp)
   target_include_directories(storm_cmmc PRIVATE "${STORM_CMMC_DIR}")
   target_include_directories(storm INTERFACE
     $<BUILD_INTERFACE:${STORM_CMMC_DIR}>)
@@ -301,14 +416,49 @@ if(STORM_WITH_COMPTON)
     target_link_libraries(storm_cmmc PUBLIC MPI::MPI_CXX)
   endif()
   target_compile_definitions(storm INTERFACE STORM_WITH_COMPTON)
+
+  # MACE deterministic Compton tables (submodule deps/MACE, branch
+  # cpp-library-mpi).  MACE is C++23; only storm_mace's own translation unit
+  # sees it, so STORM keeps its language standard.
+  set(STORM_MACE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/deps/MACE")
+  if(NOT EXISTS "${STORM_MACE_DIR}/src/compton_table/compton_table.hpp")
+    message(FATAL_ERROR
+      "Compton support requires the MACE submodule (branch cpp-library-mpi) at "
+      "${STORM_MACE_DIR}. Run git submodule update --init --recursive")
+  endif()
+  set(MACE_BUILD_PYTHON OFF CACHE BOOL "" FORCE)
+  set(MACE_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+  set(MACE_ENABLE_MPI ${STORM_WITH_MPI} CACHE BOOL "" FORCE)
+  set(MACE_PLANCK_INTEGRAL_HEADER "${STORM_CMMC_DIR}/planck_integral/planck_integral.hpp"
+      CACHE FILEPATH "" FORCE)
+  add_subdirectory("${STORM_MACE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/mace" EXCLUDE_FROM_ALL)
+  add_library(storm_mace STATIC
+    radiation/compton/MACEComptonBackend.cpp)
+  set_target_properties(storm_mace PROPERTIES CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON)
+  target_include_directories(storm_mace PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+  # PRIVATE: the C++23 requirement and MACE's include paths stay in storm_mace.
+  if(STORM_WITH_MPI)
+    target_compile_definitions(storm_mace PRIVATE STORM_WITH_MPI)
+    target_link_libraries(storm_mace PRIVATE mace_table_mpi)
+  else()
+    target_link_libraries(storm_mace PRIVATE mace_core)
+  endif()
+  # EnforceComptonDetailedBalance lives in storm_cmmc (CMMC's units and Planck integrals).
+  target_link_libraries(storm_mace PRIVATE storm_cmmc)
 else()
   message(STATUS "STORM Compton support disabled")
 endif()
 get_target_property(_storm_type storm TYPE)
 if(_storm_type STREQUAL "INTERFACE_LIBRARY")
   target_link_libraries(storm INTERFACE storm_cmmc)
+  if(TARGET storm_mace)
+    target_link_libraries(storm INTERFACE storm_mace)
+  endif()
 else()
   target_link_libraries(storm PUBLIC storm_cmmc)
+  if(TARGET storm_mace)
+    target_link_libraries(storm PUBLIC storm_mace)
+  endif()
 endif()
 
 if(STORM_WITH_IBV)
@@ -331,19 +481,19 @@ message(STATUS "STORM RDMA backends: IBV=${STORM_WITH_IBV}, OFI=${STORM_WITH_OFI
 if(STORM_WITH_VTK)
   target_compile_definitions(storm PUBLIC MADVORO_WITH_VTK)
   target_link_libraries(storm PUBLIC ${VTK_LIBRARIES})
+  get_target_property(_storm_vtk_target_type storm TYPE)
+  if(NOT _storm_vtk_target_type STREQUAL "INTERFACE_LIBRARY")
+    vtk_module_autoinit(TARGETS storm MODULES ${VTK_LIBRARIES})
+  endif()
 endif()
 
 if(STORM_WITH_HDF5)
-  target_compile_definitions(storm PUBLIC STORM_WITH_HDF5)
+  target_compile_definitions(storm PUBLIC STORM_WITH_HDF5 MADVORO_WITH_HDF5)
   target_include_directories(storm PUBLIC ${HDF5_INCLUDE_DIRS})
   target_link_libraries(storm PUBLIC ${HDF5_LIBRARIES})
 endif()
 
 # ---------- Examples ----------
-if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR AND STORM_BUILD_EXAMPLES)
-  include(CTest)
-endif()
-
 if(STORM_BUILD_EXAMPLES)
   add_subdirectory(examples)
 endif()
@@ -361,7 +511,31 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     PATTERN "cmake" EXCLUDE
   )
 
-  install(TARGETS storm storm_cmmc EXPORT STORMTargets)
+  set(_storm_export_targets storm storm_cmmc)
+  if(TARGET storm_mace)
+    list(APPEND _storm_export_targets storm_mace)
+    if(TARGET mace_core)
+      get_target_property(_mace_core_inc mace_core INTERFACE_INCLUDE_DIRECTORIES)
+      if(_mace_core_inc)
+        set(_mace_core_build_inc "")
+        foreach(_inc IN LISTS _mace_core_inc)
+          if(_inc MATCHES "^\\$<")
+            list(APPEND _mace_core_build_inc "${_inc}")
+          else()
+            list(APPEND _mace_core_build_inc "$<BUILD_INTERFACE:${_inc}>")
+          endif()
+        endforeach()
+        set_target_properties(mace_core PROPERTIES
+          INTERFACE_INCLUDE_DIRECTORIES "${_mace_core_build_inc}")
+      endif()
+      list(APPEND _storm_export_targets mace_core)
+    endif()
+    if(TARGET mace_table_mpi)
+      list(APPEND _storm_export_targets mace_table_mpi)
+    endif()
+  endif()
+
+  install(TARGETS ${_storm_export_targets} EXPORT STORMTargets)
   install(EXPORT STORMTargets
     NAMESPACE STORM::
     DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/STORM

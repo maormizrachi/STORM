@@ -7,17 +7,19 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <mpi.h>
 #include "../particle/Particle.hpp"
 #include "../physics/MonteCarloPhysics.hpp"
 #include "../population/PopulationControl.hpp"
 #include "../boundary/BoundaryCondition.hpp"
 #include "MonteCarloConfig.hpp"
-#include "parallel/MonteCarloManagerLegacy.hpp"
-#include "parallel/RDMAMonteCarloManager.hpp"
-#include "parallel/TwoSidedMonteCarloManager.hpp"
+#include "MonteCarloManager.hpp"
+#include "communication/RDMACommunicationEngine.hpp"
+#include "communication/P2PCommunicationEngine.hpp"
 
-namespace STORM {
+namespace STORM
+{
 
 enum class ManagerType
 {
@@ -35,87 +37,26 @@ enum class RDMAEngine
     Auto
 };
 
-template<typename T, typename Grid>
-class MonteCarloManager
-{
-    using MCParticle = Particle<T, Grid>;
-
-    struct Concept
-    {
-        virtual ~Concept() = default;
-        virtual std::vector<MCParticle> step(std::vector<MCParticle> &&particles, dt_t fullDt) = 0;
-        virtual std::vector<size_t> &GetCellsStepsCounters() = 0;
-        virtual const std::vector<size_t> &GetCellsStepsCounters() const = 0;
-        virtual std::vector<size_t> &GetBeginningParticleCount() = 0;
-        virtual const std::vector<size_t> &GetBeginningParticleCount() const = 0;
-    };
-
-    template<typename Impl>
-    struct Model : Concept
-    {
-        Impl impl;
-
-        template<typename... Args>
-        explicit Model(Args &&...args) : impl(std::forward<Args>(args)...) {}
-
-        std::vector<MCParticle> step(std::vector<MCParticle> &&particles, dt_t fullDt) override
-        {
-            return impl.step(std::move(particles), fullDt);
-        }
-        std::vector<size_t> &GetCellsStepsCounters() override { return impl.GetCellsStepsCounters(); }
-        const std::vector<size_t> &GetCellsStepsCounters() const override { return impl.GetCellsStepsCounters(); }
-        std::vector<size_t> &GetBeginningParticleCount() override { return impl.GetBeginningParticleCount(); }
-        const std::vector<size_t> &GetBeginningParticleCount() const override { return impl.GetBeginningParticleCount(); }
-    };
-
-    std::unique_ptr<Concept> impl_;
-
-public:
-    MonteCarloManager() = default;
-    MonteCarloManager(MonteCarloManager &&) = default;
-    MonteCarloManager &operator=(MonteCarloManager &&) = default;
-
-    template<typename Impl, typename... Args>
-    static MonteCarloManager Create(Args &&...args)
-    {
-        MonteCarloManager mgr;
-        mgr.impl_ = std::make_unique<Model<Impl>>(std::forward<Args>(args)...);
-        return mgr;
-    }
-
-    std::vector<MCParticle> step(std::vector<MCParticle> &&particles, dt_t fullDt)
-    {
-        return impl_->step(std::move(particles), fullDt);
-    }
-
-    std::vector<size_t> &GetCellsStepsCounters() { return impl_->GetCellsStepsCounters(); }
-    const std::vector<size_t> &GetCellsStepsCounters() const { return impl_->GetCellsStepsCounters(); }
-    std::vector<size_t> &GetBeginningParticleCount() { return impl_->GetBeginningParticleCount(); }
-    const std::vector<size_t> &GetBeginningParticleCount() const { return impl_->GetBeginningParticleCount(); }
-};
-
 inline RDMA_Type ToRDMAType(RDMAEngine engine)
 {
     switch(engine)
     {
-        case RDMAEngine::IBV:  return RDMA_Type::IBV_RDMA;
-        case RDMAEngine::OFI:  return RDMA_Type::OFI_RDMA;
-        case RDMAEngine::MPI:  return RDMA_Type::MPI_RMA;
-        case RDMAEngine::Auto: return RDMA_Type::AUTO_RDMA;
+    case RDMAEngine::IBV:
+        return RDMA_Type::IBV_RDMA;
+    case RDMAEngine::OFI:
+        return RDMA_Type::OFI_RDMA;
+    case RDMAEngine::MPI:
+        return RDMA_Type::MPI_RMA;
+    case RDMAEngine::Auto:
+        return RDMA_Type::AUTO_RDMA;
     }
     return RDMA_Type::AUTO_RDMA;
 }
 
-template<typename T, typename Grid>
-MonteCarloManager<T, Grid> CreateMonteCarloManager(
-    const Grid &grid,
-    const std::shared_ptr<MonteCarloPhysics<T, Grid>> &physics,
-    const std::shared_ptr<PopulationControl<T, Grid>> &populationControl,
-    const std::shared_ptr<BoundaryCondition<T, Grid>> &boundaryCondition,
-    ManagerType managerType = ManagerType::Auto,
-    RDMAEngine rdmaEngine = RDMAEngine::OFI,
-    const MonteCarloConfig &config = MonteCarloConfig(),
-    const MPI_Comm &comm = MPI_COMM_WORLD)
+template<class T, class Grid>
+std::unique_ptr<CommunicationEngine<T>> CreateCommunicationEngine(
+    const Grid &grid, ManagerType managerType, RDMAEngine rdmaEngine,
+    const MonteCarloConfig &config, MPI_Comm comm)
 {
     int rank = 0;
     MPI_Comm_rank(comm, &rank);
@@ -128,49 +69,59 @@ MonteCarloManager<T, Grid> CreateMonteCarloManager(
         }
     };
 
+    std::unique_ptr<CommunicationEngine<T>> engine;
     switch(managerType)
     {
-        case ManagerType::Auto:
+    case ManagerType::Auto:
+        try
         {
-            // Fallback chain: (1) native RDMA through OFI/libfabric -> (2) P2P.
-            // The old IBV backend is kept for explicit requests only.
-            try
-            {
-                log("Trying RDMA with OFI (libfabric)...");
-                auto mgr = MonteCarloManager<T, Grid>::template Create<RDMAMonteCarloManager<T, Grid>>(
-                    grid, physics, populationControl, boundaryCondition, config, comm, RDMA_Type::OFI_RDMA);
-                log("Using RDMA with OFI (libfabric)");
-                return mgr;
-            }
-            catch(const std::exception &e)
-            {
-                log(std::string("RDMA+OFI unavailable: ") + e.what());
-            }
-
-            log("Falling back to P2P (two-sided MPI)...");
-            auto mgr = MonteCarloManager<T, Grid>::template Create<TwoSidedMonteCarloManager<T, Grid>>(
-                grid, physics, populationControl, boundaryCondition, comm);
-            log("Using P2P (two-sided MPI)");
-            return mgr;
+            engine = std::make_unique<RDMACommunicationEngine<T, Grid>>(grid, config, comm, RDMA_Type::OFI_RDMA);
+            log("Using RDMA with OFI (libfabric)");
+            break;
         }
-
-        case ManagerType::RDMA:
-            return MonteCarloManager<T, Grid>::template Create<RDMAMonteCarloManager<T, Grid>>(
-                grid, physics, populationControl, boundaryCondition, config, comm, ToRDMAType(rdmaEngine));
-
-        case ManagerType::Legacy:
-            return MonteCarloManager<T, Grid>::template Create<MonteCarloManagerLegacy<T, Grid>>(
-                grid, physics, populationControl, boundaryCondition, config, comm, ToRDMAType(rdmaEngine));
-
-        case ManagerType::P2P:
-            return MonteCarloManager<T, Grid>::template Create<TwoSidedMonteCarloManager<T, Grid>>(
-                grid, physics, populationControl, boundaryCondition, comm);
+        catch(const std::exception &e)
+        {
+            log(std::string("RDMA+OFI unavailable: ") + e.what());
+            engine = std::make_unique<P2PCommunicationEngine<T, Grid>>(grid, config, comm);
+            log("Using P2P (two-sided MPI)");
+        }
+        break;
+    case ManagerType::P2P:
+        engine = std::make_unique<P2PCommunicationEngine<T, Grid>>(grid, config, comm);
+        log("Using P2P (two-sided MPI)");
+        break;
+    case ManagerType::Legacy:
+        log("Legacy manager is deprecated; using the unified manager with RDMA");
+        engine = std::make_unique<RDMACommunicationEngine<T, Grid>>(grid, config, comm, ToRDMAType(rdmaEngine));
+        break;
+    case ManagerType::RDMA:
+        engine = std::make_unique<RDMACommunicationEngine<T, Grid>>(grid, config, comm, ToRDMAType(rdmaEngine));
+        break;
+    default:
+        throw std::runtime_error("Unknown ManagerType");
     }
-    throw std::runtime_error("Unknown ManagerType");
+    return engine;
+}
+
+template<typename T, typename Grid, typename Physics>
+MonteCarloManager<T, Grid, Physics> CreateMonteCarloManager(
+    const Grid &grid,
+    const std::shared_ptr<Physics> &physics,
+    const std::shared_ptr<PopulationControl<T, Grid>> &populationControl,
+    const std::shared_ptr<BoundaryCondition<T, Grid>> &boundaryCondition,
+    ManagerType managerType = ManagerType::Auto,
+    RDMAEngine rdmaEngine = RDMAEngine::OFI,
+    const MonteCarloConfig &config = MonteCarloConfig(),
+    const MPI_Comm &comm = MPI_COMM_WORLD)
+{
+    static_assert(std::is_base_of<MonteCarloPhysics<T, Grid>, Physics>::value,
+                  "Physics must derive from MonteCarloPhysics<T, Grid>");
+
+    std::unique_ptr<CommunicationEngine<T>> engine = CreateCommunicationEngine<T>(grid, managerType, rdmaEngine, config, comm);
+    return MonteCarloManager<T, Grid, Physics>(
+        grid, physics, populationControl, boundaryCondition, config, std::move(engine));
 }
 
 } // namespace STORM
-
 #endif // STORM_WITH_MPI
-
 #endif // STORM_MONTE_CARLO_MANAGER_FACTORY_HPP

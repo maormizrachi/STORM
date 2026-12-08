@@ -1,0 +1,251 @@
+#ifndef STORM_RDMA_SEND_BUFFER_PROTOCOL_HPP
+#define STORM_RDMA_SEND_BUFFER_PROTOCOL_HPP
+
+template<typename T, typename Grid>
+typename RDMACommunicationEngine<T, Grid>::RegisteredSendBuffer_t &RDMACommunicationEngine<T, Grid>::GetSendBuffer(rank_t rank)
+{
+    assert(rank >= 0);
+    assert(rank < static_cast<rank_t>(this->sendBuffers.size()));
+    return this->sendBuffers[static_cast<size_t>(rank)];
+}
+
+template<typename T, typename Grid>
+void RDMACommunicationEngine<T, Grid>::QueueReadySendBuffer(rank_t rank)
+{
+    assert(rank >= 0);
+    assert(rank < static_cast<rank_t>(this->sendBufferReadyQueued.size()));
+    size_t rankIndex = static_cast<size_t>(rank);
+    if(this->sendBufferReadyQueued[rankIndex])
+    {
+        return;
+    }
+    this->sendBufferReadyQueued[rankIndex] = 1;
+    this->readySendBufferRanks.push_back(rank);
+}
+
+template<typename T, typename Grid>
+void RDMACommunicationEngine<T, Grid>::MarkSendBufferEmpty(rank_t rank)
+{
+    assert(rank >= 0);
+    assert(rank < static_cast<rank_t>(this->sendBuffers.size()));
+    size_t rankIndex = static_cast<size_t>(rank);
+    this->sendBuffers[rankIndex].clear();
+    this->sendBufferReadyQueued[rankIndex] = 0;
+    if(this->sendBufferActive[rankIndex])
+    {
+        this->sendBufferActive[rankIndex] = 0;
+        assert(this->sendBufferPendingRanks > 0);
+        this->sendBufferPendingRanks--;
+    }
+}
+
+template<typename T, typename Grid>
+void RDMACommunicationEngine<T, Grid>::ResetSendBuffers(void)
+{
+    for(rank_t rank : this->sendBufferActiveRanks)
+    {
+        if(rank < 0 or rank >= static_cast<rank_t>(this->sendBuffers.size()))
+        {
+            continue;
+        }
+        this->sendBuffers[static_cast<size_t>(rank)].clear();
+    }
+    std::fill(this->sendBufferActive.begin(), this->sendBufferActive.end(), 0);
+    std::fill(this->sendBufferListed.begin(), this->sendBufferListed.end(), 0);
+    std::fill(this->sendBufferReadyQueued.begin(), this->sendBufferReadyQueued.end(), 0);
+    this->sendBufferActiveRanks.clear();
+    this->readySendBufferRanks.clear();
+    this->readySendBufferCursor = 0;
+    this->sendBufferPendingRanks = 0;
+    this->sendBufferPendingParticles = 0;
+}
+
+template<typename T, typename Grid>
+void RDMACommunicationEngine<T, Grid>::ReleaseSendBufferRegistrations(void)
+{
+    for(RegisteredSendBuffer_t &buffer : this->sendBuffers)
+    {
+        buffer.ReleaseRegistration();
+    }
+}
+
+template<typename T, typename Grid>
+void RDMACommunicationEngine<T, Grid>::NoteSendBufferGrowth(rank_t rank, size_t previousSize, const RegisteredSendBuffer_t &buffer, size_t addedParticles)
+{
+    this->sendBufferPendingParticles += addedParticles;
+    if(addedParticles > 0 and previousSize == 0 and not buffer.empty())
+    {
+        assert(rank >= 0);
+        assert(rank < static_cast<rank_t>(this->sendBufferActive.size()));
+        size_t rankIndex = static_cast<size_t>(rank);
+        if(not this->sendBufferActive[rankIndex])
+        {
+            if(this->config.sendBufferMaxAgeMicroseconds != 0)
+                this->sendBufferBirth[rankIndex] = std::chrono::steady_clock::now();
+            this->sendBufferActive[rankIndex] = 1;
+            this->sendBufferPendingRanks++;
+        }
+        if(not this->sendBufferListed[rankIndex])
+        {
+            this->sendBufferListed[rankIndex] = 1;
+            this->sendBufferActiveRanks.push_back(rank);
+        }
+    }
+    if(previousSize < this->config.sendBufferMinSize and buffer.size() >= this->config.sendBufferMinSize)
+    {
+        this->QueueReadySendBuffer(rank);
+    }
+}
+
+template<typename T, typename Grid>
+void RDMACommunicationEngine<T, Grid>::NoteSendBufferFlush(rank_t rank, size_t flushedParticles)
+{
+    assert(this->sendBufferPendingParticles >= flushedParticles);
+    this->sendBufferPendingParticles -= flushedParticles;
+    this->sendBuffers[rank].Consume(flushedParticles);
+    if(this->sendBuffers[rank].empty()) this->MarkSendBufferEmpty(rank);
+    else this->QueueReadySendBuffer(rank);
+}
+
+template<typename T, typename Grid>
+void RDMACommunicationEngine<T, Grid>::FlushSendBuffers(bool flushSmallBuffers)
+{
+    if(this->sendBufferPendingRanks == 0)
+    {
+        return;
+    }
+    const bool usesAsyncReallocation = this->UsesAsyncReallocation();
+
+    auto flushRankIfReady = [&](rank_t toRank, bool allowIdleFlush)
+    {
+        if(toRank < 0 or toRank >= static_cast<rank_t>(this->sendBuffers.size()))
+        {
+            return;
+        }
+        size_t rankIndex = static_cast<size_t>(toRank);
+        if(not this->sendBufferActive[rankIndex])
+        {
+            return;
+        }
+        RegisteredSendBuffer_t &particles = this->sendBuffers[rankIndex];
+        if(particles.empty())
+        {
+            this->MarkSendBufferEmpty(toRank);
+            return;
+        }
+        bool thresholdFlush = particles.size() >= this->config.sendBufferMinSize;
+        bool idleFlush = allowIdleFlush;
+        if(not thresholdFlush and not idleFlush)
+        {
+            return;
+        }
+        if(usesAsyncReallocation and this->reallocationAgent->IsPendingReallocation(toRank))
+        {
+            this->QueueReadySendBuffer(toRank);
+            return;
+        }
+        RankHandler_t *remoteHandler = this->rankHandlers[toRank];
+        size_t flushedParticles = 0;
+        uint32_t sourceLkey = particles.SourceLkey(
+            remoteHandler, remoteHandler->SupportsPersistentSendSourceRegistration());
+        if(this->fixedTransportActive)
+            flushedParticles = remoteHandler->TransferParticlePrefix(particles.data(), particles.size(), sourceLkey);
+        else if(remoteHandler->TransferParticles(particles.data(), particles.size(), sourceLkey))
+            flushedParticles = particles.size();
+        if(flushedParticles == 0)
+        {
+            this->ProgressReallocations();
+            this->QueueReadySendBuffer(toRank);
+            return;
+        }
+        this->transfersCounter++;
+        this->NoteSendBufferFlush(toRank, flushedParticles);
+    };
+
+    size_t readyEntries = this->readySendBufferRanks.size() - this->readySendBufferCursor;
+    for(size_t readyIndex = 0; readyIndex < readyEntries; readyIndex++)
+    {
+        rank_t toRank = this->readySendBufferRanks[this->readySendBufferCursor++];
+        if(toRank >= 0 and toRank < static_cast<rank_t>(this->sendBufferReadyQueued.size()))
+        {
+            this->sendBufferReadyQueued[static_cast<size_t>(toRank)] = 0;
+        }
+        flushRankIfReady(toRank, true);
+    }
+    if(this->readySendBufferCursor >= this->readySendBufferRanks.size())
+    {
+        this->readySendBufferRanks.clear();
+        this->readySendBufferCursor = 0;
+    }
+    else if(this->readySendBufferCursor > 1024 and this->readySendBufferCursor * 2 > this->readySendBufferRanks.size())
+    {
+        this->readySendBufferRanks.erase(this->readySendBufferRanks.begin(),
+                                         this->readySendBufferRanks.begin() + static_cast<std::ptrdiff_t>(this->readySendBufferCursor));
+        this->readySendBufferCursor = 0;
+    }
+
+    if(flushSmallBuffers or this->config.sendBufferMaxAgeMicroseconds != 0)
+    {
+        const auto now = std::chrono::steady_clock::now();
+        for(size_t index = 0; index < this->sendBufferActiveRanks.size();)
+        {
+            rank_t toRank = this->sendBufferActiveRanks[index];
+            if(toRank < 0 or toRank >= static_cast<rank_t>(this->sendBuffers.size()))
+            {
+                this->sendBufferActiveRanks[index] = this->sendBufferActiveRanks.back();
+                this->sendBufferActiveRanks.pop_back();
+                continue;
+            }
+            size_t rankIndex = static_cast<size_t>(toRank);
+            if(not this->sendBufferActive[rankIndex])
+            {
+                this->sendBufferListed[rankIndex] = 0;
+                this->sendBufferActiveRanks[index] = this->sendBufferActiveRanks.back();
+                this->sendBufferActiveRanks.pop_back();
+                continue;
+            }
+            const bool expired = this->config.sendBufferMaxAgeMicroseconds != 0 and
+                now - this->sendBufferBirth[rankIndex] >=
+                    std::chrono::microseconds(this->config.sendBufferMaxAgeMicroseconds);
+            if(flushSmallBuffers or expired) flushRankIfReady(toRank, true);
+            if(not this->sendBufferActive[rankIndex])
+            {
+                this->sendBufferListed[rankIndex] = 0;
+                this->sendBufferActiveRanks[index] = this->sendBufferActiveRanks.back();
+                this->sendBufferActiveRanks.pop_back();
+                continue;
+            }
+            index++;
+        }
+    }
+}
+
+template<typename T, typename Grid>
+void RDMACommunicationEngine<T, Grid>::FlushAllSendBuffers(void)
+{
+    this->FlushSendBuffers(true);
+}
+
+template<typename T, typename Grid>
+bool RDMACommunicationEngine<T, Grid>::AllSendBuffersEmpty(void) const
+{
+    if(this->sendBufferPendingParticles == 0)
+    {
+        return true;
+    }
+    for(rank_t rank : this->sendBufferActiveRanks)
+    {
+        if(rank < 0 or rank >= static_cast<rank_t>(this->sendBuffers.size()))
+        {
+            continue;
+        }
+        size_t rankIndex = static_cast<size_t>(rank);
+        if(this->sendBufferActive[rankIndex] and not this->sendBuffers[rankIndex].empty())
+        {
+            return false;
+        }
+    }
+    return false;
+}
+
+#endif // STORM_RDMA_SEND_BUFFER_PROTOCOL_HPP

@@ -1,4 +1,4 @@
-# Build one executable for every regression example.
+# Build regression examples, with a second target for dual-mode examples.
 #
 # REGRESSION_INFO is deliberately the source of truth here as well as for
 # regression_tests/run_all.sh.  A new example therefore only needs a
@@ -29,6 +29,36 @@ foreach(_storm_info_file IN LISTS _storm_example_info_files)
   get_filename_component(_storm_example_dir "${_storm_info_file}" DIRECTORY)
   get_filename_component(_storm_example_name "${_storm_example_dir}" NAME)
 
+  # The Hillier benchmark reads Stokes Q and U off the observer, and those
+  # accessors are compiled out without MONTECARLO_POLARIZATION -- so the example
+  # does not merely misbehave, it fails to compile.  Examples build as one group,
+  # so that failure would take every other regression test down with it.  Skip it
+  # instead, loudly.
+  if((_storm_example_name STREQUAL "hillier_polarization" OR
+      _storm_example_name STREQUAL "shapiro_sutherland_polarization") AND
+     NOT STORM_MONTECARLO_POLARIZATION)
+    message(STATUS
+      "STORM: skipping example ${_storm_example_name} -- it needs "
+      "-DSTORM_MONTECARLO_POLARIZATION=ON")
+    continue()
+  endif()
+
+  # Runtime regression variants may reuse a target built from another example
+  # directory.  This keeps one source of truth for cases that differ only by
+  # command-line arguments, such as IMC and DDMC.
+  file(STRINGS "${_storm_info_file}" _storm_build_target_lines
+    REGEX "^[ \\t]*BUILD_TARGET[ \\t]*=")
+  if(_storm_build_target_lines)
+    list(GET _storm_build_target_lines 0 _storm_build_target_line)
+    string(REGEX REPLACE
+      "^[^=]*=[ \\t]*[\"']?([^\"' \\t]+)[\"']?.*$" "\\1"
+      _storm_build_target "${_storm_build_target_line}")
+    if(TARGET "${_storm_build_target}")
+      message(STATUS "STORM regression example: ${_storm_example_name} reuses ${_storm_build_target}")
+      continue()
+    endif()
+  endif()
+
   # REGRESSION_INFO is shell-sourceable, but CMake only needs the TAGS value
   # to decide whether an MPI-only example is available in this build.
   file(STRINGS "${_storm_info_file}" _storm_tags_lines
@@ -40,7 +70,9 @@ foreach(_storm_info_file IN LISTS _storm_example_info_files)
     set(_storm_example_requires_mpi OFF)
   endif()
 
-  if(_storm_example_requires_mpi AND NOT STORM_WITH_MPI AND NOT MPI)
+  file(STRINGS "${_storm_info_file}" _storm_dual_mode
+    REGEX "^DUAL_MODE=1$")
+  if(_storm_example_requires_mpi AND NOT _storm_dual_mode AND NOT STORM_WITH_MPI AND NOT MPI)
     message(STATUS
       "Skipping ${_storm_example_name}: REGRESSION_INFO marks it as MPI "
       "but this build has MPI disabled")
@@ -105,17 +137,32 @@ foreach(_storm_info_file IN LISTS _storm_example_info_files)
   set_target_properties("${_storm_example_name}" PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${_storm_example_dir}")
 
+  # Keep a stable serial target name in both MPI and standalone serial builds.
+  # Both targets share the main source and reference-data directory.
+  if(_storm_dual_mode)
+    add_executable("${_storm_example_name}_serial"
+      ${_storm_example_sources} ${_storm_example_extra_sources})
+    target_link_libraries("${_storm_example_name}_serial" PRIVATE storm)
+    target_include_directories("${_storm_example_name}_serial" PRIVATE ${_storm_example_include_dirs})
+    target_compile_definitions("${_storm_example_name}_serial" PRIVATE
+      "STORM_DATA_DIR=\"${_storm_example_dir}\"")
+    target_compile_options("${_storm_example_name}_serial" PRIVATE
+      -USTORM_WITH_MPI -UMADVORO_WITH_MPI -URICH_MPI -USPATIAL_DS_WITH_MPI -U__WITH_MPI)
+    set_target_properties("${_storm_example_name}_serial" PROPERTIES
+      RUNTIME_OUTPUT_DIRECTORY "${_storm_example_dir}")
+  endif()
+
   if(NOT _storm_example_requires_mpi AND STORM_WITH_MPI)
     target_compile_options("${_storm_example_name}" PRIVATE
       -USTORM_WITH_MPI -UMADVORO_WITH_MPI -URICH_MPI
       -USPATIAL_DS_WITH_MPI -U__WITH_MPI)
   endif()
 
-  if(_storm_example_name STREQUAL "cartesian_parallel_check" AND
-     BUILD_TESTING AND MPIEXEC_EXECUTABLE)
-    add_test(NAME cartesian_parallel_check
-      COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 4
-              $<TARGET_FILE:cartesian_parallel_check>)
+  if(STORM_WITH_VTK)
+    vtk_module_autoinit(TARGETS "${_storm_example_name}" MODULES ${VTK_LIBRARIES})
+    if(_storm_dual_mode)
+      vtk_module_autoinit(TARGETS "${_storm_example_name}_serial" MODULES ${VTK_LIBRARIES})
+    endif()
   endif()
 
   message(STATUS "STORM regression example: ${_storm_example_name}")

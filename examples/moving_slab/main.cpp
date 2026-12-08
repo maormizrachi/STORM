@@ -8,7 +8,8 @@
  * frequency-dependent transport with Doppler shifts, DDMC acceleration.
  *
  * Usage:
- *   mpirun -np N ./moving_slab [newPhotonsPerCell]
+ *   mpirun -np N ./moving_slab [newPhotonsPerCell] [endTimeFraction]
+ *       [ddmcInterfaceTargetWeightRatio]
  */
 
 #include <array>
@@ -21,6 +22,7 @@
 #include <vector>
 #include <string>
 #include <algorithm>
+#include <utility>
 #include <mpi.h>
 #include "examples/Vector3D.hpp"
 #include "MadVoro/Voronoi3D.hpp"
@@ -152,11 +154,11 @@ static std::vector<Vector3D> BuildAllPoints(double t, double vSlab, double L_sla
 // ============================================================
 // SyncParticleCellIDs: keep particle.cellID in sync with
 // the current cell's ID (like RICH's MonteCarloManager3D
-// wrappers and Voronoi3DMovement.cpp post-UNC sync).
+// wrappers and STORM movement adapter post-UNC sync).
 // ============================================================
 
 static void SyncParticleCellIDs(const std::vector<MovingSlabCell> &cells,
-                                std::vector<STORM::Particle<Vector3D, Grid>> &particles)
+                                std::vector<STORM::Particle<Vector3D>> &particles)
 {
     size_t N = cells.size();
     for(auto &p : particles)
@@ -172,11 +174,12 @@ static void SyncParticleCellIDs(const std::vector<MovingSlabCell> &cells,
 // Rebalance: redistribute cells across MPI ranks
 // ============================================================
 
+template<typename Physics>
 static bool Rebalance(Grid &grid,
-                      STORM::MonteCarloManager<Vector3D, Grid> &manager,
+                      STORM::MonteCarloManager<Vector3D, Grid, Physics> &manager,
                       std::vector<MovingSlabCell> &cells,
                       std::vector<MovingSlabExtensives> &extensives,
-                      std::vector<STORM::Particle<Vector3D, Grid>> &particles,
+                      std::vector<STORM::Particle<Vector3D>> &particles,
                       int rank)
 {
     size_t N = grid.GetPointNo();
@@ -250,12 +253,13 @@ static bool Rebalance(Grid &grid,
 // Remesh: move points with the slab, rebuild tessellation
 // ============================================================
 
+template<typename Physics>
 static void Remesh(Grid &grid, double vSlab, double L_slab, double xSym,
                    double prevTime, double nowTime,
                    std::vector<MovingSlabCell> &cells,
                    std::vector<MovingSlabExtensives> &extensives,
-                   std::vector<STORM::Particle<Vector3D, Grid>> &particles,
-                   STORM::MonteCarloManager<Vector3D, Grid> &manager)
+                   std::vector<STORM::Particle<Vector3D>> &particles,
+                   STORM::MonteCarloManager<Vector3D, Grid, Physics> &manager)
 {
     double slabFrontOld = L_slab + vSlab * prevTime;
     double slabFrontNew = L_slab + vSlab * nowTime;
@@ -311,7 +315,7 @@ static void Remesh(Grid &grid, double vSlab, double L_slab, double xSym,
     auto boxCoords = grid.GetBoxCoordinates();
     particles.erase(
         std::remove_if(particles.begin(), particles.end(),
-            [&boxCoords](const STORM::Particle<Vector3D, Grid> &p)
+            [&boxCoords](const STORM::Particle<Vector3D> &p)
             {
                 return p.location.x < boxCoords.first.x || p.location.x > boxCoords.second.x;
             }),
@@ -328,12 +332,12 @@ struct SimulationResult
     double wallTimeSeconds;
 };
 
+template<typename Physics>
 static SimulationResult RunSimulation(
     Grid &grid,
-    STORM::MonteCarloManager<Vector3D, Grid> &manager,
+    STORM::MonteCarloManager<Vector3D, Grid, Physics> &manager,
     std::vector<MovingSlabCell> &cells,
     std::vector<MovingSlabExtensives> &extensives,
-    std::vector<STORM::Particle<Vector3D, Grid>> &particles,
     double vSlab, double L_slab, double xSym, double tO,
     int rank, int nprocs)
 {
@@ -386,7 +390,8 @@ static SimulationResult RunSimulation(
                 switchLoadBalancer(remeshLB, "switch-to-remesh");
             }
 
-            Remesh(grid, vSlab, L_slab, xSym, prevTime, simTime, cells, extensives, particles, manager);
+            Remesh(grid, vSlab, L_slab, xSym, prevTime, simTime, cells,
+                   extensives, manager.getParticles(), manager);
             Ncells = grid.GetPointNo();
 
             if(nprocs > 1)
@@ -408,11 +413,13 @@ static SimulationResult RunSimulation(
                     {
                         cellIDs[i] = cells[i].ID;
                     }
-                    STORM::MeshMovement<Vector3D, Grid>::UpdateNewCells(grid, particles, cellIDs);
-                    SyncParticleCellIDs(cells, particles);
+                    STORM::MeshMovement<Vector3D, Grid>::UpdateNewCells(
+                        grid, manager.getParticles(), cellIDs);
+                    SyncParticleCellIDs(cells, manager.getParticles());
                 }
 
-                if(Rebalance(grid, manager, cells, extensives, particles, rank))
+                if(Rebalance(grid, manager, cells, extensives,
+                             manager.getParticles(), rank))
                 {
                     Ncells = grid.GetPointNo();
                 }
@@ -432,19 +439,21 @@ static SimulationResult RunSimulation(
             }
             MPI_Barrier(MPI_COMM_WORLD);
             auto uncStart = std::chrono::high_resolution_clock::now();
-            STORM::MeshMovement<Vector3D, Grid>::UpdateNewCells(grid, particles, cellIDs);
+            STORM::MeshMovement<Vector3D, Grid>::UpdateNewCells(
+                grid, manager.getParticles(), cellIDs);
             MPI_Barrier(MPI_COMM_WORLD);
             double uncTime = std::chrono::duration<double>(std::chrono::high_resolution_clock::now() - uncStart).count();
             if(rank == 0)
             {
-                std::cout << "  UNC (pre-transport): " << uncTime << "s, particles=" << particles.size() << std::endl;
+                std::cout << "  UNC (pre-transport): " << uncTime << "s, particles="
+                          << std::as_const(manager).getParticles().size() << std::endl;
             }
-            SyncParticleCellIDs(cells, particles);
+            SyncParticleCellIDs(cells, manager.getParticles());
         }
 
         prevTime = simTime;
-        particles = manager.step(std::move(particles), thisDt);
-        SyncParticleCellIDs(cells, particles);
+        manager.step(thisDt);
+        SyncParticleCellIDs(cells, manager.getParticles());
 
         simTime += thisDt;
         cycle++;
@@ -487,9 +496,31 @@ int main(int argc, char *argv[])
     MPI_Comm_size(MPI_COMM_WORLD, &nprocs);
 
     using IMC = STORM::RadiationIMC<Vector3D, Grid, MovingSlabCell, MovingSlabExtensives,
-                                    MovingSlabEOS, G>;
+                                    MovingSlabEOS, G,
+                                    STORM::examples::MovingSlabOpacity<Vector3D, Grid, MovingSlabCell>>;
 
     size_t newPhotonsPerCell = (argc >= 2) ? std::stoul(argv[1]) : 30000 / (NYZ * NYZ);
+    double const endTimeFraction = (argc >= 3) ? std::stod(argv[2]) : 1.0;
+    double const interfaceTargetWeightRatio =
+        (argc >= 4) ? std::stod(argv[3]) : 2.0;
+    if(!(endTimeFraction > 0.0 && endTimeFraction <= 1.0))
+    {
+        if(rank == 0)
+        {
+            std::cerr << "endTimeFraction must be in (0, 1]" << std::endl;
+        }
+        MPI_Abort(MPI_COMM_WORLD, 2);
+    }
+    if(!(interfaceTargetWeightRatio > 0.0))
+    {
+        if(rank == 0)
+        {
+            std::cerr
+                << "ddmcInterfaceTargetWeightRatio must be positive"
+                << std::endl;
+        }
+        MPI_Abort(MPI_COMM_WORLD, 3);
+    }
 
     double const rhoSlab     = 0.1;
     double const L_slab      = 0.4;
@@ -498,7 +529,7 @@ int main(int argc, char *argv[])
     double const vSlab       = 0.5994e9;
     double const zO          = 12.0;
     double const xSym        = 12.0;
-    double const tO           = 10e-9;
+    double const tO           = 10e-9 * endTimeFraction;
     double const rhoVacuum   = 1e-10;
     double const cellHalfYZ  = 1.0;
 
@@ -597,6 +628,9 @@ int main(int argc, char *argv[])
     imcParams.withHydro = true;
     imcParams.withMultigroupOpacity = true;
     imcParams.withDDMC = true;
+    imcParams.withMultigroupDDMC = true;
+    imcParams.ddmcInterfaceTargetWeightRatio =
+        interfaceTargetWeightRatio;
     imcParams.noHydroFeedback = true;
     imcParams.withEgTimeAvg = true;
     imcParams.energyBoundariesProvided = true;
@@ -610,9 +644,15 @@ int main(int argc, char *argv[])
 
     SimulationResult result;
     {
-        STORM::MonteCarloManager<Vector3D, Grid> manager = STORM::CreateMonteCarloManager<Vector3D, Grid>(
+#ifdef __WITH_OFI
+        STORM::MonteCarloManager<Vector3D, Grid, IMC> manager = STORM::CreateMonteCarloManager<Vector3D, Grid>(
+            grid, physics, popControl, boundary,
+            STORM::ManagerType::RDMA, STORM::RDMAEngine::OFI);
+#else
+        STORM::MonteCarloManager<Vector3D, Grid, IMC> manager = STORM::CreateMonteCarloManager<Vector3D, Grid>(
             grid, physics, popControl, boundary);
-        std::vector<STORM::Particle<Vector3D, Grid>> particles;
+#endif
+        manager.getParticles().clear();
 
         if(rank == 0)
         {
@@ -625,11 +665,13 @@ int main(int argc, char *argv[])
                       << ", T=" << T_slab_keV << " keV"
                       << ", z_O=" << zO << " cm"
                       << ", t_O=" << tO * 1e9 << " ns"
+                      << ", interfaceTargetWeightRatio="
+                      << interfaceTargetWeightRatio
                       << ", MPI ranks=" << nprocs
                       << std::endl;
         }
 
-        result = RunSimulation(grid, manager, cells, extensives, particles,
+        result = RunSimulation(grid, manager, cells, extensives,
                                vSlab, L_slab, xSym, tO, rank, nprocs);
     }
 
@@ -714,7 +756,7 @@ int main(int argc, char *argv[])
         std::cout << "Wrote " << specPath << std::endl;
     }
 
-    if(rank == 0)
+    if(rank == 0 && endTimeFraction == 1.0)
     {
         std::string scriptDir = __FILE__;
         scriptDir = scriptDir.substr(0, scriptDir.rfind('/'));
@@ -723,6 +765,14 @@ int main(int argc, char *argv[])
         std::system(cmd.c_str());
     }
 
+#ifdef __WITH_OFI
+    RMAFactory::Finalize(RDMA_Type::OFI_RDMA);
+#else
+    RMAFactory::Finalize(RDMA_Type::AUTO_RDMA);
+#endif
+#ifdef STORM_WITH_GPU
+    STORM::gpu::KokkosRuntime::Finalize();
+#endif
     MPI_Finalize();
     return 0;
 }
