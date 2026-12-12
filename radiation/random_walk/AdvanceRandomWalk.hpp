@@ -6,7 +6,8 @@
 #include <cstdint>
 
 #include "../RandomWalk.hpp"
-#include "../transport/TransportPortability.hpp"
+#include "../transport/Accumulate.hpp"
+#include "VOLT/Math.hpp"
 #include "../../particle/StepResult.hpp"
 #include "../../utils/CounterRNG.hpp"
 
@@ -14,17 +15,6 @@ namespace STORM
 {
 namespace transport
 {
-
-struct RandomWalkTableView
-{
-    const double *tau = nullptr;
-    const double *survival = nullptr;
-    const double *radius = nullptr;
-    std::size_t tableSize = 0;
-    std::size_t radiusTableSize = 0;
-    double tauMin = 0.0;
-    double tauMax = 0.0;
-};
 
 struct RandomWalkView
 {
@@ -45,78 +35,8 @@ struct RandomWalkResult
     std::uint8_t invalid = 0;
 };
 
-STORM_TRANSPORT_INLINE
-double SampleRandomWalkLeakTime(const RandomWalkTableView &tables, const double xi)
-{
-    const double target = 1.0 - xi;
-    if(target >= tables.survival[0])
-    {
-        return tables.tau[0];
-    }
-    if(target <= tables.survival[tables.tableSize - 1])
-    {
-        return tables.tau[tables.tableSize - 1];
-    }
-
-    std::size_t lower = 1;
-    std::size_t upper = tables.tableSize - 1;
-    while(lower < upper)
-    {
-        const std::size_t middle = lower + (upper - lower) / 2;
-        if(tables.survival[middle] > target)
-        {
-            lower = middle + 1;
-        }
-        else
-        {
-            upper = middle;
-        }
-    }
-
-    const std::size_t index = lower;
-    const double survival0 = tables.survival[index - 1];
-    const double survival1 = tables.survival[index];
-    const double tau0 = tables.tau[index - 1];
-    const double tau1 = tables.tau[index];
-    const double fraction = (survival0 - target) / (survival0 - survival1);
-    return Exp(Log(tau0) + fraction * (Log(tau1) - Log(tau0)));
-}
-
-STORM_TRANSPORT_INLINE
-double SampleRandomWalkRadius(const RandomWalkTableView &tables, const double tau, const double xi)
-{
-    const double clampedTau = (tau < tables.tauMin)? tables.tauMin : ((tau > tables.tauMax)? tables.tauMax : tau);
-    const double logMin = Log(tables.tauMin);
-    const double logMax = Log(tables.tauMax);
-    const double tauPosition = (Log(clampedTau) - logMin) / (logMax - logMin) * static_cast<double>(tables.tableSize - 1);
-    std::size_t tauIndex = static_cast<std::size_t>(tauPosition);
-    if(tauIndex > tables.tableSize - 2)
-    {
-        tauIndex = tables.tableSize - 2;
-    }
-    const double tauFraction = tauPosition - static_cast<double>(tauIndex);
-
-    const double clampedXi = xi < 0.0 ? 0.0 : (xi > 1.0 ? 1.0 : xi);
-    const double xiPosition = clampedXi * static_cast<double>(tables.radiusTableSize - 1);
-    std::size_t xiIndex = static_cast<std::size_t>(xiPosition);
-    if(xiIndex > tables.radiusTableSize - 2)
-    {
-        xiIndex = tables.radiusTableSize - 2;
-    }
-    const double xiFraction = xiPosition - static_cast<double>(xiIndex);
-
-    const double radius00 = tables.radius[tauIndex * tables.radiusTableSize + xiIndex];
-    const double radius01 = tables.radius[tauIndex * tables.radiusTableSize + xiIndex + 1];
-    const double radius10 = tables.radius[(tauIndex + 1) * tables.radiusTableSize + xiIndex];
-    const double radius11 = tables.radius[(tauIndex + 1) * tables.radiusTableSize + xiIndex + 1];
-    const double radius0 = radius00 + xiFraction * (radius01 - radius00);
-    const double radius1 = radius10 + xiFraction * (radius11 - radius10);
-    const double radius = radius0 + tauFraction * (radius1 - radius0);
-    return radius < 0.0 ? 0.0 : (radius > 1.0 ? 1.0 : radius);
-}
-
 template<typename ParticleT, typename ViewsT>
-STORM_TRANSPORT_INLINE
+VOLT_INLINE_FUNCTION
 RandomWalkResult TryAdvanceRandomWalk(ParticleT &particle, const ViewsT &views)
 {
     RandomWalkResult result;
@@ -184,7 +104,7 @@ RandomWalkResult TryAdvanceRandomWalk(ParticleT &particle, const ViewsT &views)
     result.taken = 1;
     if(randomWalk.stepCounter != nullptr)
     {
-        STORM_TRANSPORT_ACCUMULATE(*randomWalk.stepCounter, std::size_t(1));
+        VOLT::AtomicAdd(&(*randomWalk.stepCounter), std::size_t(1));
     }
 
     const double tauLeak = SampleRandomWalkLeakTime(randomWalk.tables, CounterRNG::unitOpen(particle.rngKey, particle.rngCounter++));
@@ -196,7 +116,7 @@ RandomWalkResult TryAdvanceRandomWalk(ParticleT &particle, const ViewsT &views)
         const double upscatterRate = views.speedOfLight * (1.0 - fleck) * absorptionOpacity * (1.0 - gamma);
         if(upscatterRate > 0.0)
         {
-            upscatterTime = -Log(CounterRNG::unitOpen(particle.rngKey, particle.rngCounter++)) / upscatterRate;
+            upscatterTime = -VOLT::Log(CounterRNG::unitOpen(particle.rngKey, particle.rngCounter++)) / upscatterRate;
         }
     }
     const bool leak = leakTime <= particle.timeLeft && leakTime <= upscatterTime;
@@ -204,7 +124,7 @@ RandomWalkResult TryAdvanceRandomWalk(ParticleT &particle, const ViewsT &views)
     const double dt = leak ? leakTime : (census ? particle.timeLeft : upscatterTime);
 
     const double absorptionRate = absorptionOpacity * fleck * views.speedOfLight;
-    const double expFactor = Expm1(-dt * absorptionRate);
+    const double expFactor = VOLT::Expm1(-dt * absorptionRate);
     if(views.depositMaterialEnergy)
     {
         ::STORM::transport::AccumulateEnergy(views, views.pendingMaterialEnergy[cellIndex], -expFactor * particle.weight);
@@ -220,13 +140,13 @@ RandomWalkResult TryAdvanceRandomWalk(ParticleT &particle, const ViewsT &views)
             {
                 ++group;
             }
-            STORM_TRANSPORT_ACCUMULATE(views.pendingGroupRadiationEnergy[cellIndex * views.groupCount + group], integratedEnergy);
+            VOLT::AtomicAdd(&views.pendingGroupRadiationEnergy[cellIndex * views.groupCount + group], integratedEnergy);
         }
     }
     particle.weight *= 1.0 + expFactor;
     particle.timeLeft -= dt;
 
-    if(Abs(particle.weight) < particle.initialWeight * 1.0e-4)
+    if(VOLT::Abs(particle.weight) < particle.initialWeight * 1.0e-4)
     {
         if(views.depositMaterialEnergy)
         {
@@ -238,10 +158,10 @@ RandomWalkResult TryAdvanceRandomWalk(ParticleT &particle, const ViewsT &views)
 
     constexpr double pi = 3.14159265358979323846;
     const double cosine = 2.0 * CounterRNG::unitOpen(particle.rngKey, particle.rngCounter++) - 1.0;
-    const double sine = Sqrt(cosine * cosine < 1.0 ? 1.0 - cosine * cosine : 0.0);
+    const double sine = VOLT::Sqrt(cosine * cosine < 1.0 ? 1.0 - cosine * cosine : 0.0);
     const double phi = 2.0 * pi * CounterRNG::unitOpen(particle.rngKey, particle.rngCounter++);
-    const double directionX = sine * Cos(phi);
-    const double directionY = sine * Sin(phi);
+    const double directionX = sine * VOLT::Cos(phi);
+    const double directionY = sine * VOLT::Sin(phi);
     const double directionZ = cosine;
 
     double displacement = radius;
@@ -300,9 +220,9 @@ RandomWalkResult TryAdvanceRandomWalk(ParticleT &particle, const ViewsT &views)
     const double directionRandom2 = CounterRNG::unitOpen(particle.rngKey, particle.rngCounter++);
     const double velocityCosine = 1.0 - 2.0 * directionRandom1;
     const double velocityPhi = 2.0 * pi * directionRandom2;
-    const double velocitySine = Sqrt(velocityCosine * velocityCosine < 1.0 ? 1.0 - velocityCosine * velocityCosine : 0.0);
-    particle.velocity.x = velocitySine * Cos(velocityPhi) * views.speedOfLight;
-    particle.velocity.y = velocitySine * Sin(velocityPhi) * views.speedOfLight;
+    const double velocitySine = VOLT::Sqrt(velocityCosine * velocityCosine < 1.0 ? 1.0 - velocityCosine * velocityCosine : 0.0);
+    particle.velocity.x = velocitySine * VOLT::Cos(velocityPhi) * views.speedOfLight;
+    particle.velocity.y = velocitySine * VOLT::Sin(velocityPhi) * views.speedOfLight;
     particle.velocity.z = velocityCosine * views.speedOfLight;
 
     if(!leak && !census && randomWalk.spectralEnabled)
@@ -310,7 +230,7 @@ RandomWalkResult TryAdvanceRandomWalk(ParticleT &particle, const ViewsT &views)
         const double *cdf = views.thermalEmissionCdf + cellIndex * (views.groupCount + 1);
         const double lower = cdf[groupCutoff];
         const double total = cdf[views.groupCount];
-        if(total > lower && IsFinite(total))
+        if(total > lower && VOLT::IsFinite(total))
         {
             const double target = lower + CounterRNG::unitOpen(particle.rngKey, particle.rngCounter++) * (total - lower);
             std::size_t group = groupCutoff;

@@ -46,13 +46,8 @@ unchanged:
 | `--transport-work-scale` | Multiplier on measured per-cell transport work in mesh balancing | `1` |
 | `--rebalance-interval` | Cycles between balance checks after the checks at cycles 1 and 2 | `10` |
 | `--transport-inner-steps` | Maximum events per particle in a Kokkos transport wave | `64` |
-| `--transport-min-launch` | Target active particles before launching a Kokkos wave; `0` disables holding | `1024` |
-| `--transport-hold-skips` | Maximum consecutive polls holding a small batch before forcing progress | `64` |
 
-The last three options require a Kokkos build. The batch target is not a fixed
-number of batches or a hard minimum: a small tail still launches after the hold
-limit. Increasing the hold limit allows more arrivals to accumulate but can
-delay communication-dependent work. Its units are polls, not elapsed time.
+`--transport-inner-steps` requires a Kokkos build.
 
 For the tested 16-node hybrid configuration, use a Kokkos OpenMP build
 (`STORM_WITH_GPU=ON` with an OpenMP-enabled Kokkos installation), allocate one
@@ -63,8 +58,7 @@ export OMP_NUM_THREADS=16 KOKKOS_NUM_THREADS=16
 export OMP_PROC_BIND=spread OMP_PLACES=cores GOMP_SPINCOUNT=1000
 mpirun --map-by ppr:1:node:PE=16 --bind-to core -np 16 ./crooked_pipe \
     20000 2 10 --boundary-photons 100 --manager p2p --max-steps 120 \
-    --transport-work-scale 0.125 --transport-min-launch 4096 \
-    --transport-hold-skips 1024 --rebalance-interval 20 \
+    --transport-work-scale 0.125 --rebalance-interval 20 \
     --output-probes crookedpipe_probes.txt
 ```
 
@@ -183,16 +177,6 @@ scalar/vector intersections, including grazing, parallel, slab, and corner-hit
 cases. The follow-up benchmark and review are recorded in the RICH workspace at
 `docs/rdma128_followup/`; the subsequent `-O2` comparison is in
 `docs/rdma128_o2/`.
-
-### Optional direct-log sampling
-
-`-DSTORM_CPU_DIRECT_LOG=ON` replaces `-log1p(u-1)` with `-log(u)` in the
-shared CPU IMC kernel. STORM's 52-bit half-bin uniform format makes `u-1`
-exactly representable, so the formulas specify the same exponential variate.
-The math-library results can differ in their last rounding bit; this option
-is **off by default** and does not promise bitwise-identical histories. It
-retains the configured optimization level and introduces no fast-math flags.
-GPU builds reject this option because they have not been validated for it.
 
 The current 128-rank investigation, numerical checks, full-invocation timings,
 and fixed-queue reallocation review are in the RICH workspace at

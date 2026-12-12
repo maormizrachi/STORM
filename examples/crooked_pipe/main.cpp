@@ -1,3 +1,4 @@
+#include "VOLT/Host.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -82,8 +83,6 @@ struct Options
     std::size_t boundaryPhotonsPerFace = 100;
     double transportWorkScale = 1.0;
     std::size_t transportInnerSteps = 0;
-    std::size_t transportMinLaunch = std::numeric_limits<std::size_t>::max();
-    std::size_t transportHoldSkips = 0;
     std::size_t rebalanceInterval = 10;
     std::size_t maxSteps = std::numeric_limits<std::size_t>::max();
     double finalTime = 1.0e-6;
@@ -139,8 +138,6 @@ void PrintUsage(const char *program)
               << "  --max-dt <seconds>            Largest time step (default: 1e-9)\n"
               << "  --transport-work-scale <x>    Positive transport weight for mesh balancing\n"
               << "  --transport-inner-steps <N>   Kokkos events per particle per wave (positive)\n"
-              << "  --transport-min-launch <N>    Kokkos target batch size; 0 disables holding\n"
-              << "  --transport-hold-skips <N>    Maximum polls before launching a small batch (positive)\n"
               << "  --rebalance-interval <N>      Check mesh balance every N cycles after startup (default: 10)\n"
               << "  --max-steps <N>               Stop after at most N steps\n"
               << "  --random-walk                 Enable random-walk acceleration (default)\n"
@@ -448,22 +445,6 @@ Options ParseOptions(int argc, char *argv[], bool &showHelp)
             options.transportInnerSteps = std::stoull(RequireValue(argc, argv, i));
             if(options.transportInnerSteps == 0)
                 throw std::runtime_error("--transport-inner-steps must be positive");
-        }
-        else if(argument == "--transport-min-launch")
-        {
-            const auto value = RequireValue(argc, argv, i);
-            if(value.empty() || value[0] == '-')
-                throw std::runtime_error("--transport-min-launch must be nonnegative");
-            options.transportMinLaunch = std::stoull(value);
-        }
-        else if(argument == "--transport-hold-skips")
-        {
-            const auto value = RequireValue(argc, argv, i);
-            if(value.empty() || value[0] == '-')
-                throw std::runtime_error("--transport-hold-skips must be positive");
-            options.transportHoldSkips = std::stoull(value);
-            if(options.transportHoldSkips == 0)
-                throw std::runtime_error("--transport-hold-skips must be positive");
         }
         else if(argument == "--rebalance-interval")
         {
@@ -1400,18 +1381,8 @@ int main(int argc, char *argv[])
                 std::make_shared<STORM::CombPopulationControl<Vector3D, Grid>>(
                     grid, options.minPhotonsPerCell, 4.0, options.censusFloorPerCell, options.censusCapPerCell);
             STORM::MonteCarloConfig transportConfig = options.transportConfig;
-#ifdef STORM_WITH_GPU
             if(options.transportInnerSteps != 0)
-                transportConfig.gpuMaxInnerSteps = options.transportInnerSteps;
-            if(options.transportMinLaunch != std::numeric_limits<std::size_t>::max())
-                transportConfig.gpuMinLaunchSize = options.transportMinLaunch;
-            if(options.transportHoldSkips != 0)
-                transportConfig.gpuHoldMaxSkips = options.transportHoldSkips;
-#else
-            if(options.transportInnerSteps != 0 || options.transportHoldSkips != 0 ||
-               options.transportMinLaunch != std::numeric_limits<std::size_t>::max())
-                throw std::runtime_error("Transport wave/batch options require a Kokkos build");
-#endif
+                transportConfig.waveMaxInnerSteps = options.transportInnerSteps;
             STORM::MonteCarloManager<Vector3D, Grid, IMC> manager = STORM::CreateMonteCarloManager<Vector3D, Grid>(
                 grid, physics, populationControl, boundary, options.managerType, options.rdmaEngine, transportConfig);
 
@@ -1608,9 +1579,7 @@ int main(int argc, char *argv[])
 
     // Release fabric and device resources while MPI is still available.
     RMAFactory::Finalize(RDMA_Type::AUTO_RDMA);
-#ifdef STORM_WITH_GPU
-    STORM::gpu::KokkosInitializer::FinalizeIfInitialized();
-#endif
+    VOLT::Finalize(); // the device before MPI (needed with HIP and OFI)
     MPI_Finalize();
     return 0;
 }

@@ -4,7 +4,7 @@
 #include <cstddef>
 #include <limits>
 
-#include "../transport/TransportPortability.hpp"
+#include "VOLT/Math.hpp"
 #include "../PortableOpacity.hpp"
 
 namespace STORM::ddmc {
@@ -12,7 +12,7 @@ namespace STORM::ddmc {
 // Matches source/Radiation/planck_integral/planck_integral.hpp (cgs Boltzmann).
 static constexpr double boltzmannConstant = 1.380649e-16;
 
-STORM_TRANSPORT_INLINE
+VOLT_INLINE_FUNCTION
 double RosselandOpacityFromBandSums(const double totalBandWeight, const double weightedInverseOpacity)
 {
     if(not (totalBandWeight > 0.0) or not (weightedInverseOpacity > 0.0))
@@ -20,10 +20,10 @@ double RosselandOpacityFromBandSums(const double totalBandWeight, const double w
         return 0.0;
     }
     const double opacity = totalBandWeight / weightedInverseOpacity;
-    return transport::IsFinite(opacity)? opacity : 0.0;
+    return VOLT::IsFinite(opacity)? opacity : 0.0;
 }
 
-STORM_TRANSPORT_INLINE
+VOLT_INLINE_FUNCTION
 double UpperBandOpacityCdfCoordinate(const double *cumulativeOpacity,
                                      const std::size_t groupCount,
                                      const std::size_t groupCutoff,
@@ -36,7 +36,7 @@ double UpperBandOpacityCdfCoordinate(const double *cumulativeOpacity,
 
     const double lower = (groupCutoff > 0)? cumulativeOpacity[groupCutoff - 1] : 0.0;
     const double total = cumulativeOpacity[groupCount - 1];
-    if(not transport::IsFinite(lower) or not transport::IsFinite(total) or not (total > lower) or lower < 0.0)
+    if(not VOLT::IsFinite(lower) or not VOLT::IsFinite(total) or not (total > lower) or lower < 0.0)
     {
         return std::numeric_limits<double>::quiet_NaN();
     }
@@ -49,7 +49,7 @@ inline double UpperBandOpacityCdfCoordinate(const CumulativeOpacity &cumulativeO
     return UpperBandOpacityCdfCoordinate(cumulativeOpacity.data(), cumulativeOpacity.size(), groupCutoff, unitRandom);
 }
 
-STORM_TRANSPORT_INLINE
+VOLT_INLINE_FUNCTION
 double ClarkTaylor(const double x)
 {
     const double x2 = x * x;
@@ -63,7 +63,7 @@ double ClarkTaylor(const double x)
                                              x2 / 622702080.0))))));
 }
 
-STORM_TRANSPORT_INLINE
+VOLT_INLINE_FUNCTION
 double ClarkSeries(const double x)
 {
     const double x2 = x * x;
@@ -74,15 +74,15 @@ double ClarkSeries(const double x)
         const double in = 1.0 / static_cast<double>(n);
         sum += in *
             (x3 + in * (3.0 * x2 + 6.0 * in * (x + in))) *
-            transport::Exp(-(x * static_cast<double>(n)));
+            VOLT::Exp(-(x * static_cast<double>(n)));
     }
     return -sum;
 }
 
-STORM_TRANSPORT_INLINE
+VOLT_INLINE_FUNCTION
 double PlanckIntegral(const double a, const double b)
 {
-    if(!(a < b) || !transport::IsFinite(a) || !transport::IsFinite(b))
+    if(!(a < b) || !VOLT::IsFinite(a) || !VOLT::IsFinite(b))
     {
         return 0.0;
     }
@@ -101,10 +101,10 @@ double PlanckIntegral(const double a, const double b)
 }
 
 template<typename Boundaries>
-STORM_TRANSPORT_INLINE
+VOLT_INLINE_FUNCTION
 double PlanckBandMass(const Boundaries &boundaries, const double kT, const std::size_t beginGroup, const std::size_t endGroup)
 {
-    if(not (kT > 0.0) or not transport::IsFinite(kT) or beginGroup >= endGroup)
+    if(not (kT > 0.0) or not VOLT::IsFinite(kT) or beginGroup >= endGroup)
     {
         return 0.0;
     }
@@ -113,16 +113,16 @@ double PlanckBandMass(const Boundaries &boundaries, const double kT, const std::
     for(std::size_t group = beginGroup; group < endGroup; ++group)
     {
         const double contribution = PlanckIntegral(boundaries[group] / kT, boundaries[group + 1] / kT);
-        if(transport::IsFinite(contribution) && contribution > 0.0)
+        if(VOLT::IsFinite(contribution) && contribution > 0.0)
         {
             mass += contribution;
         }
     }
-    return (transport::IsFinite(mass) && mass > 0.0) ? mass : 0.0;
+    return (VOLT::IsFinite(mass) && mass > 0.0) ? mass : 0.0;
 }
 
 template<typename Boundaries>
-STORM_TRANSPORT_INLINE
+VOLT_INLINE_FUNCTION
 double PlanckBandFraction(const Boundaries &boundaries, const double kT, const std::size_t beginGroup, const std::size_t endGroup, const std::size_t totalEndGroup)
 {
     const double denominator = PlanckBandMass(boundaries, kT, beginGroup, totalEndGroup);
@@ -142,7 +142,7 @@ double PlanckBandFraction(const Boundaries &boundaries, const double kT, const s
     return value;
 }
 
-STORM_TRANSPORT_INLINE
+VOLT_INLINE_FUNCTION
 double SampleFrequencyInGroup(const double *boundaries,
                               const std::size_t groupCount,
                               const std::size_t group,
@@ -164,11 +164,11 @@ double SampleFrequencyInGroup(const double *boundaries,
         random * (boundaries[group + 1] - boundaries[group]);
 }
 
-STORM_TRANSPORT_INLINE
+VOLT_INLINE_FUNCTION
 double SampleBoseEinstein0FrequencyInGroup(const double *boundaries,
     std::size_t groupCount, std::size_t group, double kT, double random);
 
-STORM_TRANSPORT_INLINE
+VOLT_INLINE_FUNCTION
 double SampleFrequencyInGroupFromCellCdf(const double *boundaries,
                                          const double *cdf,
                                          const std::size_t groupCount,
@@ -191,7 +191,7 @@ double SampleFrequencyInGroupFromCellCdf(const double *boundaries,
     const double *cellCdf = cdf + cellIndex * (groupCount + 1);
     const double lower = cellCdf[group];
     const double upper = cellCdf[group + 1];
-    if(!(upper > lower) || !transport::IsFinite(upper - lower))
+    if(!(upper > lower) || !VOLT::IsFinite(upper - lower))
     {
         return 0.5 * (boundaries[group] + boundaries[group + 1]);
     }
@@ -205,33 +205,33 @@ double SampleFrequencyInGroupFromCellCdf(const double *boundaries,
 }
 
 // ∫ dx/(e^x-1) = ln(1-e^{-x}). For σ(E)∝E^{-3}, σ(E)B(E)∝1/(e^{E/kT}-1).
-STORM_TRANSPORT_INLINE
+VOLT_INLINE_FUNCTION
 double BoseEinstein0Antiderivative(const double x)
 {
-    if(!(x > 0.0) || !transport::IsFinite(x))
+    if(!(x > 0.0) || !VOLT::IsFinite(x))
     {
         return 0.0;
     }
     // Complementary forms avoid cancellation at both small and large x.
     if(x < 0.69314718055994530942)
     {
-        return transport::Log(-transport::Expm1(-x));
+        return VOLT::Log(-VOLT::Expm1(-x));
     }
-    return transport::Log1p(-transport::Exp(-x));
+    return VOLT::Log1p(-VOLT::Exp(-x));
 }
 
-STORM_TRANSPORT_INLINE
+VOLT_INLINE_FUNCTION
 double BoseEinstein0Integral(const double a, const double b)
 {
-    if(!(a < b) || !(a > 0.0) || !transport::IsFinite(a) || !transport::IsFinite(b))
+    if(!(a < b) || !(a > 0.0) || !VOLT::IsFinite(a) || !VOLT::IsFinite(b))
     {
         return 0.0;
     }
     const double value = BoseEinstein0Antiderivative(b) - BoseEinstein0Antiderivative(a);
-    return (transport::IsFinite(value) && value > 0.0)? value : 0.0;
+    return (VOLT::IsFinite(value) && value > 0.0)? value : 0.0;
 }
 
-STORM_TRANSPORT_INLINE
+VOLT_INLINE_FUNCTION
 double SampleBoseEinstein0FrequencyInGroup(const double *boundaries,
                                            const std::size_t groupCount,
                                            const std::size_t group,
@@ -244,7 +244,7 @@ double SampleBoseEinstein0FrequencyInGroup(const double *boundaries,
     }
     const double left = boundaries[group];
     const double right = boundaries[group + 1];
-    if(!(kT > 0.0) || !transport::IsFinite(kT) || !(left < right))
+    if(!(kT > 0.0) || !VOLT::IsFinite(kT) || !(left < right))
     {
         return 0.5 * (left + right);
     }
@@ -258,8 +258,8 @@ double SampleBoseEinstein0FrequencyInGroup(const double *boundaries,
     }
     const double a = left / kT;
     const double b = right / kT;
-    if(!(a > 0.0) || !(a < b) || !transport::IsFinite(a) ||
-       !transport::IsFinite(b) || !transport::IsFinite(random))
+    if(!(a > 0.0) || !(a < b) || !VOLT::IsFinite(a) ||
+       !VOLT::IsFinite(b) || !VOLT::IsFinite(random))
     {
         return 0.5 * (left + right);
     }
@@ -272,7 +272,7 @@ double SampleBoseEinstein0FrequencyInGroup(const double *boundaries,
         // In the Wien tail the Bose correction is below double precision
         // in the returned frequency. Shift by a to avoid exp(-a) underflow;
         // keep the positive terms separate when random is close to one.
-        x = a - transport::Log((1.0 - random) + random * transport::Exp(-(b - a)));
+        x = a - VOLT::Log((1.0 - random) + random * VOLT::Exp(-(b - a)));
     }
     else
     {
@@ -281,14 +281,14 @@ double SampleBoseEinstein0FrequencyInGroup(const double *boundaries,
         const double logQ = (1.0 - random) * BoseEinstein0Antiderivative(a) +
                             random * BoseEinstein0Antiderivative(b);
         x = logQ < -0.69314718055994530942
-                ? -transport::Log1p(-transport::Exp(logQ))
-                : -transport::Log(-transport::Expm1(logQ));
+                ? -VOLT::Log1p(-VOLT::Exp(logQ))
+                : -VOLT::Log(-VOLT::Expm1(logQ));
     }
     const double frequency = kT * x;
     return frequency < left ? left : (frequency > right ? right : frequency);
 }
 
-STORM_TRANSPORT_INLINE
+VOLT_INLINE_FUNCTION
 double SamplePlanckFrequencyInGroup(const double *boundaries,
                                     const std::size_t groupCount,
                                     const std::size_t group,
@@ -301,7 +301,7 @@ double SamplePlanckFrequencyInGroup(const double *boundaries,
     }
     const double left = boundaries[group];
     const double right = boundaries[group + 1];
-    if(!(kT > 0.0) || !transport::IsFinite(kT) || !(left < right))
+    if(!(kT > 0.0) || !VOLT::IsFinite(kT) || !(left < right))
     {
         return 0.5 * (left + right);
     }
@@ -314,7 +314,7 @@ double SamplePlanckFrequencyInGroup(const double *boundaries,
         random = 1.0;
     }
     const double groupMass = PlanckIntegral(left / kT, right / kT);
-    if(!(groupMass > 0.0) || !transport::IsFinite(groupMass))
+    if(!(groupMass > 0.0) || !VOLT::IsFinite(groupMass))
     {
         return 0.5 * (left + right);
     }
@@ -337,7 +337,7 @@ double SamplePlanckFrequencyInGroup(const double *boundaries,
     return 0.5 * (lo + hi);
 }
 
-STORM_TRANSPORT_INLINE
+VOLT_INLINE_FUNCTION
 double SampleFrequencyFromCellCdf(const double *boundaries, const double *cdf, const std::size_t groupCount, const std::size_t cellIndex, const double random, ThermalFrequencyLaw law = ThermalFrequencyLaw::LinearInGroup, double kT = 0.0)
 {
     if(boundaries == nullptr || cdf == nullptr || groupCount == 0)
@@ -346,7 +346,7 @@ double SampleFrequencyFromCellCdf(const double *boundaries, const double *cdf, c
     }
     const double *cellCdf = cdf + cellIndex * (groupCount + 1);
     const double total = cellCdf[groupCount];
-    if(!(total > 0.0) || !transport::IsFinite(total))
+    if(!(total > 0.0) || !VOLT::IsFinite(total))
     {
         return 0.5 * (boundaries[0] + boundaries[groupCount]);
     }

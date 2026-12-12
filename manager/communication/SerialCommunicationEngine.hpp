@@ -73,11 +73,6 @@ public:
         return this->particles.capacity() * sizeof(MCParticle);
     }
 
-    size_t Transfers() const override
-    {
-        return 0;
-    }
-
 private:
     std::vector<MCParticle> particles;
     std::vector<rank_t> neighbors;

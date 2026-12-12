@@ -10,6 +10,7 @@
 
 #include "elementary/PointOps.hpp"
 #include "PortableOpacity.hpp"
+#include "DirectionSampling.hpp"
 #include <units/units.hpp>
 
 namespace STORM {
@@ -88,11 +89,7 @@ public:
                                      double directionRandom2)
     {
         (void) cell;
-        const double mu = 1.0 - 2.0 * directionRandom1;
-        const double phi = 2.0 * std::acos(-1.0) * directionRandom2;
-        const double sinTheta = std::sqrt(std::max(0.0, 1.0 - mu * mu));
-        return PointT(sinTheta * std::cos(phi),
-                      sinTheta * std::sin(phi), mu) * units::clight;
+        return IsotropicDirection<PointT>(directionRandom1, directionRandom2, units::clight);
     }
 
     virtual PointT getNewScatterVelocity(const CellT &cell,

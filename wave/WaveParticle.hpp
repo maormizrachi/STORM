@@ -1,19 +1,20 @@
-#ifndef STORM_GPU_DEVICE_PARTICLE_HPP
-#define STORM_GPU_DEVICE_PARTICLE_HPP
+#ifndef STORM_WAVE_DEVICE_PARTICLE_HPP
+#define STORM_WAVE_DEVICE_PARTICLE_HPP
 
 #include <cstdint>
 #include <limits>
 #include <type_traits>
 
-#include "KokkosTypes.hpp"
+#include "VOLT/Macros.hpp"
 #include "../particle/Particle.hpp"
 
 namespace STORM
 {
-namespace gpu
+namespace wave
 {
 
-struct DeviceVec3
+
+struct WaveVec3
 {
     using coord_type = double;
 
@@ -21,18 +22,18 @@ struct DeviceVec3
     double y = 0.0;
     double z = 0.0;
 
-    STORM_GPU_INLINE_FUNCTION
-    DeviceVec3() = default;
+    VOLT_INLINE_FUNCTION
+    WaveVec3() = default;
 
-    STORM_GPU_INLINE_FUNCTION
-    DeviceVec3(double x_, double y_, double z_) : x(x_), y(y_), z(z_)
+    VOLT_INLINE_FUNCTION
+    WaveVec3(double x_, double y_, double z_) : x(x_), y(y_), z(z_)
     {}
 };
 
-struct DeviceParticle
+struct WaveParticle
 {
-    DeviceVec3 location{};
-    DeviceVec3 velocity{};
+    WaveVec3 location{};
+    WaveVec3 velocity{};
     cell_index_t cellIndex = 0;
     dt_t timeLeft = 0.0;
     double weight = 0.0;
@@ -45,23 +46,22 @@ struct DeviceParticle
 };
 
 // State that IMC transport does not inspect every event. Keep it in a parallel
-// array so the hot kernel only loads and writes DeviceParticle.
-struct DeviceParticleCold
+// array so the hot kernel only loads and writes WaveParticle.
+struct WaveParticleCold
 {
     particle_id_t id = 0;
     rank_t rank = 0;
     cell_id_t cellID = 0;
     cell_id_t sourceCellID = 0;
-    DeviceVec3 pendingFlux{};
+    WaveVec3 pendingFlux{};
     cell_id_t bypassCellID = std::numeric_limits<cell_id_t>::max();
 #ifdef MONTECARLO_POLARIZATION
     double pendingMeanScatterings = 0.0;
     double stokesQ = 0.0;
     double stokesU = 0.0;
-    DeviceVec3 polarizationBasis{};
+    WaveVec3 polarizationBasis{};
     std::uint8_t polarizationInitialized = 0;
 #endif
-    std::uint8_t onTrack = 0;
 };
 
 // Whole-struct assignment lowers to a 32-byte memcpy covering pendingFlux and
@@ -69,8 +69,8 @@ struct DeviceParticleCold
 // SROA cannot split the slice and leaves it in memory; the backend then
 // promotes it to LDS and caps occupancy. Copying member by member keeps the
 // whole struct in registers.
-STORM_GPU_INLINE_FUNCTION
-void AssignCold(DeviceParticleCold &destination, const DeviceParticleCold &source)
+VOLT_INLINE_FUNCTION
+void AssignCold(WaveParticleCold &destination, const WaveParticleCold &source)
 {
     destination.id = source.id;
     destination.rank = source.rank;
@@ -89,45 +89,43 @@ void AssignCold(DeviceParticleCold &destination, const DeviceParticleCold &sourc
     destination.polarizationBasis.z = source.polarizationBasis.z;
     destination.polarizationInitialized = source.polarizationInitialized;
 #endif
-    destination.onTrack = source.onTrack;
 }
 
 namespace detail
 {
-// Mirrors DeviceParticleCold. Adding a member there without adding it here (and
+// Mirrors WaveParticleCold. Adding a member there without adding it here (and
 // to AssignCold) changes the size and trips the assertion below.
-struct DeviceParticleColdLayout
+struct WaveParticleColdLayout
 {
     particle_id_t id;
     rank_t rank;
     cell_id_t cellID;
     cell_id_t sourceCellID;
-    DeviceVec3 pendingFlux;
+    WaveVec3 pendingFlux;
     cell_id_t bypassCellID;
 #ifdef MONTECARLO_POLARIZATION
     double pendingMeanScatterings;
     double stokesQ;
     double stokesU;
-    DeviceVec3 polarizationBasis;
+    WaveVec3 polarizationBasis;
     std::uint8_t polarizationInitialized;
 #endif
-    std::uint8_t onTrack;
 };
 } // namespace detail
 
-static_assert(sizeof(DeviceParticleCold) == sizeof(detail::DeviceParticleColdLayout),
-              "DeviceParticleCold gained a member; add it to AssignCold and to "
-              "detail::DeviceParticleColdLayout");
+static_assert(sizeof(WaveParticleCold) == sizeof(detail::WaveParticleColdLayout),
+              "WaveParticleCold gained a member; add it to AssignCold and to "
+              "detail::WaveParticleColdLayout");
 
-static_assert(std::is_trivially_copyable<DeviceVec3>::value, "DeviceVec3 must be trivially copyable");
-static_assert(std::is_trivially_copyable<DeviceParticle>::value, "DeviceParticle must be trivially copyable");
-static_assert(std::is_trivially_copyable<DeviceParticleCold>::value, "DeviceParticleCold must be trivially copyable");
+static_assert(std::is_trivially_copyable<WaveVec3>::value, "WaveVec3 must be trivially copyable");
+static_assert(std::is_trivially_copyable<WaveParticle>::value, "WaveParticle must be trivially copyable");
+static_assert(std::is_trivially_copyable<WaveParticleCold>::value, "WaveParticleCold must be trivially copyable");
 
 template<typename PointT>
-void PackParticle(const ParticleTransportData<PointT> &source, DeviceParticle &particle, DeviceParticleCold &cold)
+void PackParticle(const ParticleTransportData<PointT> &source, WaveParticle &particle, WaveParticleCold &cold)
 {
-    particle.location = DeviceVec3(source.location.x, source.location.y, source.location.z);
-    particle.velocity = DeviceVec3(source.velocity.x, source.velocity.y, source.velocity.z);
+    particle.location = WaveVec3(source.location.x, source.location.y, source.location.z);
+    particle.velocity = WaveVec3(source.velocity.x, source.velocity.y, source.velocity.z);
     particle.cellIndex = source.cellIndex;
     particle.timeLeft = source.timeLeft;
     particle.weight = source.weight;
@@ -141,20 +139,19 @@ void PackParticle(const ParticleTransportData<PointT> &source, DeviceParticle &p
     cold.id = source.id;
     cold.cellID = source.cellID;
     cold.sourceCellID = source.sourceCellID;
-    cold.pendingFlux = DeviceVec3(source.radiationState.pendingFlux.x, source.radiationState.pendingFlux.y, source.radiationState.pendingFlux.z);
+    cold.pendingFlux = WaveVec3(source.radiationState.pendingFlux.x, source.radiationState.pendingFlux.y, source.radiationState.pendingFlux.z);
     cold.bypassCellID = source.radiationState.bypassCellID;
 #ifdef MONTECARLO_POLARIZATION
     cold.pendingMeanScatterings = source.radiationState.pendingMeanScatterings;
     cold.stokesQ = source.stokesQ;
     cold.stokesU = source.stokesU;
-    cold.polarizationBasis = DeviceVec3(source.polarizationBasis.x, source.polarizationBasis.y, source.polarizationBasis.z);
+    cold.polarizationBasis = WaveVec3(source.polarizationBasis.x, source.polarizationBasis.y, source.polarizationBasis.z);
     cold.polarizationInitialized = source.polarizationInitialized;
 #endif
-    cold.onTrack = source.on_track;
 }
 
 template<typename PointT>
-void UnpackParticle(const DeviceParticle &particle, const DeviceParticleCold &cold, ParticleTransportData<PointT> &destination)
+void UnpackParticle(const WaveParticle &particle, const WaveParticleCold &cold, ParticleTransportData<PointT> &destination)
 {
     destination.id = cold.id;
     destination.cellID = cold.cellID;
@@ -179,14 +176,13 @@ void UnpackParticle(const DeviceParticle &particle, const DeviceParticleCold &co
     destination.polarizationInitialized = cold.polarizationInitialized;
 #endif
     destination.steps = particle.steps;
-    destination.on_track = cold.onTrack;
 }
 
 template<typename PointT>
 void PackParticle(
     const Particle<PointT> &source,
-    DeviceParticle &particle,
-    DeviceParticleCold &cold)
+    WaveParticle &particle,
+    WaveParticleCold &cold)
 {
     PackParticle(
         static_cast<const ParticleTransportData<PointT> &>(source),
@@ -198,8 +194,8 @@ void PackParticle(
 
 template<typename PointT>
 void UnpackParticle(
-    const DeviceParticle &particle,
-    const DeviceParticleCold &cold,
+    const WaveParticle &particle,
+    const WaveParticleCold &cold,
     Particle<PointT> &destination)
 {
     UnpackParticle(
@@ -210,7 +206,7 @@ void UnpackParticle(
 #endif
 }
 
-} // namespace gpu
+} // namespace wave
 } // namespace STORM
 
-#endif // STORM_GPU_DEVICE_PARTICLE_HPP
+#endif // STORM_WAVE_DEVICE_PARTICLE_HPP

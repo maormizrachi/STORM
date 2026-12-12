@@ -4,7 +4,7 @@
 #include <boost/container/flat_set.hpp>
 #include <mpi_utils/BuffersManager.hpp>
 #include "CommunicationEngine.hpp"
-#include "../../gpu/DeviceParticle.hpp"
+#include "../../wave/WaveParticle.hpp"
 #include <type_traits>
 #include <stdexcept>
 
@@ -18,8 +18,8 @@ class P2PCommunicationEngine : public CommunicationEngine<T>
     // Exclude Serializable vtables and copy the transport payload in one block.
     struct PackedParticle
     {
-        gpu::DeviceParticle particle;
-        gpu::DeviceParticleCold cold;
+        wave::WaveParticle particle;
+        wave::WaveParticleCold cold;
         std::uint8_t sent = 0;
     };
     static_assert(std::is_trivially_copyable_v<PackedParticle>);
@@ -42,7 +42,6 @@ public:
     void Prepare() override
     {
         buffers.reset();
-        lastTransfers = 0;
         neighbors = grid.GetDuplicatedProcs();
         for(std::vector<MCParticle> &queue : incoming)
         {
@@ -58,7 +57,7 @@ public:
                     queue.resize(offset + count);
                     for(std::size_t i = 0; i < count; ++i)
                     {
-                        gpu::UnpackParticle(particles[i].particle, particles[i].cold, queue[offset + i]);
+                        wave::UnpackParticle(particles[i].particle, particles[i].cold, queue[offset + i]);
                         queue[offset + i].sent = particles[i].sent;
                     }
                 }
@@ -83,11 +82,7 @@ public:
     // manager on the same communicator and tag.
     void EndTransport() override
     {
-        if(buffers)
-        {
-            lastTransfers += buffers->GetSentCounter();
-            buffers.reset();
-        }
+        buffers.reset();
     }
 
     void Flush(bool) override
@@ -133,7 +128,7 @@ public:
         if constexpr(packedWire)
         {
             PackedParticle packed;
-            gpu::PackParticle(particle, packed.particle, packed.cold);
+            wave::PackParticle(particle, packed.particle, packed.cold);
             packed.sent = particle.sent;
             buffers->Add(destination, packed);
         }
@@ -183,25 +178,6 @@ public:
         return bytes;
     }
 
-    size_t Transfers() const override
-    {
-        return lastTransfers + (this->buffers ? this->buffers->GetSentCounter() : 0);
-    }
-
-    std::vector<unsigned long long> MessageCountsSent() const override
-    {
-        if(!this->buffers) return {};
-        const std::vector<size_t> &c = this->buffers->GetAllSendCounters();
-        return std::vector<unsigned long long>(c.begin(), c.end());
-    }
-
-    std::vector<unsigned long long> MessageCountsReceived() const override
-    {
-        if(!this->buffers) return {};
-        const std::vector<size_t> &c = this->buffers->GetAllRecvCounters();
-        return std::vector<unsigned long long>(c.begin(), c.end());
-    }
-
     rank_t Rank() const override
     {
         return this->rank;
@@ -227,7 +203,6 @@ private:
     std::vector<rank_t> neighbors;
     std::vector<std::vector<MCParticle>> incoming;
     std::unique_ptr<BuffersManager<WireParticle>> buffers;
-    size_t lastTransfers = 0; // messages sent by buffers released at EndTransport
 };
 } // namespace STORM
 

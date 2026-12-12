@@ -1,5 +1,5 @@
-#ifndef STORM_GPU_GREY_IMC_KERNEL_HPP
-#define STORM_GPU_GREY_IMC_KERNEL_HPP
+#ifndef STORM_WAVE_GREY_IMC_KERNEL_HPP
+#define STORM_WAVE_GREY_IMC_KERNEL_HPP
 
 #include <cstddef>
 #include <cstdint>
@@ -12,7 +12,7 @@
 
 namespace STORM
 {
-namespace gpu
+namespace wave
 {
 
 template<typename PointT>
@@ -56,18 +56,8 @@ struct GreyIMCViews
 using TransportError = transport::TransportError;
 using TransportResult = transport::TransportResult;
 
-STORM_GPU_INLINE_FUNCTION
-void AccumulateCensusValue(double *destination, double value)
-{
-#ifdef STORM_WITH_GPU
-    Kokkos::atomic_add(destination, value);
-#else
-    *destination += value;
-#endif
-}
-
 template<typename ParticleT, typename PointT>
-STORM_GPU_INLINE_FUNCTION
+VOLT_INLINE_FUNCTION
 void AccumulateCensusEnergy(
     const ParticleT &particle,
     const GreyIMCViews<PointT> &views)
@@ -79,8 +69,7 @@ void AccumulateCensusEnergy(
     {
         return;
     }
-    AccumulateCensusValue(
-        &views.censusRadiationEnergy[cellIndex], particle.weight);
+    VOLT::AtomicAdd(&views.censusRadiationEnergy[cellIndex], particle.weight);
     if(views.spectralEnabled != 0 &&
        views.censusGroupRadiationEnergy != nullptr &&
        views.groupCount > 0)
@@ -88,15 +77,12 @@ void AccumulateCensusEnergy(
         const std::size_t group =
             transport::SpectralTableOpacityPolicy{}.FindGroup(
                 views, particle.frequency);
-        AccumulateCensusValue(
-            &views.censusGroupRadiationEnergy[
-                cellIndex * views.groupCount + group],
-            particle.weight);
+        VOLT::AtomicAdd(&views.censusGroupRadiationEnergy[cellIndex * views.groupCount + group], particle.weight);
     }
 }
 
 template<typename ParticleT, typename PointT>
-STORM_GPU_INLINE_FUNCTION
+VOLT_INLINE_FUNCTION
 void NudgeTowardCellCenter(ParticleT &particle,
                            const GreyIMCViews<PointT> &views,
                            const std::size_t cellIndex)
@@ -109,7 +95,7 @@ void NudgeTowardCellCenter(ParticleT &particle,
 }
 
 template<typename ParticleT, typename PointT>
-STORM_GPU_INLINE_FUNCTION
+VOLT_INLINE_FUNCTION
 void ApplyDeviceReflect(ParticleT &particle,
                         const GreyIMCViews<PointT> &views,
                         const std::size_t directedFace)
@@ -134,7 +120,7 @@ void ApplyDeviceReflect(ParticleT &particle,
 // stays on device until host Comb. REMOVE, HostOnly boundaries, and MPI rank
 // hops still leave the GCD during the loop.
 template<typename ParticleT, typename ColdParticleT, typename PointT>
-STORM_GPU_INLINE_FUNCTION
+VOLT_INLINE_FUNCTION
 bool TryKeepPacketOnDevice(ParticleT &particle,
                            ColdParticleT &cold,
                            TransportResult &result,
@@ -200,7 +186,7 @@ bool TryKeepPacketOnDevice(ParticleT &particle,
 }
 
 template<typename ParticleT>
-STORM_GPU_INLINE_FUNCTION
+VOLT_INLINE_FUNCTION
 bool IsCensusTerminal(const ParticleT &,
                       const TransportResult &result)
 {
@@ -209,7 +195,7 @@ bool IsCensusTerminal(const ParticleT &,
 }
 
 template<typename ParticleT, typename PointT>
-STORM_GPU_INLINE_FUNCTION
+VOLT_INLINE_FUNCTION
 bool IsRankHopTerminal(const ParticleT &particle,
                        const TransportResult &result,
                        const GreyIMCViews<PointT> &views)
@@ -246,7 +232,7 @@ bool IsRankHopTerminal(const ParticleT &particle,
 }
 
 template<typename ParticleT, typename ColdT, typename PointT>
-STORM_GPU_INLINE_FUNCTION
+VOLT_INLINE_FUNCTION
 ddmc::InterfaceResult ApplyDDMCInterface(ParticleT &particle,
                                            ColdT &cold,
                                            TransportResult &result,
@@ -284,7 +270,7 @@ ddmc::InterfaceResult ApplyDDMCInterface(ParticleT &particle,
 }
 
 template<typename ParticleT, typename ColdT, typename PointT>
-STORM_GPU_INLINE_FUNCTION
+VOLT_INLINE_FUNCTION
 TransportResult AdvanceOne(ParticleT &particle, ColdT &cold,
                            const GreyIMCViews<PointT> &views)
 {
@@ -343,7 +329,7 @@ TransportResult AdvanceOne(ParticleT &particle, ColdT &cold,
     return result;
 }
 
-} // namespace gpu
+} // namespace wave
 } // namespace STORM
 
-#endif // STORM_GPU_GREY_IMC_KERNEL_HPP
+#endif // STORM_WAVE_GREY_IMC_KERNEL_HPP

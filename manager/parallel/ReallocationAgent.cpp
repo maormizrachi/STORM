@@ -125,7 +125,6 @@ rank_t ReallocationAgent::HandleWaitingReallocations(void)
     {
         assert(handle != this->rank);
         this->reallocationFunction(handle);
-        this->reallocationsWhileWaiting++;
     }
     return handle;
 }
@@ -138,7 +137,6 @@ void ReallocationAgent::HandleAllWaitingReallocations(void)
         assert(handle != this->rank);
         this->reallocationFunction(handle);
         handle = this->ShouldReallocate();
-        this->reallocationsWhileWaiting++;
     }
 }
 
@@ -160,7 +158,6 @@ void ReallocationAgent::RequestReallocation(rank_t fromRank)
     MPI_Irecv(MPI_BOTTOM, 0, MPI_INT, fromRank, ANSWER_REALLOCATION_TAG, this->comm, &request1);
     double time = MPI_Wtime();
     MPI_Issend(&time, 1, MPI_DOUBLE, fromRank, ASK_REALLOCATION_TAG, this->comm, &request2);
-    this->reallocationsWhileWaiting = 0;
     
     // bool alreadyJoinedWithPeer = false;
     // double alreadyJoinedTime = 0;

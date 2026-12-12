@@ -4,7 +4,7 @@
 template<typename T, typename Grid, typename Physics>
 void MonteCarloManager<T, Grid, Physics>::step(dt_t fullDt)
 {
-    STORM_PROFILE_REGION("storm/step");
+    const VOLT::Region profileRegion("storm/step");
     // if(this->nCells != this->grid.GetPointNo())
     // {
     //     std::cout << "Changed grid for rank " << this->rankWorld << ": " << this->nCells << " -> " << this->grid.GetPointNo() <<  std::endl;
@@ -28,8 +28,7 @@ void MonteCarloManager<T, Grid, Physics>::step(dt_t fullDt)
     this->activeRankScanCursor = 0;
     this->activeRankScanRemaining = 0;
     bool reuseDeviceCensus = false;
-#ifdef STORM_WITH_GPU
-    reuseDeviceCensus = this->deviceCensusValid and not this->HaveParticlesChanged() and this->gpuTransportExecutor;
+    reuseDeviceCensus = this->deviceCensusValid and not this->HaveParticlesChanged() and this->waveTransport;
     if(this->deviceCensusValid and not reuseDeviceCensus)
     {
         this->MaterializeDeviceCensus();
@@ -37,27 +36,23 @@ void MonteCarloManager<T, Grid, Physics>::step(dt_t fullDt)
     this->gpuPackSeconds = 0.0;
     this->gpuDeviceSeconds = 0.0;
     this->gpuCopyBackSeconds = 0.0;
-    this->gpuProgressSeconds = 0.0;
     this->gpuHostEventSeconds = 0.0;
     this->gpuLaunchCount = 0;
     this->gpuParticleCount = 0;
     this->gpuIngestCount = 0;
     this->gpuPhysicsStepCount = 0;
-    this->gpuHoldCount = 0;
     this->gpuElidedRemovalCount = 0;
-    this->gpuHoldSkips = 0;
-    if(this->gpuTransportExecutor)
+    if(this->waveTransport)
     {
         if(reuseDeviceCensus)
         {
-            this->gpuTransportExecutor->ResetStepMetrics();
+            this->waveTransport->ResetStepMetrics();
         }
         else
         {
-            this->gpuTransportExecutor->Reset();
+            this->waveTransport->Reset();
         }
     }
-#endif
     this->loopCommunicationSeconds = 0.0;
     this->loopAmountSeconds = 0.0;
     this->loopHandleSeconds = 0.0;
@@ -79,19 +74,13 @@ void MonteCarloManager<T, Grid, Physics>::step(dt_t fullDt)
     }
 
     size_t initialParticlesNum = reuseDeviceCensus
-#ifdef STORM_WITH_GPU
-                                     ? this->gpuTransportExecutor->PendingCensusCount()
-#else
-                                     ? 0
-#endif
+                                     ? this->waveTransport->PendingCensusCount()
                                      : this->ownedParticles.size();
     this->initialParticleCount = initialParticlesNum;
     this->cellsParticleCounters.assign(this->nCells, 0);
     if(reuseDeviceCensus)
     {
-#ifdef STORM_WITH_GPU
-        this->gpuTransportExecutor->CopyPendingCensusCellCounts(this->nCells, this->cellsParticleCounters);
-#endif
+        this->waveTransport->CopyPendingCensusCellCounts(this->nCells, this->cellsParticleCounters);
     }
     else
     {
@@ -100,17 +89,16 @@ void MonteCarloManager<T, Grid, Physics>::step(dt_t fullDt)
             this->cellsParticleCounters[p.cellIndex]++;
         }
     }
-#ifdef STORM_WITH_GPU
     if(reuseDeviceCensus)
     {
-        this->gpuTransportExecutor->PromotePendingCensus(fullDt);
+        this->waveTransport->PromotePendingCensus(fullDt);
         this->deviceCensusValid = false;
         this->ownedParticles.clear();
         this->hostParticlesValid = false;
     }
-    else if constexpr(gpu::HasDeviceTransport<Physics>::value)
+    else if constexpr(wave::HasWaveTransport<Physics>::value)
     {
-        if(this->physics->UsesDeviceTransport())
+        if(this->physics->UsesWaveTransport())
         {
             this->StageLocalParticlesForDevice(std::move(this->ownedParticles), false);
         }
@@ -123,9 +111,6 @@ void MonteCarloManager<T, Grid, Physics>::step(dt_t fullDt)
     {
         this->PutSelfParticles(std::move(this->ownedParticles));
     }
-#else
-    this->PutSelfParticles(std::move(this->ownedParticles));
-#endif
     this->hostParticlesValid = false;
     this->ClearParticlesChanged();
     this->physics->updateGridData();
@@ -134,23 +119,18 @@ void MonteCarloManager<T, Grid, Physics>::step(dt_t fullDt)
     std::vector<MCParticle> newParticles1;
     std::size_t deviceEmitted = 0;
     {
-        STORM_PROFILE_REGION("storm/generation");
-#ifdef STORM_WITH_GPU
-        if constexpr(gpu::HasDeviceSourceGeneration<Physics>::value)
+        const VOLT::Region profileRegion("storm/generation");
+        if constexpr(wave::HasWaveSourceGeneration<Physics>::value)
         {
-            if(this->physics->SupportsDeviceSourceGeneration())
+            if(this->physics->SupportsWaveSourceGeneration())
             {
-                gpu::DeviceSourceContext context;
-                context.executor = this->gpuTransportExecutor.get();
-                context.executorStorage = &this->gpuTransportExecutor;
-                context.gpuMaxInnerSteps = this->config.gpuMaxInnerSteps;
-                context.gpuOverlapCommunication =
-                    this->config.gpuOverlapCommunication && this->sizeWorld > 1;
+                wave::WaveSourceContext context;
+                context.transport = &this->WaveTransport();
                 context.firstParticleId =
                     static_cast<particle_id_t>(this->myIDCounter);
                 context.rank = this->rankWorld;
                 context.fullDt = fullDt;
-                newParticles1 = this->physics->preStepOnDevice(context);
+                newParticles1 = this->physics->preStepWave(context);
                 deviceEmitted = context.emittedCount;
                 this->myIDCounter += deviceEmitted;
             }
@@ -163,9 +143,6 @@ void MonteCarloManager<T, Grid, Physics>::step(dt_t fullDt)
         {
             newParticles1 = this->physics->preStep(fullDt);
         }
-#else
-        newParticles1 = this->physics->preStep(fullDt);
-#endif
     }
     double generationSeconds = std::chrono::duration<double>(
                                    std::chrono::high_resolution_clock::now() - generationStart)
@@ -173,8 +150,7 @@ void MonteCarloManager<T, Grid, Physics>::step(dt_t fullDt)
 
     size_t preStepParticlesNum = deviceEmitted + newParticles1.size();
     this->preStepParticleCount = preStepParticlesNum;
-#ifdef STORM_WITH_GPU
-    if constexpr(gpu::HasDeviceSourceGeneration<Physics>::value)
+    if constexpr(wave::HasWaveSourceGeneration<Physics>::value)
     {
         if(deviceEmitted > 0)
         {
@@ -186,7 +162,6 @@ void MonteCarloManager<T, Grid, Physics>::step(dt_t fullDt)
             }
         }
     }
-#endif
     for(const MCParticle &p : newParticles1)
     {
         this->cellsParticleCounters[p.cellIndex]++;
@@ -194,18 +169,16 @@ void MonteCarloManager<T, Grid, Physics>::step(dt_t fullDt)
     this->startParticleCount = initialParticlesNum + preStepParticlesNum;
     this->beginningParticleCount = this->cellsParticleCounters;
 
-    unsigned long long globalInitialParticles = static_cast<unsigned long long>(this->initialParticleCount);
-    unsigned long long globalPreStepParticles = static_cast<unsigned long long>(this->preStepParticleCount);
-    unsigned long long globalStartParticles = static_cast<unsigned long long>(this->startParticleCount);
-    const unsigned long long localStartParticles = globalStartParticles;
+    const unsigned long long localStartParticles = this->startParticleCount;
+    // Every rank needs the max to tell whether it holds it.
     unsigned long long maxStartParticles = 0;
     this->engine->Reduce(&localStartParticles, &maxStartParticles, 1, Reduction::Max, true);
     int maxStartRankCandidate = (localStartParticles == maxStartParticles) ? static_cast<int>(this->rankWorld) : std::numeric_limits<int>::max();
     int maxStartRank = 0;
-    this->engine->Reduce(&maxStartRankCandidate, &maxStartRank, 1, Reduction::Min, true);
-    this->engine->Reduce(&globalInitialParticles, &globalInitialParticles, 1, Reduction::Sum);
-    this->engine->Reduce(&globalPreStepParticles, &globalPreStepParticles, 1, Reduction::Sum);
-    this->engine->Reduce(&globalStartParticles, &globalStartParticles, 1, Reduction::Sum);
+    this->engine->Reduce(&maxStartRankCandidate, &maxStartRank, 1, Reduction::Min);
+    unsigned long long particleTotals[3] = {this->initialParticleCount, this->preStepParticleCount, localStartParticles};
+    this->engine->Reduce(particleTotals, particleTotals, 3, Reduction::Sum);
+    const auto [globalInitialParticles, globalPreStepParticles, globalStartParticles] = particleTotals;
     if(this->rankWorld == 0)
     {
         const double averageStartParticles = static_cast<double>(globalStartParticles) / this->sizeWorld;
@@ -226,14 +199,12 @@ void MonteCarloManager<T, Grid, Physics>::step(dt_t fullDt)
                   << std::endl;
     }
 
-    this->resetTracker();
     this->currentStep++;
     this->iteration = 0;
     this->allStepsCounter = 0;
     this->dynamicallyAdded = 0;
     // this->neighbors = this->grid.GetDuplicatedProcs();
     this->cellsStepsCounters.assign(this->nCells, 0);
-    this->transfersCounter = 0;
 
     auto initializeParticle = [fullDt](MCParticle &particle)
     {
@@ -266,28 +237,21 @@ void MonteCarloManager<T, Grid, Physics>::step(dt_t fullDt)
         }
     }
     {
-#ifdef STORM_WITH_GPU
-        if constexpr(gpu::HasDeviceTransport<Physics>::value)
+        if constexpr(wave::HasWaveTransport<Physics>::value)
         {
-            if(this->physics->UsesDeviceTransport() and this->config.gpuDevicePoolHeadroomFactor > 0.0)
+            if(this->physics->UsesWaveTransport() and this->config.wavePoolHeadroomFactor > 0.0)
             {
-                if(!this->gpuTransportExecutor)
-                {
-                    this->gpuTransportExecutor = std::make_unique<gpu::KokkosLocalTransportExecutor>(
-                        this->config.gpuMaxInnerSteps,
-                        this->config.gpuOverlapCommunication && this->sizeWorld > 1);
-                }
                 const std::size_t peakEstimate = std::max(this->startParticleCount, this->gpuLastStepMaxActive);
-                const std::size_t activeTarget = std::max(this->config.gpuDevicePoolMinCapacity,
-                                                          static_cast<std::size_t>(std::ceil(static_cast<double>(peakEstimate) * this->config.gpuDevicePoolHeadroomFactor)));
-                std::size_t hostIngestTarget = this->config.gpuHostIngestCapacity;
+                const std::size_t activeTarget = std::max(this->config.wavePoolMinCapacity,
+                                                          static_cast<std::size_t>(std::ceil(static_cast<double>(peakEstimate) * this->config.wavePoolHeadroomFactor)));
+                std::size_t hostIngestTarget = this->config.waveIngestCapacity;
                 if(hostIngestTarget == 0)
                 {
                     hostIngestTarget = std::max<std::size_t>(262144, this->config.localTransportBatchSize);
                 }
-                this->gpuTransportExecutor->ReservePoolCapacity(activeTarget, hostIngestTarget);
+                this->WaveTransport().ReservePoolCapacity(activeTarget, hostIngestTarget);
             }
-            if(this->physics->UsesDeviceTransport())
+            if(this->physics->UsesWaveTransport())
             {
                 this->StageLocalParticlesForDevice(std::move(newParticles1), true);
             }
@@ -300,9 +264,6 @@ void MonteCarloManager<T, Grid, Physics>::step(dt_t fullDt)
         {
             this->AddParticles(newParticles1);
         }
-#else
-        this->AddParticles(newParticles1);
-#endif
         std::vector<MCParticle>().swap(newParticles1);
     }
     this->engine->Barrier();
@@ -317,14 +278,6 @@ void MonteCarloManager<T, Grid, Physics>::step(dt_t fullDt)
     {
         this->amountManager = std::make_unique<AmountManager>(this->commWorld);
         this->amountManager->Initialize(startingParticleNum);
-        // Collective; every rank reaches this point once per step.
-        this->rankTelemetry = std::make_unique<RankTelemetry>(this->commWorld);
-        this->lastTelemetryTime = -1.0;
-        this->telemetryNetDecrements = 0;
-        this->telemetrySentParticles = 0;
-        this->telemetryReceivedParticles = 0;
-        this->telemetrySentTo.assign(static_cast<size_t>(this->sizeWorld), 0);
-        this->telemetryReceivedFrom.assign(static_cast<size_t>(this->sizeWorld), 0);
     }
 #endif
     this->completionRemaining = startingParticleNum;
@@ -365,7 +318,7 @@ void MonteCarloManager<T, Grid, Physics>::step(dt_t fullDt)
     };
 
     {
-        STORM_PROFILE_REGION("storm/loop");
+        const VOLT::Region profileRegion("storm/loop");
         try
         {
             while(
@@ -380,6 +333,8 @@ void MonteCarloManager<T, Grid, Physics>::step(dt_t fullDt)
                 std::chrono::steady_clock::time_point phaseStart = std::chrono::steady_clock::now();
 
                 this->engine->Progress();
+                // MPI may leave the AVX state dirty (Open MPI's AVX reductions do), which slows the transport's math
+                VOLT::ClearUpperAvxState();
                 std::chrono::steady_clock::time_point handleStart = std::chrono::steady_clock::now();
                 this->loopCommunicationSeconds += std::chrono::duration<double>(handleStart - phaseStart).count();
 
@@ -398,9 +353,6 @@ void MonteCarloManager<T, Grid, Physics>::step(dt_t fullDt)
                 this->loopCommunicationSeconds += std::chrono::duration<double>(amountStart - phaseStart).count();
 
                 this->completionRemaining -= this->localDecrementAmount;
-#ifdef STORM_WITH_MPI
-                this->telemetryNetDecrements += this->localDecrementAmount;
-#endif
 #ifdef STORM_WITH_MPI
                 if(this->amountManager)
                 {
@@ -424,55 +376,6 @@ void MonteCarloManager<T, Grid, Physics>::step(dt_t fullDt)
 
                     std::array<unsigned long long, MC_PROGRESS_COUNTERS> localCounters = buildProgressCounters();
                     this->engine->PublishCounters(localCounters.data(), localCounters.size(), elapsedSeconds);
-#ifdef STORM_WITH_MPI
-                    if(this->rankTelemetry && elapsedSeconds - this->lastTelemetryTime >= 1.0)
-                    {
-                        this->lastTelemetryTime = elapsedSeconds;
-                        RankTelemetry::Record record;
-                        record.iteration = static_cast<std::uint64_t>(this->iteration) + 1;
-                        record.start = this->startParticleCount;
-                        record.created = this->dynamicallyAdded;
-                        // Net decrements include -created for dynamically added
-                        // particles, so finished = net + created.
-                        record.finished = static_cast<std::int64_t>(this->telemetryNetDecrements)
-                                          + static_cast<std::int64_t>(this->dynamicallyAdded);
-                        record.sent = this->telemetrySentParticles;
-                        record.received = this->telemetryReceivedParticles;
-                        std::uint64_t queued = 0;
-                        for(rank_t r = 0; r < this->sizeWorld; ++r)
-                        {
-                            queued += this->engine->LocalSize(r);
-                        }
-                        for(const std::vector<MCParticle> &deferred : this->detachedRankParticles)
-                        {
-                            queued += deferred.size();
-                        }
-                        record.queued = queued;
-                        record.treePending = this->amountManager ? static_cast<std::int64_t>(this->amountManager->GetPendingValue()) : 0;
-                        record.activeSends = this->engine->Pending() && queued == 0 ? 1 : 0;
-                        record.rootRemaining = this->amountManager ? static_cast<std::int64_t>(this->amountManager->GetValue()) : 0;
-                        RankTelemetry::PeerArrays peers;
-                        peers.particlesSentTo = this->telemetrySentTo;
-                        peers.particlesReceivedFrom = this->telemetryReceivedFrom;
-                        {
-                            const std::vector<unsigned long long> sentMessages = this->engine->MessageCountsSent();
-                            const std::vector<unsigned long long> receivedMessages = this->engine->MessageCountsReceived();
-                            peers.messagesSentTo.assign(sentMessages.begin(), sentMessages.end());
-                            peers.messagesReceivedFrom.assign(receivedMessages.begin(), receivedMessages.end());
-                            for(unsigned long long m : sentMessages) record.messagesSent += m;
-                            for(unsigned long long m : receivedMessages) record.messagesReceived += m;
-                        }
-                        peers.neighbourBits.assign(static_cast<size_t>(this->sizeWorld + 63) / 64, 0);
-                        for(rank_t nb : this->neighbors)
-                        {
-                            if(nb >= 0 && nb < this->sizeWorld)
-                            {
-                                peers.neighbourBits[static_cast<size_t>(nb) / 64] |= (1ull << (static_cast<size_t>(nb) % 64));
-                            }
-                        }
-                        this->rankTelemetry->Publish(record, peers);
-                    }
-#endif
 
                     if(this->rankWorld == 0 && elapsedSeconds - this->lastProgressPrintTime >= 10.0)
                     {
@@ -504,16 +407,6 @@ void MonteCarloManager<T, Grid, Physics>::step(dt_t fullDt)
                                   << " ddmc_fallback=" << globalCounters[MC_PROGRESS_DDMC_FALLBACK]
                                   << " eta_is_count_based=1"
                                   << std::endl;
-#ifdef STORM_WITH_MPI
-                        if(this->rankTelemetry)
-                        {
-                            // Conservation summary over all ranks plus any rank whose
-                            // loop stopped advancing (stuck inside a physics call).
-                            std::string telemetry;
-                            this->rankTelemetry->Report(telemetry);
-                            std::cerr << telemetry << std::endl;
-                        }
-#endif
                     }
                 }
 
@@ -564,17 +457,10 @@ void MonteCarloManager<T, Grid, Physics>::step(dt_t fullDt)
         }
     }
 
-#ifdef STORM_WITH_MPI
-    // Collective window free; matched on every rank before the next step's
-    // AmountManager collectives.
-    this->rankTelemetry.reset();
-#endif
     this->engine->EndTransport();
     this->engine->FinishCounters();
-#ifdef STORM_WITH_GPU
-    if(this->gpuTransportExecutor)
-        this->gpuTransportExecutor->FlushEnergyTallies();
-#endif
+    if(this->waveTransport)
+        this->waveTransport->FlushEnergyTallies();
 
     std::chrono::high_resolution_clock::time_point loopEnd = std::chrono::high_resolution_clock::now();
     double loopTime = std::chrono::duration_cast<std::chrono::duration<double>>(loopEnd - loopStart).count();
@@ -582,20 +468,19 @@ void MonteCarloManager<T, Grid, Physics>::step(dt_t fullDt)
     bool usedDeviceCensusPostStep = false;
     bool usedDevicePopulationControl = false;
     bool retainDeviceCensus = false;
-#ifdef STORM_WITH_GPU
     {
-        STORM_PROFILE_REGION("storm/census/device_post_step");
+        const VOLT::Region profileRegion("storm/census/device_post_step");
         const std::chrono::high_resolution_clock::time_point deviceCensusStart =
             std::chrono::high_resolution_clock::now();
-        if constexpr(gpu::HasDeviceCensusPostStep<Physics>::value)
+        if constexpr(wave::HasWaveCensusPostStep<Physics>::value)
         {
             bool canUseDevicePostStep =
-                this->physics->SupportsDeviceCensusPostStep() &&
+                this->physics->SupportsWaveCensusPostStep() &&
                 data.remaining.empty();
 #ifdef STORM_WITH_MPI
             // Device activation may run collectives, and data.remaining is a
             // per-rank quantity, so the whole communicator has to agree before
-            // any rank enters activateDevice.
+            // any rank enters activateWave.
             int deviceCensusVote = canUseDevicePostStep ? 1 : 0;
             this->engine->Reduce(&deviceCensusVote, &deviceCensusVote, 1, Reduction::Min, true);
             canUseDevicePostStep = (deviceCensusVote != 0);
@@ -604,8 +489,8 @@ void MonteCarloManager<T, Grid, Physics>::step(dt_t fullDt)
             {
                 if(this->populationControl->SupportsDeviceActivation())
                 {
-                    gpu::DevicePopulationContext context;
-                    context.executor = this->gpuTransportExecutor.get();
+                    wave::WavePopulationContext context;
+                    context.transport = this->waveTransport.get();
                     context.cellCount = this->nCells;
                     context.activationEpoch =
                         this->populationActivationEpoch;
@@ -613,7 +498,7 @@ void MonteCarloManager<T, Grid, Physics>::step(dt_t fullDt)
 #ifdef STORM_WITH_MPI
                     context.communicator = this->commWorld;
 #endif
-                    this->populationControl->activateDevice(context);
+                    this->populationControl->activateWave(context);
                     ++this->populationActivationEpoch;
                     usedDevicePopulationControl = true;
                 }
@@ -633,48 +518,44 @@ void MonteCarloManager<T, Grid, Physics>::step(dt_t fullDt)
         }
         deviceCensusDrainSeconds = std::chrono::duration<double>(std::chrono::high_resolution_clock::now() - deviceCensusStart).count();
     }
-#endif
-    double localStepCount = 0;
+    unsigned long long localStepCount = this->gpuPhysicsStepCount;
     for(size_t counter : this->cellsStepsCounters)
     {
-        localStepCount += static_cast<double>(counter);
+        localStepCount += counter;
     }
-#ifdef STORM_WITH_GPU
-    localStepCount += static_cast<double>(this->gpuPhysicsStepCount);
     // Export after counting the rank-wide GPU work above, to avoid counting it twice.
-    if(this->gpuTransportExecutor)
-        this->gpuTransportExecutor->AddCellSteps(this->cellsStepsCounters);
-#endif
-    double avgSteps = localStepCount;
-    this->engine->Reduce(&avgSteps, &avgSteps, 1, Reduction::Sum);
-    avgSteps /= this->sizeWorld;
-    double maxSteps = localStepCount;
-    this->engine->Reduce(&maxSteps, &maxSteps, 1, Reduction::Max);
-    if(this->rankWorld == 0)
+    if(this->waveTransport)
+        this->waveTransport->AddCellSteps(this->cellsStepsCounters);
+    wave::WaveTransportMetrics executorMetrics;
+    if(this->waveTransport)
     {
-        std::cout << "Loop time: " << loopTime << " seconds, max steps: " << maxSteps << ", avg steps: " << avgSteps << std::endl;
-    }
-
-#ifdef STORM_WITH_GPU
-    double localGpuTimes[5] = {
-        this->gpuPackSeconds,
-        this->gpuDeviceSeconds,
-        this->gpuCopyBackSeconds,
-        this->gpuProgressSeconds,
-        this->gpuHostEventSeconds};
-    double maximumGpuTimes[5] = {};
-    this->engine->Reduce(localGpuTimes, maximumGpuTimes, 5, Reduction::Max);
-    gpu::TransportExecutorMetrics executorMetrics;
-    if(this->gpuTransportExecutor)
-    {
-        executorMetrics = this->gpuTransportExecutor->Metrics();
+        executorMetrics = this->waveTransport->Metrics();
         this->gpuLastStepMaxActive = executorMetrics.maxActiveCount;
     }
-    unsigned long long localGpuCounts[17] = {
+
+    // Snapshot the step diagnostics now and reduce them to rank 0 after the
+    // census, one collective per operation and value type. Each buffer is a
+    // concatenation of the blocks unpacked before printing.
+    double localTimeMax[12] = {
+        // GPU transport: pack, device+compact, compact-copy, host-events
+        this->gpuPackSeconds, this->gpuDeviceSeconds, this->gpuCopyBackSeconds, this->gpuHostEventSeconds,
+        // loop split: communication, amount, handle, merge
+        this->loopCommunicationSeconds, this->loopAmountSeconds, this->loopHandleSeconds, this->loopMergeSeconds,
+        // step: setup, generation, loop, census (set after the census)
+        setupSeconds, generationSeconds, loopTime, 0.0};
+    double localTimeMin[4];
+    std::copy_n(localTimeMax + 4, 4, localTimeMin); // loop split
+    unsigned long long localCountMax[5] = {
+        localStepCount,
+        static_cast<unsigned long long>(executorMetrics.maxIngestCount),
+        static_cast<unsigned long long>(executorMetrics.maxActiveCount),
+        this->loopRounds,
+        this->loopIdleRounds};
+    unsigned long long localCountSum[17] = {
+        localStepCount,
         this->gpuLaunchCount,
         this->gpuParticleCount,
         this->gpuIngestCount,
-        this->gpuHoldCount,
         static_cast<unsigned long long>(executorMetrics.h2dBytes),
         static_cast<unsigned long long>(executorMetrics.d2hBytes + this->gpuDeferredD2HBytes),
         static_cast<unsigned long long>(executorMetrics.eliminatedHostCopyBytes),
@@ -686,102 +567,20 @@ void MonteCarloManager<T, Grid, Physics>::step(dt_t fullDt)
         static_cast<unsigned long long>(executorMetrics.censusCopyCount),
         static_cast<unsigned long long>(executorMetrics.splitCreatedCount),
         this->gpuElidedRemovalCount,
-        static_cast<unsigned long long>(executorMetrics.progressPollCount),
-        static_cast<unsigned long long>(executorMetrics.pipelinedRemoteCount)};
-    unsigned long long globalGpuCounts[17] = {};
-    this->engine->Reduce(localGpuCounts, globalGpuCounts, 17, Reduction::Sum);
+        this->loopRounds,
+        this->loopIdleRounds};
     this->gpuDeferredD2HBytes = 0;
-    const unsigned long long globalGpuLaunches = globalGpuCounts[0];
-    const unsigned long long globalGpuParticles = globalGpuCounts[1];
-    const unsigned long long globalGpuIngest = globalGpuCounts[2];
-    const unsigned long long globalGpuHolds = globalGpuCounts[3];
-    if(this->rankWorld == 0 && globalGpuParticles > 0)
-    {
-        const double particlesPerLaunch = static_cast<double>(globalGpuParticles) / static_cast<double>(globalGpuLaunches);
-        const double packPerLaunch = (globalGpuLaunches > 0) ? static_cast<double>(globalGpuIngest) / static_cast<double>(globalGpuLaunches) : 0.0;
-        std::cout << "GPU transport max-rank time: pack=" << maximumGpuTimes[0]
-                  << " s, device+compact=" << maximumGpuTimes[1]
-                  << " s, compact-copy=" << maximumGpuTimes[2]
-                  << " s, overlapped-rma=" << maximumGpuTimes[3]
-                  << " s, host-events=" << maximumGpuTimes[4]
-                  << " s; global launches=" << globalGpuLaunches
-                  << ", launched=" << globalGpuParticles
-                  << " (" << particlesPerLaunch << "/launch)"
-                  << ", packed=" << globalGpuIngest
-                  << " (" << packPerLaunch << "/launch)"
-                  << ", holds=" << globalGpuHolds << std::endl;
-    }
-    unsigned long long localStagingMaxima[2] = {
-        static_cast<unsigned long long>(executorMetrics.maxIngestCount),
-        static_cast<unsigned long long>(executorMetrics.maxActiveCount)};
-    unsigned long long globalStagingMaxima[2] = {};
-    this->engine->Reduce(localStagingMaxima, globalStagingMaxima, 2, Reduction::Max);
-    if(this->rankWorld == 0 && globalGpuParticles > 0)
-    {
-        std::cout << "GPU staging totals: h2d_bytes="
-                  << globalGpuCounts[4]
-                  << " d2h_bytes=" << globalGpuCounts[5]
-                  << " host_copy_bytes_eliminated="
-                  << globalGpuCounts[6]
-                  << " reallocations=" << globalGpuCounts[7]
-                  << " synchronizations=" << globalGpuCounts[8]
-                  << " terminals=" << globalGpuCounts[9]
-                  << " fallbacks=" << globalGpuCounts[10]
-                  << " remotes=" << globalGpuCounts[11]
-                  << " census=" << globalGpuCounts[12]
-                  << " splits_created=" << globalGpuCounts[13]
-                  << " removal_unpacks_elided=" << globalGpuCounts[14]
-                  << " progress_polls=" << globalGpuCounts[15]
-                  << " pipelined_remotes=" << globalGpuCounts[16]
-                  << " max_ingest=" << globalStagingMaxima[0]
-                  << " max_active=" << globalStagingMaxima[1]
-                  << std::endl;
-    }
-#endif
-
-    {
-        double localLoopTimes[4] = {
-            this->loopCommunicationSeconds,
-            this->loopAmountSeconds,
-            this->loopHandleSeconds,
-            this->loopMergeSeconds};
-        double maximumLoopTimes[4] = {};
-        double minimumLoopTimes[4] = {};
-        this->engine->Reduce(localLoopTimes, maximumLoopTimes, 4, Reduction::Max);
-        this->engine->Reduce(localLoopTimes, minimumLoopTimes, 4, Reduction::Min);
-        unsigned long long roundCounts[2] = {this->loopRounds, this->loopIdleRounds};
-        unsigned long long maximumRounds[2] = {};
-        unsigned long long totalRounds[2] = {};
-        this->engine->Reduce(roundCounts, maximumRounds, 2, Reduction::Max);
-        this->engine->Reduce(roundCounts, totalRounds, 2, Reduction::Sum);
-        if(this->rankWorld == 0)
-        {
-            std::cout << "MC loop split max-rank: rma=" << maximumLoopTimes[0]
-                      << " s, amount=" << maximumLoopTimes[1]
-                      << " s, handle=" << maximumLoopTimes[2]
-                      << " s, merge=" << maximumLoopTimes[3]
-                      << " s; min-rank: rma=" << minimumLoopTimes[0]
-                      << " s, amount=" << minimumLoopTimes[1]
-                      << " s, handle=" << minimumLoopTimes[2]
-                      << " s; rounds max=" << maximumRounds[0]
-                      << " idle_max=" << maximumRounds[1]
-                      << " rounds_sum=" << totalRounds[0]
-                      << " idle_sum=" << totalRounds[1] << std::endl;
-        }
-    }
 
     std::chrono::high_resolution_clock::time_point censusStart = std::chrono::high_resolution_clock::now();
     {
-        STORM_PROFILE_REGION("storm/census");
+        const VOLT::Region profileRegion("storm/census");
         if(retainDeviceCensus)
         {
             this->ownedParticles.clear();
             this->hostParticlesValid = false;
             this->deviceCensusValid = true;
-#ifdef STORM_WITH_GPU
-            const std::size_t assigned = this->gpuTransportExecutor->AssignPendingCensusIdentities(this->rankWorld, static_cast<particle_id_t>(this->myIDCounter));
+            const std::size_t assigned = this->waveTransport->AssignPendingCensusIdentities(this->rankWorld, static_cast<particle_id_t>(this->myIDCounter));
             this->myIDCounter += assigned;
-#endif
         }
         else
         {
@@ -806,11 +605,69 @@ void MonteCarloManager<T, Grid, Physics>::step(dt_t fullDt)
                                std::chrono::high_resolution_clock::now() - censusStart)
                                .count();
 
-    double localStepTimes[4] = {setupSeconds, generationSeconds, loopTime, censusSeconds};
-    double maximumStepTimes[4] = {};
-    this->engine->Reduce(localStepTimes, maximumStepTimes, 4, Reduction::Max);
+    localTimeMax[11] = censusSeconds;
+    double timeMax[12] = {}, timeMin[4] = {};
+    unsigned long long countMax[5] = {}, countSum[17] = {};
+    this->engine->Reduce(localTimeMax, timeMax, 12, Reduction::Max);
+    this->engine->Reduce(localTimeMin, timeMin, 4, Reduction::Min);
+    this->engine->Reduce(localCountMax, countMax, 5, Reduction::Max);
+    this->engine->Reduce(localCountSum, countSum, 17, Reduction::Sum);
     if(this->rankWorld == 0)
     {
+        const double *maximumGpuTimes = timeMax, *maximumLoopTimes = timeMax + 4, *maximumStepTimes = timeMax + 8;
+        const double *minimumLoopTimes = timeMin;
+        const unsigned long long *globalStagingMaxima = countMax + 1, *maximumRounds = countMax + 3;
+        const unsigned long long *globalGpuCounts = countSum + 1, *totalRounds = countSum + 15;
+        const double maxSteps = static_cast<double>(countMax[0]);
+        const double avgSteps = static_cast<double>(countSum[0]) / this->sizeWorld;
+        std::cout << "Loop time: " << loopTime << " seconds, max steps: " << maxSteps << ", avg steps: " << avgSteps << std::endl;
+
+        const unsigned long long globalGpuLaunches = globalGpuCounts[0];
+        const unsigned long long globalGpuParticles = globalGpuCounts[1];
+        const unsigned long long globalGpuIngest = globalGpuCounts[2];
+        if(globalGpuParticles > 0)
+        {
+            const double particlesPerLaunch = static_cast<double>(globalGpuParticles) / static_cast<double>(globalGpuLaunches);
+            const double packPerLaunch = (globalGpuLaunches > 0) ? static_cast<double>(globalGpuIngest) / static_cast<double>(globalGpuLaunches) : 0.0;
+            std::cout << "GPU transport max-rank time: pack=" << maximumGpuTimes[0]
+                      << " s, device+compact=" << maximumGpuTimes[1]
+                      << " s, compact-copy=" << maximumGpuTimes[2]
+                      << " s, host-events=" << maximumGpuTimes[3]
+                      << " s; global launches=" << globalGpuLaunches
+                      << ", launched=" << globalGpuParticles
+                      << " (" << particlesPerLaunch << "/launch)"
+                      << ", packed=" << globalGpuIngest
+                      << " (" << packPerLaunch << "/launch)" << std::endl;
+            std::cout << "GPU staging totals: h2d_bytes="
+                      << globalGpuCounts[3]
+                      << " d2h_bytes=" << globalGpuCounts[4]
+                      << " host_copy_bytes_eliminated="
+                      << globalGpuCounts[5]
+                      << " reallocations=" << globalGpuCounts[6]
+                      << " synchronizations=" << globalGpuCounts[7]
+                      << " terminals=" << globalGpuCounts[8]
+                      << " fallbacks=" << globalGpuCounts[9]
+                      << " remotes=" << globalGpuCounts[10]
+                      << " census=" << globalGpuCounts[11]
+                      << " splits_created=" << globalGpuCounts[12]
+                      << " removal_unpacks_elided=" << globalGpuCounts[13]
+                      << " max_ingest=" << globalStagingMaxima[0]
+                      << " max_active=" << globalStagingMaxima[1]
+                      << std::endl;
+        }
+
+        std::cout << "MC loop split max-rank: rma=" << maximumLoopTimes[0]
+                  << " s, amount=" << maximumLoopTimes[1]
+                  << " s, handle=" << maximumLoopTimes[2]
+                  << " s, merge=" << maximumLoopTimes[3]
+                  << " s; min-rank: rma=" << minimumLoopTimes[0]
+                  << " s, amount=" << minimumLoopTimes[1]
+                  << " s, handle=" << minimumLoopTimes[2]
+                  << " s; rounds max=" << maximumRounds[0]
+                  << " idle_max=" << maximumRounds[1]
+                  << " rounds_sum=" << totalRounds[0]
+                  << " idle_sum=" << totalRounds[1] << std::endl;
+
         std::cout << "MC step max-rank time: setup=" << maximumStepTimes[0]
                   << " s, generation=" << maximumStepTimes[1]
                   << " s, loop=" << maximumStepTimes[2]
@@ -819,12 +676,10 @@ void MonteCarloManager<T, Grid, Physics>::step(dt_t fullDt)
     }
 
     size_t newParticlesNum = this->ownedParticles.size();
-#ifdef STORM_WITH_GPU
-    if(retainDeviceCensus and this->gpuTransportExecutor)
+    if(retainDeviceCensus and this->waveTransport)
     {
-        newParticlesNum += this->gpuTransportExecutor->PendingCensusCount();
+        newParticlesNum += this->waveTransport->PendingCensusCount();
     }
-#endif
     this->endParticleCount = newParticlesNum;
 
     if(this->engine->Pending())
@@ -846,20 +701,17 @@ void MonteCarloManager<T, Grid, Physics>::step(dt_t fullDt)
             throw eo;
         }
     }
-#ifdef STORM_WITH_GPU
-    if(this->gpuTransportExecutor and
-       (this->gpuTransportExecutor->DeviceBusy() or
-        (this->gpuTransportExecutor->PendingCensusCount() > 0 &&
+    if(this->waveTransport and
+       (this->waveTransport->Busy() or
+        (this->waveTransport->PendingCensusCount() > 0 &&
          !this->deviceCensusValid)))
     {
         STORMError eo("End of MonteCarloManager::step: device particle pool is not empty");
         eo.addEntry("Rank", this->rankWorld);
-        eo.addEntry("Device particles", this->gpuTransportExecutor->ActiveCount());
-        eo.addEntry("Pending remote packets", this->gpuTransportExecutor->PendingRemoteCount());
-        eo.addEntry("Pending census packets", this->gpuTransportExecutor->PendingCensusCount());
+        eo.addEntry("Device particles", this->waveTransport->ActiveCount());
+        eo.addEntry("Pending census packets", this->waveTransport->PendingCensusCount());
         throw eo;
     }
-#endif
 
     if(not didRebalance)
     {

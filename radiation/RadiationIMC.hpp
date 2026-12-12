@@ -1,9 +1,6 @@
 #ifndef STORM_RADIATION_IMC_HPP
 #define STORM_RADIATION_IMC_HPP
 
-// Define STORM_IMC_DIFF only for the host differential harness.  Production
-// CPU and GPU transport must execute the shared kernel.
-
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -62,13 +59,10 @@
 #include "../utils/CounterRNG.hpp"
 #include "radiation/source/SourceCore.hpp"
 #include "../mesh_movement/MeshMovement.hpp"
-#include "../gpu/GreyIMCKernel.hpp"
+#include "../wave/GreyIMCKernel.hpp"
 
-#ifdef STORM_WITH_GPU
-    #include "../gpu/GreyIMCData.hpp"
-    #include "../gpu/KokkosInitializer.hpp"
-    #include "../gpu/DeviceSourceContext.hpp"
-#endif
+    #include "../wave/GreyIMCData.hpp"
+    #include "../wave/WaveSources.hpp"
 
 namespace STORM {
 
@@ -80,7 +74,7 @@ template<typename Owner> class IMCRandomWalkProcess;
 template<typename Owner> class DDMCEngine;
 template<typename Owner> class ComptonProcess;
 template<typename Owner> class IMCObserverProcess;
-template<typename Owner> class IMCDeviceExecutor;
+template<typename Owner> class IMCWaveTransport;
 }
 
 template<typename PointT, typename GridT>
@@ -262,6 +256,10 @@ public:
 
     using DDMCFaceLeak = ddmc::FaceLeak<PointT>;
     using DDMCCellData = ddmc::CellData<PointT>;
+    using DDMCDiagnosticEventKind = radiation_imc_detail::DDMCDiagnosticEventKind;
+    using DDMCDiagnosticEventKey = radiation_imc_detail::DDMCDiagnosticEventKey;
+    using DDMCDiagnosticEventAccumulator = radiation_imc_detail::DDMCDiagnosticEventAccumulator;
+    static constexpr std::size_t DDMC_DIAGNOSTIC_GREY_GROUP = radiation_imc_detail::DDMC_DIAGNOSTIC_GREY_GROUP;
 
     struct PostProcessExternalSource
     {
@@ -282,21 +280,152 @@ public:
                  Parameters parameters,
                  TraitsT traits = TraitsT(),
                  PositionSamplerT positionSampler = PositionSamplerT(),
-                 std::uint64_t seed = 42);
+                 std::uint64_t seed = 42) :
+        Base(grid, boundary),
+        State(std::move(parameters), std::move(traits), std::move(positionSampler), seed),
+        cells_(cells),
+        extensives_(extensives),
+        eos_(std::move(eos)),
+        opacity_(std::move(opacity))
+    {
+        if(this->parameters_.withDDMC)
+        {
+            this->parameters_.withRandomWalk = false;
+        }
+        lifecycleProcess_ = std::make_unique<radiation_imc_detail::IMCLifecycleProcess<RadiationIMC>>(*this);
+        transportProcess_ = std::make_unique<radiation_imc_detail::IMCTransportProcess<RadiationIMC>>(*this);
+        sourceProcess_ = std::make_unique<radiation_imc_detail::IMCSourceProcess<RadiationIMC>>(*this);
+        randomWalkProcess_ = std::make_unique<radiation_imc_detail::IMCRandomWalkProcess<RadiationIMC>>(*this);
+        ddmcEngine_ = std::make_unique<radiation_imc_detail::DDMCEngine<RadiationIMC>>(*this);
+        comptonProcess_ = std::make_unique<radiation_imc_detail::ComptonProcess<RadiationIMC>>(*this);
+        observerProcess_ = std::make_unique<radiation_imc_detail::IMCObserverProcess<RadiationIMC>>(*this);
+        waveTransport_ = std::make_unique<radiation_imc_detail::IMCWaveTransport<RadiationIMC>>(*this);
 
-    std::vector<MCParticle> preStep(double fullDt) override;
-    void updateGridData(void) override;
-    Functionality step(MCParticle &particle, std::vector<MCParticle> &particlesToAdd) override;
-    Functionality stepImpl(MCParticle &particle, std::vector<MCParticle> &particlesToAdd);
-    void postStep(const std::vector<MCParticle> &particles, double fullDt) override;
-    void onBoundaryResult(const MCParticle &particle, ParticleStatus status, bool escaped) override;
+        if(this->parameters_.newPhotonsPerCell == 0)
+        {
+            throw StormError("RadiationIMC requires newPhotonsPerCell > 0");
+        }
+        if(!(this->parameters_.lightSpeed > 0.0) ||
+           !std::isfinite(this->parameters_.lightSpeed))
+        {
+            StormError eo("RadiationIMC requires a finite, positive light speed");
+            eo.addEntry("lightSpeed", this->parameters_.lightSpeed);
+            throw eo;
+        }
+        if(!this->eos_)
+        {
+            throw StormError("RadiationIMC requires a non-null EOS");
+        }
+        if(!this->opacity_)
+        {
+            throw StormError("RadiationIMC requires a non-null opacity model");
+        }
 
-    MCParticle generateSingleParticle(std::size_t cellIndex, const CellT &cell);
-    /// `decomposition` may be null, in which case the sampler rebuilds it internally.
-    MCParticle generateSingleParticle(std::size_t cellIndex, const CellT &cell, const PositionDecomposition *decomposition);
-    std::vector<MCParticle> generateInitialParticles(std::size_t particlesPerCell);
-    void adjustExistingParticles(std::vector<MCParticle> &particles, double fullDt);
-    bool requiresHostParticleAdjustment() const override;
+        this->lifecycleProcess_->validateGridSizedState();
+        this->lifecycleProcess_->rejectUnsupportedParameters();
+
+        if(this->parameters_.energyBoundariesProvided)
+        {
+            this->energyBoundaries_ = this->parameters_.energyBoundaries;
+        }
+        else if(!this->cells_.empty())
+        {
+            this->energyBoundaries_ = this->traits_.energyBoundaries(this->cells_.front());
+        }
+        else
+        {
+            for(std::size_t g = 0; g < NumGroups + 1; ++g)
+            {
+                this->energyBoundaries_[g] = static_cast<double>(g);
+            }
+        }
+        this->lifecycleProcess_->validateEnergyBoundaries();
+
+        if(this->parameters_.withRandomWalk)
+        {
+            this->randomWalk_ = std::make_unique<RandomWalk>();
+        }
+
+#ifdef STORM_WITH_MPI
+        int rank = 0;
+        MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+        this->rng_.seed(seed + static_cast<std::uint64_t>(rank) * 104729ULL);
+        this->particleRngSeed_ = seed + static_cast<std::uint64_t>(rank) * 104729ULL;
+#else
+        this->particleRngSeed_ = seed;
+#endif
+        this->opacity_->reseed(seed + 1ULL);
+
+        const std::size_t Ncells = this->grid.GetPointNo();
+        this->lifecycleProcess_->resetTransportTallies(Ncells);
+        this->Erad_time_avg_.assign(Ncells, 0.0);
+    }
+
+    // MonteCarloPhysics interface; the work is done by the processes below.
+    std::vector<MCParticle> preStep(double fullDt) override
+    {
+        return this->lifecycleProcess_->preStep(fullDt);
+    }
+
+    void updateGridData(void) override
+    {
+        if(this->waveTransport_)
+            this->waveTransport_->InvalidateHostTransportViews();
+        Base::updateGridData();
+        auto &data = this->gridData;
+        const std::size_t Ncells = this->grid.GetPointNo();
+        const std::size_t buildGeneration = this->grid.GetBuildGeneration();
+        if(this->sourceGridBuildGeneration_ == buildGeneration && data.tetOffsets.size() == Ncells + 1)
+            return;
+
+        // Source tetrahedra depend only on geometry, just like the face data
+        // cached by the base class. Rebuild after mesh movement or redistribution.
+        const auto &verts = this->grid.GetFacePoints();
+        data.vertices.assign(verts.begin(), verts.end());
+        data.tetOffsets.assign(Ncells + 1, 0);
+        data.tetCumVolumes.clear();
+        data.tetTris.clear();
+        RandomInCellPositionSampler<PointT, GridT> sampler;
+        CellVolumeDecomposition decomp;
+        for(std::size_t i = 0; i < Ncells; ++i)
+        {
+            sampler.BuildDecomposition(this->grid, i, decomp);
+            for(std::size_t tet = 0; tet < decomp.tris.size(); ++tet)
+            {
+                data.tetCumVolumes.push_back(decomp.cumVolumes[tet]);
+                data.tetTris.push_back(
+                    static_cast<std::uint32_t>(decomp.tris[tet][0]));
+                data.tetTris.push_back(
+                    static_cast<std::uint32_t>(decomp.tris[tet][1]));
+                data.tetTris.push_back(
+                    static_cast<std::uint32_t>(decomp.tris[tet][2]));
+            }
+            data.tetOffsets[i + 1] = data.tetCumVolumes.size();
+        }
+        this->sourceGridBuildGeneration_ = buildGeneration;
+    }
+
+    Functionality step(MCParticle &particle, std::vector<MCParticle> &particlesToAdd) override
+    {
+        return this->transportProcess_->step(particle, particlesToAdd);
+    }
+
+    void postStep(const std::vector<MCParticle> &particles, double fullDt) override
+    {
+        this->transportProcess_->postStep(particles, fullDt);
+    }
+
+    void onBoundaryResult(const MCParticle &particle, ParticleStatus status, bool escaped) override
+    {
+        this->observerProcess_->onBoundaryResult(particle, status, escaped);
+    }
+
+    bool requiresHostParticleAdjustment() const override
+    {
+        return this->parameters_.withCompton ||
+               this->parameters_.MMC ||
+               this->lightSpeed() != units::clight;
+    }
 
     const std::vector<double> &getFactorFleck() const
     {
@@ -338,16 +467,32 @@ public:
     {
         return this->Eg_time_avg_;
     }
-#ifdef STORM_WITH_GPU
-    bool UsesDeviceTransport() const;
-    gpu::GreyIMCViews<gpu::DeviceVec3> GetDeviceTransportViews() const;
-    bool SupportsDeviceCensusPostStep() const;
-    void postStepWithDeviceCensus(
-        const std::vector<MCParticle> &hostParticles,
-        double fullDt);
-    bool SupportsDeviceSourceGeneration() const;
-    std::vector<MCParticle> preStepOnDevice(gpu::DeviceSourceContext &context);
-#endif
+    // Wave hooks the manager detects (HasWaveTransport, HasWaveCensusPostStep,
+    // HasWaveSourceGeneration) and calls on the physics.
+    bool UsesWaveTransport() const
+    {
+        return this->waveTransport_->UsesWaveTransport();
+    }
+    wave::GreyIMCViews<wave::WaveVec3> GetWaveTransportViews() const
+    {
+        return this->waveTransport_->GetWaveTransportViews();
+    }
+    bool SupportsWaveCensusPostStep() const
+    {
+        return this->waveTransport_->SupportsWaveCensusTallies();
+    }
+    void postStepWithDeviceCensus(const std::vector<MCParticle> &hostParticles, double fullDt)
+    {
+        this->transportProcess_->postStepWithDeviceCensus(hostParticles, fullDt);
+    }
+    bool SupportsWaveSourceGeneration() const
+    {
+        return this->waveTransport_->SupportsWaveSourceGeneration();
+    }
+    std::vector<MCParticle> preStepWave(wave::WaveSourceContext &context)
+    {
+        return this->lifecycleProcess_->preStepWave(context);
+    }
     const GroupBoundaries &getEnergyBoundaries() const
     {
         return this->energyBoundaries_;
@@ -370,7 +515,7 @@ public:
     }
     void setObserver(std::shared_ptr<Observer> observer)
     {
-        this->deviceExecutor_->InvalidateHostTransportViews();
+        this->waveTransport_->InvalidateHostTransportViews();
         this->observer_ = std::move(observer);
         if(this->observer_)
         {
@@ -393,6 +538,7 @@ public:
         this->rng_.seed(seed + rankOffset);
         this->particleRngSeed_ = seed + rankOffset;
         this->sourceRngStreamCounter_ = 0;
+        this->sourceEmissionCall_ = 0;
         this->opacity_->reseed(seed + 1ULL);
         ReseedRandomInCell(seed + 2ULL);
     }
@@ -421,9 +567,10 @@ public:
     {
         return this->ddmcFallbackCount_;
     }
-    std::string getAccelerationDebugInfo(std::size_t cellIndex, double frequency) const override;
-    std::string getDDMCFaceDiagnosticsTSV(double xMin, double xMax) const;
-    std::string getDDMCInterfaceEventDiagnosticsTSV(double xMin, double xMax) const;
+    std::string getAccelerationDebugInfo(std::size_t cellIndex, double frequency) const override
+    {
+        return this->transportProcess_->getAccelerationDebugInfo(cellIndex, frequency);
+    }
     std::size_t getDDMCMovingInterfaceBypassCount(void) const
     {
         return this->ddmcMovingInterfaceBypassCount_;
@@ -457,8 +604,6 @@ public:
         return this->ddmcMomentumMatrixFallbackCount_;
     }
 
-    void setPostProcessExternalSources(std::vector<PostProcessExternalSource> sources);
-    void clearPostProcessExternalSources();
     // Post-process volume emission: every local cell with mask[i] != 0 emits
     // kappa_P a c T^4 V per unit time at its (fixed) temperature, in addition
     // to any face sources it owns. subsampleFraction < 1 includes each masked
@@ -469,7 +614,39 @@ public:
     // set: emission in the other groups cannot escape and is not sampled.
     void setPostProcessVolumeEmission(std::vector<std::uint8_t> mask,
                                       std::vector<std::uint16_t> groupOutsideBits,
-                                      double subsampleFraction, std::uint64_t seed);
+                                      double subsampleFraction, std::uint64_t seed)
+    {
+        if(mask.size() != this->grid.GetPointNo())
+        {
+            StormError eo("setPostProcessVolumeEmission: mask size does not match the local cell count");
+            eo.addEntry("Mask size", mask.size());
+            eo.addEntry("Local cells", this->grid.GetPointNo());
+            throw eo;
+        }
+        if(groupOutsideBits.size() != this->grid.GetPointNo())
+        {
+            StormError eo("setPostProcessVolumeEmission: group bit size does not match the local cell count");
+            eo.addEntry("Bits size", groupOutsideBits.size());
+            eo.addEntry("Local cells", this->grid.GetPointNo());
+            throw eo;
+        }
+        if(NumGroups > 16)
+        {
+            throw StormError("setPostProcessVolumeEmission: more than 16 groups are not supported by the bit mask");
+        }
+        this->postProcessGroupOutsideBits_ = std::move(groupOutsideBits);
+        this->postProcessGroupFleck_ = true;
+        if(!(subsampleFraction > 0.0) || subsampleFraction > 1.0 || !std::isfinite(subsampleFraction))
+        {
+            StormError eo("setPostProcessVolumeEmission: subsample fraction must be in (0, 1]");
+            eo.addEntry("Fraction", subsampleFraction);
+            throw eo;
+        }
+        this->postProcessVolumeEmissionMask_ = std::move(mask);
+        this->postProcessVolumeEmissionSubsample_ = subsampleFraction;
+        this->postProcessVolumeEmissionSeed_ = seed;
+        this->postProcessVolumeEmission_ = true;
+    }
     // Fleck factor seen by a packet of `group` in `cellIndex`.
     // In volume-emission mode the Fleck factor is 1 for every group (real
     // absorption everywhere); the per-group surface bits only gate emission.
@@ -478,8 +655,25 @@ public:
         (void)group;
         return this->factorFleck_[cellIndex];
     }
-    void setPostProcessVolumeEmissionSubsample(double subsampleFraction, std::uint64_t seed);
-    void clearPostProcessVolumeEmission();
+    void setPostProcessVolumeEmissionSubsample(double subsampleFraction, std::uint64_t seed)
+    {
+        if(!(subsampleFraction > 0.0) || subsampleFraction > 1.0 || !std::isfinite(subsampleFraction))
+        {
+            StormError eo("setPostProcessVolumeEmissionSubsample: fraction must be in (0, 1]");
+            eo.addEntry("Fraction", subsampleFraction);
+            throw eo;
+        }
+        this->postProcessVolumeEmissionSubsample_ = subsampleFraction;
+        this->postProcessVolumeEmissionSeed_ = seed;
+    }
+    void clearPostProcessVolumeEmission()
+    {
+        this->postProcessVolumeEmissionMask_.clear();
+        this->postProcessVolumeEmissionSubsample_ = 1.0;
+        this->postProcessVolumeEmission_ = false;
+        this->postProcessGroupOutsideBits_.clear();
+        this->postProcessGroupFleck_ = false;
+    }
     inline void setPostProcessVolumeEmissionExactBase(bool exact)
     {
         this->postProcessVolumeEmissionExactBase_ = exact;
@@ -501,52 +695,12 @@ public:
         return this->postProcessExternalSourceMode_;
     }
 
-    void setNewPhotonsPerCell(std::size_t n);
-    void setAdaptiveSourceCellScores(std::unordered_map<std::size_t, double> scores,
-                                     double strength,
-                                     double maxFactor,
-                                     double learnedReserveFrac,
-                                     double learnedMinFactor,
-                                     double observerBudgetMultiplier,
-                                     std::size_t learnedMinPhotons = 0,
-                                     std::size_t learnedMaxPhotons = 0,
-                                     double scorePower = 1.0);
-    void clearAdaptiveSourceCellScores();
-    void setAdaptiveSourceCellGroupScores(std::unordered_map<std::size_t, GroupArray> scores,
-                                          double strength,
-                                          double pdfFloor,
-                                          double maxBias,
-                                          double maxWeightCorrection);
-    void clearAdaptiveSourceCellGroupScores();
-    void setSourceEmissionControl(bool useLearnedScores,
-                                  bool includeUniformBase,
-                                  std::size_t baseMultiplier,
-                                  std::size_t learnedBoostFactor = 20,
-                                  std::size_t learnedExtraBudget = 0);
-    void clearSourceEmissionControl();
-
-public:
     enum class Event
     {
         Face,
         Scatter,
         Census
     };
-
-    bool GreyKernelEligible() const;
-    bool SharedRandomWalkKernelEligible() const;
-    bool SharedDDMCKernelEligible() const;
-    bool SharedDDMCEventKernelEligible() const;
-    // Non-owning view, valid for transport after preStep and until the next
-    // preStep. Do not retain it across changes to geometry or material data.
-    const gpu::GreyIMCViews<PointT> &GetHostTransportViews();
-
-    // Set while the differential harness replays a step through the legacy
-    // event code so both paths can be compared on identical input.
-    bool imcDiffForceLegacy_ = false;
-    std::size_t imcDiffReports_ = 0;
-
-    bool SharedFullIMCKernelEligible() const;
 
     struct ComptonProjectionResult
     {
@@ -580,11 +734,6 @@ public:
 private:
     std::size_t sourceGridBuildGeneration_ = std::numeric_limits<std::size_t>::max();
 
-    std::vector<MCParticle> generateParticles(double fullDt);
-    void validateGridSizedState() const;
-    void validateEnergyBoundaries() const;
-    void rejectUnsupportedParameters() const;
-    void rejectUnsupportedParameter(const std::string &name) const;
     double lightSpeed() const
     {
         return this->parameters_.lightSpeed;
@@ -612,108 +761,6 @@ private:
     {
         return this->parameters_.withPolarization or this->parameters_.postProcess.polarization.enabled;
     }
-    void precomputeComptonData(double sourceDt);
-    void initializeComptonMatrixGenerator();
-    std::vector<double> buildComptonTemperatures() const;
-    GroupCdf buildSafeComptonCdf(const GroupArray &weights) const;
-    void buildComptonMatricesForCell(const CellT &cell, std::size_t cellIndex, ComptonOccupationMode occupationMode, ComptonCellData &data);
-    double computeLteTemperature(const CellT &cell, std::size_t cellIndex) const;
-    void recomputeComptonContractions(ComptonCellData &data) const;
-    void buildComptonSources(double sourceDt, ComptonCellData &data) const;
-    void buildComptonEventData(ComptonCellData &data) const;
-    void computeComptonRiskForCell(double fullDt, ComptonCellData &data) const;
-    void buildComptonSourcePlan(source::Plan &plan) const;
-    void applyComptonEndOfStepCorrection(double fullDt);
-    void reconcileComptonParticles(std::vector<MCParticle> &particles);
-    void splitComptonRiskyParticles(std::vector<MCParticle> &particles, double fullDt);
-    std::size_t sampleComptonCdf(const GroupCdf &cdf, double random) const;
-    double sumComptonGroups(const GroupArray &values);
-    double minComptonGroup(const GroupArray &values);
-    double maxAbsComptonGroup(const GroupArray &values);
-    double normComptonGroups(const GroupArray &values);
-    double compensatedSumComptonGroups(const GroupArray &values);
-    const char *comptonCorrectionFailureName(ComptonCorrectionFailure failure);
-    bool solveComptonGroupSystem(GroupMatrix matrix, GroupArray rhs, GroupArray &solution);
-    GroupArray multiplyComptonMatrix(const GroupMatrix &matrix, const GroupArray &values);
-    double relativeComptonResidual(const GroupMatrix &matrix, const GroupArray &solution, const GroupArray &rhs, double scale);
-    ComptonProjectionResult projectNonnegativeConservative(
-        const GroupArray &candidate,
-        double targetTotal,
-        double energyScale,
-        double perGroupNegativeTolerance,
-        double totalNegativeTolerance);
-    ComptonCorrectionResult solveComptonCorrection(
-        std::size_t cellIndex,
-        double fullDt,
-        const ComptonCellData &data,
-        const GroupArray &rawGroupEnergy,
-        const GroupArray &timeAvgGroupEnergy,
-        double budgetBefore,
-        double materialFloor,
-        double preStepRadiation) const;
-    double frequencyForComptonGroup(std::size_t group) const;
-    void setPacketFromComovingState(MCParticle &particle, const CellT &cell, double comovingFrequency, double comovingWeight) const;
-    double applyComptonScatterEvent(std::size_t cellIndex, CellT &cell, std::size_t sourceGroup, MCParticle &particle, const PointT &oldVelocity, double oldWeight);
-    std::size_t sampleComptonTarget(const ComptonCellData &data, std::size_t sourceGroup, MCParticle &particle);
-    void addComptonMaterialExchange(std::size_t cellIndex, double energy);
-    void recordObserverCrossing(const MCParticle &particle, const PointT &crossingPoint);
-    void setInitialWeightFromWeight(MCParticle &particle) const;
-    void initializeParticleRNG(MCParticle &particle);
-    double randomUnitOpen();
-    double randomUnitOpen(MCParticle &particle);
-    PointT sampleRandomVelocity(const CellT &cell, MCParticle &particle);
-    PointT sampleScatterVelocity(const CellT &cell, MCParticle &particle);
-    double density(std::size_t cellIndex) const;
-    double specificInternalEnergy(std::size_t cellIndex) const;
-    double totalRadiationEnergy(std::size_t cellIndex) const;
-    void depositMaterialEnergy(std::size_t cellIndex, double energy);
-    void resetTransportTallies(std::size_t cellCount);
-    void tallyMaterialEnergy(std::size_t cellIndex, double energy);
-    void tallyMomentum(std::size_t cellIndex, const PointT &momentum);
-    void applyMaterialExchange(std::size_t cellIndex, double energy, const PointT &momentum);
-    void tallyRadiationEnergy(std::size_t cellIndex, double integratedEnergy);
-    void tallyGroupRadiationEnergy(std::size_t cellIndex, std::size_t group, double integratedEnergy);
-    void applyTransportTallies();
-    void synchronizeMaterialCell(std::size_t cellIndex);
-    void throwIfNegativeInternalEnergy(std::size_t cellIndex, const std::string &where);
-
-    void precomputeRandomWalkData();
-    bool tryRandomWalkStep(MCParticle &particle, Functionality &functionality);
-    double computeMinDistanceToFaces(std::size_t cellIndex, const PointT &location) const;
-    double computeCellSurfaceArea(std::size_t cellIndex) const;
-
-    void precomputeDDMCData();
-    bool tryDDMCStep(MCParticle &particle, Functionality &functionality);
-    void addDDMCFluxContribution(std::size_t cellIndex, const PointT &contribution);
-    void applyDDMCMomentumFeedback(double fullDt);
-    bool tryIMCToDDMCInterface(MCParticle &particle, Functionality &functionality, std::vector<MCParticle> &particlesToAdd, std::size_t sourceCellIndex, std::size_t targetCellIndex, std::size_t faceIndex);
-
-public:
-    using DDMCDiagnosticEventKind = radiation_imc_detail::DDMCDiagnosticEventKind;
-    using DDMCDiagnosticEventKey = radiation_imc_detail::DDMCDiagnosticEventKey;
-    using DDMCDiagnosticEventAccumulator = radiation_imc_detail::DDMCDiagnosticEventAccumulator;
-    static constexpr std::size_t DDMC_DIAGNOSTIC_GREY_GROUP = radiation_imc_detail::DDMC_DIAGNOSTIC_GREY_GROUP;
-
-private:
-
-    void recordDDMCDiagnosticEvent(DDMCDiagnosticEventKind kind,
-                                   std::size_t sourceCellIndex,
-                                   std::size_t targetCellIndex,
-                                   std::size_t faceIndex,
-                                   std::size_t group,
-                                   double energy,
-                                   std::size_t sourceGroupCutoff,
-                                   std::size_t targetGroupCutoff,
-                                   double mu,
-                                   double admissionProbability);
-
-    void clampFrequencyToBounds(double &frequency) const;
-    PointT samplePostProcessExternalSourceDirection(const PointT &outwardNormal, MCParticle &particle);
-    GroupArray buildPostProcessExternalSourcePlanckPdf(const CellT &cell) const;
-    double samplePostProcessExternalSourcePlanckFrequencyInGroup(const CellT &cell, std::size_t group);
-    double samplePostProcessExternalSourcePlanckFrequency(const CellT &cell);
-    MCParticle generatePostProcessExternalSourceParticle(std::size_t cellIndex, const CellT &cell, const PostProcessExternalSource &source);
-    bool handlePostProcessExternalSourceBoundary(MCParticle &particle, std::size_t cellIndex, std::size_t faceIndex, Functionality &functionality);
 
     std::vector<CellT> &cells_;
     std::vector<ExtensivesT> &extensives_;
@@ -772,8 +819,10 @@ private:
     template<typename> friend class radiation_imc_detail::DDMCEngine;
     template<typename> friend class radiation_imc_detail::ComptonProcess;
     template<typename> friend class radiation_imc_detail::IMCObserverProcess;
-    template<typename> friend class radiation_imc_detail::IMCDeviceExecutor;
+    template<typename> friend class radiation_imc_detail::IMCWaveTransport;
 
+public:
+    // The processes that implement RadiationIMC, used directly by each other and by callers.
     std::unique_ptr<radiation_imc_detail::IMCLifecycleProcess<RadiationIMC>> lifecycleProcess_;
     std::unique_ptr<radiation_imc_detail::IMCTransportProcess<RadiationIMC>> transportProcess_;
     std::unique_ptr<radiation_imc_detail::IMCSourceProcess<RadiationIMC>> sourceProcess_;
@@ -781,7 +830,7 @@ private:
     std::unique_ptr<radiation_imc_detail::DDMCEngine<RadiationIMC>> ddmcEngine_;
     std::unique_ptr<radiation_imc_detail::ComptonProcess<RadiationIMC>> comptonProcess_;
     std::unique_ptr<radiation_imc_detail::IMCObserverProcess<RadiationIMC>> observerProcess_;
-    std::unique_ptr<radiation_imc_detail::IMCDeviceExecutor<RadiationIMC>> deviceExecutor_;
+    std::unique_ptr<radiation_imc_detail::IMCWaveTransport<RadiationIMC>> waveTransport_;
 };
 
 } // namespace STORM
@@ -793,7 +842,6 @@ private:
 #include "radiation/ddmc/DDMCEngine.hpp"
 #include "radiation/compton/ComptonProcess.hpp"
 #include "radiation/observer/IMCObserverProcess.hpp"
-#include "radiation/gpu/IMCDeviceExecutor.hpp"
-#include "RadiationIMCFacade.hpp"
+#include "radiation/wave/IMCWaveTransport.hpp"
 
 #endif // STORM_RADIATION_IMC_HPP

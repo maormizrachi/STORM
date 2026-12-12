@@ -80,12 +80,6 @@ option(STORM_BUILD_EXAMPLES "Build example programs" OFF)
 option(STORM_WITH_COMPTON "Build internal CMMC Compton support" ON)
 option(STORM_MONTECARLO_POLARIZATION
        "Carry linear polarization (Stokes Q/U) on Monte Carlo packets" OFF)
-option(STORM_WITH_GPU     "Build Kokkos GPU transport support" OFF)
-option(STORM_GPU_PROFILING "Compile Kokkos profiling regions (requires STORM_WITH_GPU)" OFF)
-
-if(STORM_GPU_PROFILING AND NOT STORM_WITH_GPU)
-  message(FATAL_ERROR "STORM_GPU_PROFILING requires STORM_WITH_GPU=ON")
-endif()
 
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 
@@ -282,7 +276,7 @@ target_link_libraries(storm INTERFACE Boost::boost)
 option(STORM_OPTIMIZE_CPU_TRANSPORT
   "Optimize CPU transport for x86-64-v3 (requires AVX2-compatible execution nodes)" OFF)
 if(STORM_OPTIMIZE_CPU_TRANSPORT)
-  if(STORM_WITH_GPU OR NOT CMAKE_CXX_COMPILER_ID MATCHES "^(GNU|Clang)$")
+  if(VOLT_HAS_KOKKOS OR NOT CMAKE_CXX_COMPILER_ID MATCHES "^(GNU|Clang)$")
     message(FATAL_ERROR "STORM_OPTIMIZE_CPU_TRANSPORT requires a CPU-only GNU or Clang build")
   endif()
   include(CheckCXXCompilerFlag)
@@ -297,58 +291,46 @@ if(STORM_OPTIMIZE_CPU_TRANSPORT)
     $<$<COMPILE_LANGUAGE:CXX>:-ffp-contract=off>)
   target_compile_definitions(storm INTERFACE STORM_CPU_VECTOR_INTERSECTION)
 endif()
-option(STORM_CPU_DIRECT_LOG
-  "Use direct log for CPU IMC exponential sampling (may change last-bit rounding)" OFF)
-if(STORM_CPU_DIRECT_LOG)
-  if(STORM_WITH_GPU)
-    message(FATAL_ERROR "STORM_CPU_DIRECT_LOG is currently validated for CPU-only builds")
-  endif()
-  target_compile_definitions(storm INTERFACE STORM_CPU_DIRECT_LOG)
-endif()
-if(OpenMP_CXX_FOUND)
-  target_link_libraries(storm INTERFACE OpenMP::OpenMP_CXX)
-endif()
-
-if(STORM_WITH_GPU)
-  # launch_compiler keeps CMAKE_CXX_COMPILER (e.g. mpicxx) and redirects only
-  # Kokkos-dependent compiles/links to the compiler Kokkos was built with
-  # (nvcc_wrapper for CUDA, hipcc/amdclang++ for HIP).
-  find_package(Kokkos CONFIG QUIET COMPONENTS launch_compiler)
-  if(NOT Kokkos_FOUND)
-    message(FATAL_ERROR
-      "STORM_WITH_GPU needs a Kokkos installation built with a GPU backend, and none was found.\n"
-      "Point CMake at it, e.g. 'export Kokkos_ROOT=/path/to/kokkos/install' (or load a Kokkos module) "
-      "and re-run the build.")
-  endif()
-  message(STATUS "Kokkos devices: ${Kokkos_DEVICES}; Kokkos compiler: ${Kokkos_CXX_COMPILER}")
-  get_directory_property(_storm_parent_dir PARENT_DIRECTORY)
-  if(_storm_parent_dir)
-    set(Kokkos_DEVICES "${Kokkos_DEVICES}" PARENT_SCOPE)
-  endif()
-  get_target_property(_storm_gpu_target_type storm TYPE)
-  if(_storm_gpu_target_type STREQUAL "INTERFACE_LIBRARY")
-    set(_storm_gpu_scope INTERFACE)
+# VOLT: the wave transport's loops run serially, on host threads or on a GPU, as the feature storm.transport is
+# configured at run time. Inside RICH, RICH adds VOLT first; standalone, install_deps.sh clones it.
+if(NOT TARGET VOLT::volt)
+  if(EXISTS "${STORM_DEPS_DIR}/VOLT/CMakeLists.txt")
+    add_subdirectory("${STORM_DEPS_DIR}/VOLT" "${CMAKE_BINARY_DIR}/deps/VOLT")
   else()
-    set(_storm_gpu_scope PUBLIC)
+    find_package(VOLT CONFIG REQUIRED)
   endif()
-  target_compile_definitions(storm ${_storm_gpu_scope} STORM_WITH_GPU)
-
-  if("OPENMP" IN_LIST Kokkos_DEVICES)
-    # A host compiler flag such as RICH's static "-lgomp" can hide libgomp from
-    # FindOpenMP, leaving OpenMP::OpenMP_CXX without it; link the runtime explicitly.
-    target_link_options(storm ${_storm_gpu_scope} $<$<LINK_LANGUAGE:CXX>:-fopenmp>)
-  endif()
-
-  if("HIP" IN_LIST Kokkos_DEVICES)
-    target_compile_options(
-      storm ${_storm_gpu_scope} -fno-optimize-sibling-calls)
-  endif()
-
-  if(STORM_GPU_PROFILING)
-    target_compile_definitions(storm ${_storm_gpu_scope} STORM_GPU_PROFILING)
-  endif()
-  target_link_libraries(storm ${_storm_gpu_scope} Kokkos::kokkos)
 endif()
+get_target_property(_storm_target_type storm TYPE)
+if(_storm_target_type STREQUAL "INTERFACE_LIBRARY")
+  set(_storm_scope INTERFACE)
+else()
+  set(_storm_scope PUBLIC)
+endif()
+target_link_libraries(storm ${_storm_scope} VOLT::volt_host)
+
+# The wave transport's loops (wave/*.cpp) are STORM's only VOLT stages: the only files that link VOLT::volt, so
+# with a CUDA or HIP Kokkos the only ones Kokkos' compiler sees. They share storm's settings. (A function: the
+# examples built without MPI make one of their own, see examples/CMakeLists.txt.)
+function(storm_add_wave_library name)
+  add_library(${name} STATIC
+    "${STORM_SOURCE_DIR}/wave/GreyIMCData.cpp"
+    "${STORM_SOURCE_DIR}/wave/WaveComb.cpp"
+    "${STORM_SOURCE_DIR}/wave/WaveSources.cpp"
+    "${STORM_SOURCE_DIR}/wave/WaveTransport.cpp")
+  set_target_properties(${name} PROPERTIES POSITION_INDEPENDENT_CODE ON)
+  target_include_directories(${name} PRIVATE $<TARGET_PROPERTY:storm,INTERFACE_INCLUDE_DIRECTORIES>)
+  target_compile_definitions(${name} PRIVATE $<TARGET_PROPERTY:storm,INTERFACE_COMPILE_DEFINITIONS>)
+  target_compile_options(${name} PRIVATE $<TARGET_PROPERTY:storm,INTERFACE_COMPILE_OPTIONS>)
+  target_link_libraries(${name} PRIVATE VOLT::volt Boost::boost)
+  if(STORM_WITH_MPI)
+    target_link_libraries(${name} PRIVATE MPI::MPI_CXX)
+  endif()
+  if(VOLT_HAS_KOKKOS AND "HIP" IN_LIST Kokkos_DEVICES)
+    target_compile_options(${name} PRIVATE -fno-optimize-sibling-calls)
+  endif()
+endfunction()
+storm_add_wave_library(storm_wave)
+target_link_libraries(storm ${_storm_scope} storm_wave)
 
 if(STORM_MONTECARLO_POLARIZATION)
   # Gates the Stokes state on Particle and the whole of radiation/Polarization.hpp.
@@ -378,7 +360,7 @@ set(STORM_CMMC_REVISION
 message(STATUS "STORM CMMC revision: ${STORM_CMMC_REVISION}")
 add_library(storm_cmmc STATIC
   radiation/compton/CMMCComptonBackend.cpp)
-target_link_libraries(storm_cmmc PUBLIC Boost::boost)
+target_link_libraries(storm_cmmc PUBLIC Boost::boost VOLT::volt_host)
 
 if(STORM_WITH_COMPTON)
   if(NOT EXISTS "${STORM_CMMC_DIR}/compton_matrix_mc.cpp")
@@ -457,7 +439,7 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     PATTERN "cmake" EXCLUDE
   )
 
-  install(TARGETS storm storm_cmmc EXPORT STORMTargets)
+  install(TARGETS storm storm_wave storm_cmmc EXPORT STORMTargets)
   install(EXPORT STORMTargets
     NAMESPACE STORM::
     DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/STORM

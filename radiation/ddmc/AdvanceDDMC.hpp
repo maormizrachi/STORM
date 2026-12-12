@@ -10,7 +10,8 @@
 #include <utility>
 #include <vector>
 
-#include "../transport/TransportPortability.hpp"
+#include "../transport/Accumulate.hpp"
+#include "VOLT/Math.hpp"
 #include "../../particle/RadiationTransportState.hpp"
 #include "../../particle/StepResult.hpp"
 #include "../../types.hpp"
@@ -18,6 +19,8 @@
 #include "DDMCSampling.hpp"
 #include "DDMCTypes.hpp"
 #include "DDMCWollaegerInterface.hpp"
+#include "../DirectionSampling.hpp"
+#include "../../utils/LorentzTransformation.hpp"
 
 namespace STORM::ddmc
 {
@@ -296,11 +299,11 @@ struct HostSnapshot
                 const PointT targetCenter = grid.GetMeshPoint(targetCell);
                 const PointT targetVelocity = pointVelocities[targetCell];
                 const PointT &faceCenter = faceCenters[directedFace];
-                const double sourceDistance = transport::Abs(
+                const double sourceDistance = VOLT::Abs(
                     (faceCenter.x - sourceCenter.x) * normal.x +
                     (faceCenter.y - sourceCenter.y) * normal.y +
                     (faceCenter.z - sourceCenter.z) * normal.z);
-                const double targetDistance = transport::Abs(
+                const double targetDistance = VOLT::Abs(
                     (targetCenter.x - faceCenter.x) * normal.x +
                     (targetCenter.y - faceCenter.y) * normal.y +
                     (targetCenter.z - faceCenter.z) * normal.z);
@@ -444,7 +447,7 @@ struct HasFlatRadiationFlags<ParticleT, std::void_t<decltype(std::declval<Partic
 {};
 
 template<typename ParticleT>
-STORM_TRANSPORT_INLINE
+VOLT_INLINE_FUNCTION
 std::uint8_t &RadiationFlags(ParticleT &particle)
 {
     if constexpr(HasFlatRadiationFlags<ParticleT>::value)
@@ -453,83 +456,22 @@ std::uint8_t &RadiationFlags(ParticleT &particle)
         return particle.radiationState.flags;
 }
 
-template<typename PointT>
-STORM_TRANSPORT_INLINE
-double Dot(const PointT &left, const PointT &right)
-{
-    return left.x * right.x + left.y * right.y + left.z * right.z;
-}
-
-template<typename PointT>
-STORM_TRANSPORT_INLINE
-PointT Scale(const PointT &point, const double scale)
-{
-    PointT result;
-    result.x = point.x * scale;
-    result.y = point.y * scale;
-    result.z = point.z * scale;
-    return result;
-}
-
-template<typename PointT>
-STORM_TRANSPORT_INLINE
-PointT Add(const PointT &left, const PointT &right)
-{
-    PointT result;
-    result.x = left.x + right.x;
-    result.y = left.y + right.y;
-    result.z = left.z + right.z;
-    return result;
-}
-
-template<typename PointT>
-STORM_TRANSPORT_INLINE
-PointT Cross(const PointT &left, const PointT &right)
-{
-    PointT result;
-    result.x = left.y * right.z - left.z * right.y;
-    result.y = left.z * right.x - left.x * right.z;
-    result.z = left.x * right.y - left.y * right.x;
-    return result;
-}
-
-template<typename PointT>
-STORM_TRANSPORT_INLINE
-PointT Normalize(const PointT &point)
-{
-    const double magnitude = transport::Sqrt(Dot(point, point));
-    return magnitude > 0.0 ? Scale(point, 1.0 / magnitude) : PointT{};
-}
-
-template<typename ParticleT, typename PointT>
-STORM_TRANSPORT_INLINE
-void SampleIsotropicDirection(ParticleT &particle, const double speed)
-{
-    const double mu = 1.0 - 2.0 * CounterRNG::unitOpen(particle.rngKey, particle.rngCounter++);
-    const double phi = 6.28318530717958647692 * CounterRNG::unitOpen(particle.rngKey, particle.rngCounter++);
-    const double radial = 1.0 - mu * mu;
-    const double sinTheta = transport::Sqrt(radial > 0.0 ? radial : 0.0);
-    particle.velocity.x = speed * sinTheta * transport::Cos(phi);
-    particle.velocity.y = speed * sinTheta * transport::Sin(phi);
-    particle.velocity.z = speed * mu;
-}
-
 // Matches the default RadiationOpacityModel::getRandomVelocity path.  Custom
 // opacity models that override direction sampling must provide a host-built
 // snapshot before enabling GPU DDMC.
 template<typename ParticleT>
-STORM_TRANSPORT_INLINE
+VOLT_INLINE_FUNCTION
 void SampleRandomVelocity(ParticleT &particle, const double speed)
 {
-    SampleIsotropicDirection<ParticleT, int>(particle, speed);
+    particle.velocity = SampleIsotropicDirection<decltype(particle.velocity)>(particle.rngKey, particle.rngCounter, speed);
 }
 
 template<typename ParticleT, typename PointT>
-STORM_TRANSPORT_INLINE
+VOLT_INLINE_FUNCTION
 PointT SampleCosineDirection(ParticleT &particle, const PointT &normal)
 {
     PointT helper;
-    if(transport::Abs(normal.z) < 0.9)
+    if(VOLT::Abs(normal.z) < 0.9)
     {
         helper.z = 1.0;
     }
@@ -540,80 +482,52 @@ PointT SampleCosineDirection(ParticleT &particle, const PointT &normal)
     const PointT tangent1 = Normalize(
         Add(helper, Scale(normal, -Dot(helper, normal))));
     const PointT tangent2 = Normalize(Cross(normal, tangent1));
-    const double mu = transport::Sqrt(
+    const double mu = VOLT::Sqrt(
         CounterRNG::unitOpen(particle.rngKey, particle.rngCounter++));
-    const double sinTheta = transport::Sqrt(
+    const double sinTheta = VOLT::Sqrt(
         (1.0 - mu * mu) > 0.0 ? 1.0 - mu * mu : 0.0);
     const double phi = 6.28318530717958647692 *
         CounterRNG::unitOpen(particle.rngKey, particle.rngCounter++);
     return Add(
         Scale(normal, mu),
-        Add(Scale(tangent1, sinTheta * transport::Cos(phi)),
-            Scale(tangent2, sinTheta * transport::Sin(phi))));
+        Add(Scale(tangent1, sinTheta * VOLT::Cos(phi)),
+            Scale(tangent2, sinTheta * VOLT::Sin(phi))));
 }
 
-STORM_TRANSPORT_INLINE
+VOLT_INLINE_FUNCTION
 void AccumulateCounter(std::size_t *counter, const std::size_t amount = 1)
 {
     if(counter == nullptr)
     {
         return;
     }
-    STORM_TRANSPORT_ACCUMULATE(*counter, amount);
-}
-
-STORM_TRANSPORT_INLINE
-double SampleAsymptoticMuPortable(double random)
-{
-    random = (random < 0.0) ? 0.0 : ((random > 1.0) ? 1.0 : random);
-    double lo = 0.0;
-    double hi = 1.0;
-    for(int iteration = 0; iteration < 56; ++iteration)
-    {
-        const double mu = 0.5 * (lo + hi);
-        const double cdf = mu * mu * (0.455 + 0.545 * mu);
-        if(cdf < random)
-        {
-            lo = mu;
-        }
-        else
-        {
-            hi = mu;
-        }
-    }
-    return 0.5 * (lo + hi);
+    VOLT::AtomicAdd(&(*counter), amount);
 }
 
 template<typename ViewsT, typename PointT>
-STORM_TRANSPORT_INLINE
+VOLT_INLINE_FUNCTION
 void AddFlux(const ViewsT &views, const std::size_t cellIndex, const PointT &contribution)
 {
     if(views.ddmc.fluxRhs == nullptr or cellIndex >= views.ddmc.cellCount)
     {
         return;
     }
-    STORM_TRANSPORT_ACCUMULATE(views.ddmc.fluxRhs[cellIndex].x, contribution.x);
-    STORM_TRANSPORT_ACCUMULATE(views.ddmc.fluxRhs[cellIndex].y, contribution.y);
-    STORM_TRANSPORT_ACCUMULATE(views.ddmc.fluxRhs[cellIndex].z, contribution.z);
+    ::STORM::transport::AccumulateShared(views.ddmc.fluxRhs[cellIndex], contribution.x, contribution.y, contribution.z);
 }
 
-STORM_TRANSPORT_INLINE
+VOLT_INLINE_FUNCTION
 double NextToward(const double from, const double to)
 {
-#ifdef STORM_WITH_GPU
-    return nextafter(from, to);
-#else
-    return std::nextafter(from, to);
-#endif
+    return VOLT::NextAfter(from, to);
 }
 
-STORM_TRANSPORT_INLINE
+VOLT_INLINE_FUNCTION
 double NextUp(const double value)
 {
     return NextToward(value, DBL_MAX);
 }
 
-STORM_TRANSPORT_INLINE
+VOLT_INLINE_FUNCTION
 double ClampFrequency(const double *boundaries,
                       const std::size_t groupCount,
                       double frequency)
@@ -633,53 +547,22 @@ double ClampFrequency(const double *boundaries,
     return frequency;
 }
 
-template<typename ParticleT, typename PointT>
-STORM_TRANSPORT_INLINE
-void LorentzBoost(ParticleT &particle, const PointT &boostVelocity, const double speedOfLight)
-{
-    const double v2 = Dot(boostVelocity, boostVelocity);
-    if(v2 < 1.0e-30 || !(speedOfLight > 0.0))
-    {
-        return;
-    }
-    const double inverseC2 = 1.0 / (speedOfLight * speedOfLight);
-    const double gamma = 1.0 / transport::Sqrt(1.0 - v2 * inverseC2);
-    const double doppler =
-        gamma * (1.0 - Dot(boostVelocity, particle.velocity) * inverseC2);
-    if(!(doppler > 0.0) || !transport::IsFinite(doppler))
-    {
-        return;
-    }
-    particle.frequency *= doppler;
-    particle.weight *= doppler;
-    const double vDotP = Dot(particle.velocity, boostVelocity);
-    particle.velocity = Add(
-        particle.velocity,
-        Scale(boostVelocity, (gamma - 1.0) * vDotP / v2 - gamma));
-    const double newSpeed = transport::Sqrt(Dot(particle.velocity, particle.velocity));
-    if(newSpeed > 0.0)
-    {
-        particle.velocity = Scale(particle.velocity, speedOfLight / newSpeed);
-    }
-}
-
 template<typename ParticleT, typename ViewsT>
-STORM_TRANSPORT_INLINE
+VOLT_INLINE_FUNCTION
 void LorentzToComoving(ParticleT &particle,
                        const ViewsT &views,
                        const std::size_t cellIndex)
 {
-    using PointT = typename ViewsT::point_type;
     if(!views.comovingTransport || views.cellVelocities == nullptr)
     {
         return;
     }
-    LorentzBoost<ParticleT, PointT>(
+    LorentzBoost(
         particle, views.cellVelocities[cellIndex], views.speedOfLight);
 }
 
 template<typename ParticleT, typename ViewsT>
-STORM_TRANSPORT_INLINE
+VOLT_INLINE_FUNCTION
 void LorentzToLab(ParticleT &particle,
                   const ViewsT &views,
                   const std::size_t cellIndex)
@@ -690,11 +573,11 @@ void LorentzToLab(ParticleT &particle,
         return;
     }
     PointT negV = Scale(views.cellVelocities[cellIndex], -1.0);
-    LorentzBoost<ParticleT, PointT>(particle, negV, views.speedOfLight);
+    LorentzBoost(particle, negV, views.speedOfLight);
 }
 
 template<typename ParticleT, typename ColdT>
-STORM_TRANSPORT_INLINE
+VOLT_INLINE_FUNCTION
 cell_id_t BypassCellID(const ParticleT &particle, const ColdT &cold)
 {
     if constexpr(HasFlatRadiationFlags<ParticleT>::value)
@@ -709,7 +592,7 @@ cell_id_t BypassCellID(const ParticleT &particle, const ColdT &cold)
 }
 
 template<typename ParticleT, typename ColdT>
-STORM_TRANSPORT_INLINE
+VOLT_INLINE_FUNCTION
 void SetBypassCellID(ParticleT &particle,
                      ColdT &cold,
                      const cell_id_t cellID)
@@ -742,7 +625,7 @@ struct InterfaceResult
 };
 
 template<typename ParticleT, typename ColdT, typename ViewsT>
-STORM_TRANSPORT_INLINE
+VOLT_INLINE_FUNCTION
 InterfaceResult TryIMCToDDMCInterface(
     ParticleT &particle,
     ColdT &cold,
@@ -790,15 +673,15 @@ InterfaceResult TryIMCToDDMCInterface(
         views.comovingTransport && views.cellVelocities != nullptr;
     if(useVelocityFrames)
     {
-        LorentzBoost<ParticleT, PointT>(
+        LorentzBoost(
             faceComoving, ddmc.interfaceFaceVelocities[directedFace],
             views.speedOfLight);
         targetComoving = faceComoving;
         PointT inverseFaceVelocity =
             Scale(ddmc.interfaceFaceVelocities[directedFace], -1.0);
-        LorentzBoost<ParticleT, PointT>(
+        LorentzBoost(
             targetComoving, inverseFaceVelocity, views.speedOfLight);
-        LorentzBoost<ParticleT, PointT>(
+        LorentzBoost(
             targetComoving,
             ddmc.interfaceTargetVelocities[directedFace],
             views.speedOfLight);
@@ -820,13 +703,13 @@ InterfaceResult TryIMCToDDMCInterface(
     }
 
     const double speed =
-        transport::Sqrt(Dot(faceComoving.velocity, faceComoving.velocity));
-    if(!(speed > 0.0) || !transport::IsFinite(speed))
+        VOLT::Sqrt(Dot(faceComoving.velocity, faceComoving.velocity));
+    if(!(speed > 0.0) || !VOLT::IsFinite(speed))
     {
         return result;
     }
     const double mu = Dot(Scale(faceComoving.velocity, 1.0 / speed), normal);
-    if(!(mu > 0.0) || !transport::IsFinite(mu))
+    if(!(mu > 0.0) || !VOLT::IsFinite(mu))
     {
         return result;
     }
@@ -838,8 +721,8 @@ InterfaceResult TryIMCToDDMCInterface(
         const double betaNormal =
             -Dot(ddmc.interfaceFaceVelocities[directedFace], normal) /
             views.speedOfLight;
-        if(!transport::IsFinite(betaNormal) ||
-           transport::Abs(betaNormal) >
+        if(!VOLT::IsFinite(betaNormal) ||
+           VOLT::Abs(betaNormal) >
                ddmc.maximumInterfaceVelocityOverC)
         {
             SetBypassCellID(particle, cold, targetID);
@@ -853,7 +736,7 @@ InterfaceResult TryIMCToDDMCInterface(
         }
         movingFactor = MovingFactor(ddmc.wollaeger, mu, betaNormal);
         if(!(movingFactor > 0.0) ||
-           !transport::IsFinite(movingFactor) ||
+           !VOLT::IsFinite(movingFactor) ||
            movingFactor >
                ddmc.maximumMovingInterfaceWeightCorrection)
         {
@@ -869,14 +752,14 @@ InterfaceResult TryIMCToDDMCInterface(
     }
 
     const double denominator = ddmc.interfaceTargetWeightRatio *
-        (transport::Abs(particle.weight) >
+        (VOLT::Abs(particle.weight) >
                  std::numeric_limits<double>::min()
-             ? transport::Abs(particle.weight)
+             ? VOLT::Abs(particle.weight)
              : std::numeric_limits<double>::min());
     if(denominator > 0.0)
     {
         const double requested =
-            transport::Abs(faceComoving.weight * movingFactor) /
+            VOLT::Abs(faceComoving.weight * movingFactor) /
             denominator;
         result.requestedSplitCount =
             static_cast<std::size_t>(requested);
@@ -920,18 +803,18 @@ InterfaceResult TryIMCToDDMCInterface(
     if(CounterRNG::unitOpen(
            particle.rngKey, particle.rngCounter++) > admission)
     {
-        const double reflectedMu = transport::Sqrt(
+        const double reflectedMu = VOLT::Sqrt(
             CounterRNG::unitOpen(
                 particle.rngKey, particle.rngCounter++));
         const double phi = 6.28318530717958647692 *
             CounterRNG::unitOpen(
                 particle.rngKey, particle.rngCounter++);
-        const double sinTheta = transport::Sqrt(
+        const double sinTheta = VOLT::Sqrt(
             (1.0 - reflectedMu * reflectedMu) > 0.0
                 ? 1.0 - reflectedMu * reflectedMu
                 : 0.0);
         PointT helper{};
-        if(transport::Abs(normal.x) < 0.9)
+        if(VOLT::Abs(normal.x) < 0.9)
         {
             helper.x = 1.0;
         }
@@ -944,15 +827,15 @@ InterfaceResult TryIMCToDDMCInterface(
         const PointT e2 = Normalize(Cross(normal, e1));
         const PointT reflectedDirection = Add(
             Scale(normal, -reflectedMu),
-            Add(Scale(e1, sinTheta * transport::Cos(phi)),
-                Scale(e2, sinTheta * transport::Sin(phi))));
+            Add(Scale(e1, sinTheta * VOLT::Cos(phi)),
+                Scale(e2, sinTheta * VOLT::Sin(phi))));
         faceComoving.velocity =
             Scale(reflectedDirection, views.speedOfLight);
         if(useVelocityFrames)
         {
             PointT inverseFaceVelocity =
                 Scale(ddmc.interfaceFaceVelocities[directedFace], -1.0);
-            LorentzBoost<ParticleT, PointT>(
+            LorentzBoost(
                 faceComoving, inverseFaceVelocity, views.speedOfLight);
         }
         particle.velocity = faceComoving.velocity;
@@ -988,9 +871,9 @@ InterfaceResult TryIMCToDDMCInterface(
     {
         PointT inverseFaceVelocity =
             Scale(ddmc.interfaceFaceVelocities[directedFace], -1.0);
-        LorentzBoost<ParticleT, PointT>(
+        LorentzBoost(
             targetComoving, inverseFaceVelocity, views.speedOfLight);
-        LorentzBoost<ParticleT, PointT>(
+        LorentzBoost(
             targetComoving,
             ddmc.interfaceTargetVelocities[directedFace],
             views.speedOfLight);
@@ -1012,7 +895,7 @@ InterfaceResult TryIMCToDDMCInterface(
     // weight.  Extra unbiased copies are emitted by the resident executor.
     particle.weight = targetComoving.weight;
     particle.frequency = targetComoving.frequency;
-    particle.initialWeight = transport::Abs(particle.weight);
+    particle.initialWeight = VOLT::Abs(particle.weight);
     std::uint8_t &radiationFlags = RadiationFlags(particle);
     constexpr std::uint8_t ddmcFlags =
         RadiationTransportState<PointT>::DDMCMode |
@@ -1051,7 +934,7 @@ InterfaceResult TryIMCToDDMCInterface(
 }
 
 template<typename ParticleT>
-STORM_TRANSPORT_INLINE
+VOLT_INLINE_FUNCTION
 void SamplePlanckBandFrequency(ParticleT &particle,
                                const double *boundaries,
                                const double *thermalEmissionCdf,
@@ -1105,7 +988,7 @@ void SamplePlanckBandFrequency(ParticleT &particle,
 }
 
 template<typename ParticleT>
-STORM_TRANSPORT_INLINE
+VOLT_INLINE_FUNCTION
 void SamplePlanckFrequency(ParticleT &particle,
                            const double *boundaries,
                            const std::size_t groupCount,
@@ -1151,7 +1034,7 @@ void SamplePlanckFrequency(ParticleT &particle,
 }
 
 template<typename ParticleT, typename ViewsT>
-STORM_TRANSPORT_INLINE
+VOLT_INLINE_FUNCTION
 typename ViewsT::point_type SampleCellPosition(
     ParticleT &particle, const ViewsT &views, const std::size_t cellIndex)
 {
@@ -1172,7 +1055,7 @@ typename ViewsT::point_type SampleCellPosition(
         return center;
     }
     const double totalVolume = ddmc.cellTetCumVolumes[end - 1];
-    if(!(totalVolume > 0.0) || !transport::IsFinite(totalVolume))
+    if(!(totalVolume > 0.0) || !VOLT::IsFinite(totalVolume))
     {
         return center;
     }
@@ -1223,7 +1106,7 @@ typename ViewsT::point_type SampleCellPosition(
 }
 
 template<typename ParticleT, typename ViewsT>
-STORM_TRANSPORT_INLINE
+VOLT_INLINE_FUNCTION
 void ExitDDMCToTransport(ParticleT &particle,
                          std::uint8_t &radiationFlags,
                          const ViewsT &views,
@@ -1253,11 +1136,11 @@ void ExitDDMCToTransport(ParticleT &particle,
         particle.frequency = ClampFrequency(views.energyBoundaries, views.groupCount, particle.frequency);
     }
     radiationFlags = static_cast<std::uint8_t>(radiationFlags & ~(ddmcFlags | pending));
-    particle.initialWeight = transport::Abs(particle.weight);
+    particle.initialWeight = VOLT::Abs(particle.weight);
 }
 
 template<typename ParticleT, typename ColdT, typename ViewsT>
-STORM_TRANSPORT_INLINE
+VOLT_INLINE_FUNCTION
 AdvanceResult<typename ViewsT::point_type> AdvanceDDMC(ParticleT &particle, ColdT &cold, const ViewsT &views)
 {
     using PointT = typename ViewsT::point_type;
@@ -1391,7 +1274,7 @@ AdvanceResult<typename ViewsT::point_type> AdvanceDDMC(ParticleT &particle, Cold
 
     result.taken = 1;
     const double tEvent =
-        -transport::Log(CounterRNG::unitOpen(particle.rngKey, particle.rngCounter++)) /
+        -VOLT::Log(CounterRNG::unitOpen(particle.rngKey, particle.rngCounter++)) /
         eventRate;
     const double tCensus = particle.timeLeft;
     double tCutoff = DBL_MAX;
@@ -1404,7 +1287,7 @@ AdvanceResult<typename ViewsT::point_type> AdvanceDDMC(ParticleT &particle, Cold
         const double growthRate = -velocityDivergence / 3.0;
         if(frequency > 0.0 && frequency < cutoffFrequency && growthRate > 0.0)
         {
-            tCutoff = transport::Log(cutoffFrequency / frequency) / growthRate;
+            tCutoff = VOLT::Log(cutoffFrequency / frequency) / growthRate;
         }
     }
     const bool censusEvent = tCensus <= tEvent && tCensus <= tCutoff;
@@ -1414,7 +1297,7 @@ AdvanceResult<typename ViewsT::point_type> AdvanceDDMC(ParticleT &particle, Cold
     if(views.comovingTransport && velocityDivergence != 0.0)
     {
         double logShift = -velocityDivergence * dt / 3.0;
-        if(transport::IsFinite(logShift) && logShift != 0.0)
+        if(VOLT::IsFinite(logShift) && logShift != 0.0)
         {
             if(logShift < -50.0)
             {
@@ -1424,7 +1307,7 @@ AdvanceResult<typename ViewsT::point_type> AdvanceDDMC(ParticleT &particle, Cold
             {
                 logShift = 50.0;
             }
-            const double shift = transport::Exp(logShift);
+            const double shift = VOLT::Exp(logShift);
             particle.frequency *= shift;
             particle.weight *= shift;
             particle.frequency = ClampFrequency(
@@ -1435,7 +1318,7 @@ AdvanceResult<typename ViewsT::point_type> AdvanceDDMC(ParticleT &particle, Cold
     const double absorptionRate =
         ddmc.sigmaEnergyAbs[cellIndex] * fleck * views.speedOfLight;
     const double oldWeight = particle.weight;
-    const double expFactor = transport::Expm1(-dt * absorptionRate);
+    const double expFactor = VOLT::Expm1(-dt * absorptionRate);
     const double integratedEnergy =
         absorptionRate > 0.0
             ? oldWeight * expFactor * (-1.0 / absorptionRate)
@@ -1452,15 +1335,8 @@ AdvanceResult<typename ViewsT::point_type> AdvanceDDMC(ParticleT &particle, Cold
             const double inverseC2 =
                 1.0 / (views.speedOfLight * views.speedOfLight);
             const PointT &velocity = views.cellVelocities[cellIndex];
-            STORM_TRANSPORT_ACCUMULATE(
-                views.pendingMomentum[cellIndex].x,
-                absorbed * velocity.x * inverseC2);
-            STORM_TRANSPORT_ACCUMULATE(
-                views.pendingMomentum[cellIndex].y,
-                absorbed * velocity.y * inverseC2);
-            STORM_TRANSPORT_ACCUMULATE(
-                views.pendingMomentum[cellIndex].z,
-                absorbed * velocity.z * inverseC2);
+            transport::AccumulateShared(views.pendingMomentum[cellIndex], absorbed * velocity.x * inverseC2,
+                                        absorbed * velocity.y * inverseC2, absorbed * velocity.z * inverseC2);
         }
     }
     ::STORM::transport::AccumulateEnergy(views, views.pendingRadiationEnergy[cellIndex], integratedEnergy);
@@ -1477,10 +1353,8 @@ AdvanceResult<typename ViewsT::point_type> AdvanceDDMC(ParticleT &particle, Cold
             {
                 const double groupMass = PlanckBandMass(
                     views.energyBoundaries, kT, group, group + 1);
-                STORM_TRANSPORT_ACCUMULATE(
-                    views.pendingGroupRadiationEnergy[
-                        cellIndex * views.groupCount + group],
-                    integratedEnergy * groupMass / bandMass);
+                VOLT::AtomicAdd(&views.pendingGroupRadiationEnergy[cellIndex * views.groupCount + group],
+                                integratedEnergy * groupMass / bandMass);
             }
         }
     }
@@ -1488,10 +1362,10 @@ AdvanceResult<typename ViewsT::point_type> AdvanceDDMC(ParticleT &particle, Cold
     particle.timeLeft -= dt;
     if(ddmc.stepCount != nullptr)
     {
-        STORM_TRANSPORT_ACCUMULATE(*ddmc.stepCount, std::size_t(1));
+        VOLT::AtomicAdd(&(*ddmc.stepCount), std::size_t(1));
     }
 
-    if(transport::Abs(particle.weight) < particle.initialWeight * views.weightCutoffFraction)
+    if(VOLT::Abs(particle.weight) < particle.initialWeight * views.weightCutoffFraction)
     {
         if(views.depositMaterialEnergy)
         {
@@ -1503,15 +1377,9 @@ AdvanceResult<typename ViewsT::point_type> AdvanceDDMC(ParticleT &particle, Cold
                 const double inverseC2 =
                     1.0 / (views.speedOfLight * views.speedOfLight);
                 const PointT &velocity = views.cellVelocities[cellIndex];
-                STORM_TRANSPORT_ACCUMULATE(
-                    views.pendingMomentum[cellIndex].x,
-                    particle.weight * velocity.x * inverseC2);
-                STORM_TRANSPORT_ACCUMULATE(
-                    views.pendingMomentum[cellIndex].y,
-                    particle.weight * velocity.y * inverseC2);
-                STORM_TRANSPORT_ACCUMULATE(
-                    views.pendingMomentum[cellIndex].z,
-                    particle.weight * velocity.z * inverseC2);
+                transport::AccumulateShared(views.pendingMomentum[cellIndex], particle.weight * velocity.x * inverseC2,
+                                            particle.weight * velocity.y * inverseC2,
+                                            particle.weight * velocity.z * inverseC2);
             }
         }
         radiationFlags = static_cast<std::uint8_t>(radiationFlags & ~ddmcFlags);
@@ -1529,7 +1397,7 @@ AdvanceResult<typename ViewsT::point_type> AdvanceDDMC(ParticleT &particle, Cold
         LorentzToLab(particle, views, cellIndex);
         particle.frequency = ClampFrequency(
             views.energyBoundaries, views.groupCount, particle.frequency);
-        particle.initialWeight = transport::Abs(particle.weight);
+        particle.initialWeight = VOLT::Abs(particle.weight);
         radiationFlags = static_cast<std::uint8_t>(
             radiationFlags & ~(ddmcFlags | pending));
         result.step.change = ParticleStatus::NO_CELL_MOVE;
@@ -1590,7 +1458,7 @@ AdvanceResult<typename ViewsT::point_type> AdvanceDDMC(ParticleT &particle, Cold
         result.step.change = ParticleStatus::DONE;
         result.event = AdvanceEvent::Census;
         if(ddmc.censusCount != nullptr)
-            STORM_TRANSPORT_ACCUMULATE(*ddmc.censusCount, std::size_t(1));
+            VOLT::AtomicAdd(&(*ddmc.censusCount), std::size_t(1));
         return result;
     }
 
@@ -1606,7 +1474,7 @@ AdvanceResult<typename ViewsT::point_type> AdvanceDDMC(ParticleT &particle, Cold
             result.event = AdvanceEvent::Census;
             if(ddmc.censusCount != nullptr)
             {
-                STORM_TRANSPORT_ACCUMULATE(*ddmc.censusCount, std::size_t(1));
+                VOLT::AtomicAdd(&(*ddmc.censusCount), std::size_t(1));
             }
             return result;
         }
@@ -1618,7 +1486,7 @@ AdvanceResult<typename ViewsT::point_type> AdvanceDDMC(ParticleT &particle, Cold
                 cumulativeOpacity, views.groupCount, groupCutoff,
                 CounterRNG::unitOpen(
                     particle.rngKey, particle.rngCounter++));
-        if(!transport::IsFinite(opacityCdfCoordinate))
+        if(!VOLT::IsFinite(opacityCdfCoordinate))
         {
             result.error = AdvanceError::InvalidData;
             return result;
@@ -1634,7 +1502,7 @@ AdvanceResult<typename ViewsT::point_type> AdvanceDDMC(ParticleT &particle, Cold
         LorentzToLab(particle, views, cellIndex);
         particle.frequency = ClampFrequency(views.energyBoundaries, views.groupCount, particle.frequency);
         radiationFlags = static_cast<std::uint8_t>(radiationFlags & ~(ddmcFlags | pending));
-        particle.initialWeight = transport::Abs(particle.weight);
+        particle.initialWeight = VOLT::Abs(particle.weight);
         result.step.change = ParticleStatus::NO_CELL_MOVE;
         result.event = AdvanceEvent::Upscatter;
         return result;
@@ -1660,12 +1528,11 @@ AdvanceResult<typename ViewsT::point_type> AdvanceDDMC(ParticleT &particle, Cold
             result.error = AdvanceError::InvalidNormal;
             return result;
         }
-        const double eventEnergy = transport::Abs(particle.weight);
+        const double eventEnergy = VOLT::Abs(particle.weight);
         AccumulateCounter(ddmc.externalSourceThermalizationCount);
         if(ddmc.externalSourceThermalizedEnergy != nullptr)
         {
-            STORM_TRANSPORT_ACCUMULATE(
-                *ddmc.externalSourceThermalizedEnergy, eventEnergy);
+            VOLT::AtomicAdd(&(*ddmc.externalSourceThermalizedEnergy), eventEnergy);
         }
         if(views.spectralEnabled && views.groupCount > 0)
         {
@@ -1697,7 +1564,7 @@ AdvanceResult<typename ViewsT::point_type> AdvanceDDMC(ParticleT &particle, Cold
                 views.energyBoundaries, views.groupCount,
                 particle.frequency);
             // Reference the cutoff to the boosted laboratory weight.
-            particle.initialWeight = transport::Abs(particle.weight);
+            particle.initialWeight = VOLT::Abs(particle.weight);
             radiationFlags = static_cast<std::uint8_t>(
                 radiationFlags & ~(ddmcFlags | pending));
             cold.pendingFlux = PointT{};
@@ -1705,8 +1572,7 @@ AdvanceResult<typename ViewsT::point_type> AdvanceDDMC(ParticleT &particle, Cold
             AccumulateCounter(ddmc.externalSourceToIMCCount);
             if(ddmc.externalSourceToIMCEnergy != nullptr)
             {
-                STORM_TRANSPORT_ACCUMULATE(
-                    *ddmc.externalSourceToIMCEnergy, eventEnergy);
+                VOLT::AtomicAdd(&(*ddmc.externalSourceToIMCEnergy), eventEnergy);
             }
             AccumulateCounter(ddmc.transportLeakCount);
         }
@@ -1733,12 +1599,12 @@ AdvanceResult<typename ViewsT::point_type> AdvanceDDMC(ParticleT &particle, Cold
     }
     const double rate = ddmc.leakRates[chosen];
     const bool useDDMCChannel = (ddmc.ddmcLeakRates[chosen] > 0.0) and CounterRNG::unitOpen(particle.rngKey, particle.rngCounter++) < (ddmc.ddmcLeakRates[chosen] / rate);
-    const double mu = useDDMCChannel? SampleAsymptoticMuPortable(CounterRNG::unitOpen(particle.rngKey, particle.rngCounter++)) : transport::Sqrt(CounterRNG::unitOpen(particle.rngKey, particle.rngCounter++));
+    const double mu = useDDMCChannel? SampleAsymptoticMu(CounterRNG::unitOpen(particle.rngKey, particle.rngCounter++)) : VOLT::Sqrt(CounterRNG::unitOpen(particle.rngKey, particle.rngCounter++));
     const double phi = 6.28318530717958647692 * CounterRNG::unitOpen(particle.rngKey, particle.rngCounter++);
-    const double sinTheta = transport::Sqrt((1.0 - mu * mu) > 0.0 ? 1.0 - mu * mu : 0.0);
+    const double sinTheta = VOLT::Sqrt((1.0 - mu * mu) > 0.0 ? 1.0 - mu * mu : 0.0);
 
     PointT helper;
-    if(transport::Abs(normal.x) < 0.9)
+    if(VOLT::Abs(normal.x) < 0.9)
     {
         helper.x = 1.0;
     }
@@ -1748,7 +1614,7 @@ AdvanceResult<typename ViewsT::point_type> AdvanceDDMC(ParticleT &particle, Cold
     }
     PointT e1 = Normalize(Add(helper, Scale(normal, -Dot(helper, normal))));
     const PointT e2 = Normalize(Cross(normal, e1));
-    PointT direction = Add(Scale(normal, mu), Add(Scale(e1, sinTheta * transport::Cos(phi)), Scale(e2, sinTheta * transport::Sin(phi))));
+    PointT direction = Add(Scale(normal, mu), Add(Scale(e1, sinTheta * VOLT::Cos(phi)), Scale(e2, sinTheta * VOLT::Sin(phi))));
     direction = Normalize(direction);
 
     particle.location = ddmc.faceCenters[chosen];
@@ -1782,7 +1648,7 @@ AdvanceResult<typename ViewsT::point_type> AdvanceDDMC(ParticleT &particle, Cold
     {
         LorentzToLab(particle, views, cellIndex);
         particle.frequency = ClampFrequency(views.energyBoundaries, views.groupCount, particle.frequency);
-        particle.initialWeight = transport::Abs(particle.weight);
+        particle.initialWeight = VOLT::Abs(particle.weight);
     }
 
     // Face-flux moment R = sum_f E_f n_f: the energy crossing the face is
@@ -1809,15 +1675,15 @@ AdvanceResult<typename ViewsT::point_type> AdvanceDDMC(ParticleT &particle, Cold
         result.event = AdvanceEvent::DDMCLeak;
         if(ddmc.leakCount != nullptr)
         {
-            STORM_TRANSPORT_ACCUMULATE(*ddmc.leakCount, std::size_t(1));
+            VOLT::AtomicAdd(&(*ddmc.leakCount), std::size_t(1));
         }
         if(ddmc.residentLeakCount != nullptr)
         {
-            STORM_TRANSPORT_ACCUMULATE(*ddmc.residentLeakCount, std::size_t(1));
+            VOLT::AtomicAdd(&(*ddmc.residentLeakCount), std::size_t(1));
         }
         if(result.remotePendingFlux and ddmc.remoteResidentLeakCount != nullptr)
         {
-            STORM_TRANSPORT_ACCUMULATE(*ddmc.remoteResidentLeakCount, std::size_t(1));
+            VOLT::AtomicAdd(&(*ddmc.remoteResidentLeakCount), std::size_t(1));
         }
     }
     else
@@ -1827,11 +1693,11 @@ AdvanceResult<typename ViewsT::point_type> AdvanceDDMC(ParticleT &particle, Cold
         result.event = AdvanceEvent::IMCLeak;
         if(ddmc.leakCount != nullptr)
         {
-            STORM_TRANSPORT_ACCUMULATE(*ddmc.leakCount, std::size_t(1));
+            VOLT::AtomicAdd(&(*ddmc.leakCount), std::size_t(1));
         }
         if(ddmc.transportLeakCount != nullptr)
         {
-            STORM_TRANSPORT_ACCUMULATE(*ddmc.transportLeakCount, std::size_t(1));
+            VOLT::AtomicAdd(&(*ddmc.transportLeakCount), std::size_t(1));
         }
     }
 

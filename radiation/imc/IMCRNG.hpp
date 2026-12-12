@@ -3,6 +3,9 @@
 
 #include <cstdint>
 #include <random>
+#ifdef STORM_WITH_MPI
+#include <mpi.h>
+#endif
 
 namespace STORM::radiation_imc_detail {
 
@@ -17,9 +20,26 @@ struct IMCRNG
     std::uniform_real_distribution<double> dist_;
     std::uint64_t particleRngSeed_ = 42;
     std::uint64_t sourceRngStreamCounter_ = 0;
+    // Source plans built so far; every rank builds one per emission.
+    std::uint64_t sourceEmissionCall_ = 0;
     std::uint64_t creationRank_ = 0;
     bool creationRankCached_ = false;
     PositionDecompositionT scratchDecomposition_;
+
+    //! \brief The rank the particles created here are keyed by (queried once: it cannot change)
+    std::uint64_t CreationRank()
+    {
+        if(!creationRankCached_)
+        {
+#ifdef STORM_WITH_MPI
+            int rank = 0;
+            MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+            creationRank_ = static_cast<std::uint64_t>(rank);
+#endif
+            creationRankCached_ = true;
+        }
+        return creationRank_;
+    }
 };
 
 } // namespace STORM::radiation_imc_detail

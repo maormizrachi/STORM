@@ -1,5 +1,5 @@
-#ifndef STORM_RADIATION_IMC_DEVICE_EXECUTOR_HPP
-#define STORM_RADIATION_IMC_DEVICE_EXECUTOR_HPP
+#ifndef STORM_RADIATION_IMC_WAVE_TRANSPORT_HPP
+#define STORM_RADIATION_IMC_WAVE_TRANSPORT_HPP
 
 #include <algorithm>
 #include <cmath>
@@ -7,7 +7,6 @@
 #include <vector>
 
 #include "../imc/IMCComponentBase.hpp"
-#include "../../gpu/ProfileRegion.hpp"
 
 namespace STORM::radiation_imc_detail {
 
@@ -15,7 +14,7 @@ namespace STORM::radiation_imc_detail {
 // Kokkos/GreyIMC data.  The public RadiationIMC methods below are compatibility
 // forwarding functions; all eligibility and view construction lives here.
 template<typename Owner>
-class IMCDeviceExecutor final : public IMCComponentBase<Owner>
+class IMCWaveTransport final : public IMCComponentBase<Owner>
 {
     using Base = IMCComponentBase<Owner>;
     using Base::owner_;
@@ -25,7 +24,7 @@ class IMCDeviceExecutor final : public IMCComponentBase<Owner>
     using Base::NumGroups;
 
 public:
-    explicit IMCDeviceExecutor(Owner &owner) : Base(owner)
+    explicit IMCWaveTransport(Owner &owner) : Base(owner)
     {}
 
     void InvalidateHostTransportViews()
@@ -41,7 +40,7 @@ public:
         this->InvalidateHostTransportViews();
         this->PrepareSlabTransport();
         ddmcThermalSamplingEligible_ = this->ThermalSamplingSnapshotEligible();
-        const bool ddmcEventKernelEligible = this->SharedDDMCEventKernelEligible();
+        const bool ddmcEventKernelEligible = this->WaveDDMCEventEligible();
         if(ddmcEventKernelEligible)
         {
             std::vector<double> temperatures(owner_.cells_.size(), 0.0);
@@ -83,28 +82,26 @@ public:
             ddmcSnapshot_.enabled = false;
             ddmcSnapshot_.fluxRhs.clear();
         }
-#ifdef STORM_WITH_GPU
         const bool ddmcDeviceEligible =
             ddmcEventKernelEligible &&
-            owner_.parameters_.ddmcGpuEnable;
-        gpuTransportEnabled_ = owner_.GreyKernelEligible() or
-                               (owner_.SharedFullIMCKernelEligible() && this->PortableSpectralEligible()) or
+            owner_.parameters_.ddmcWaveEnable;
+        waveTransportEnabled_ = this->GreyKernelEligible() or
+                               (this->WaveIMCEligible() && this->PortableSpectralEligible()) or
                                ddmcDeviceEligible;
-        if(!gpuTransportEnabled_)
+        if(!waveTransportEnabled_)
         {
             return;
         }
-        gpu::KokkosInitializer::Instance();
-        if(!gpuData_)
+        if(!waveData_)
         {
-            gpuData_ = std::make_unique<gpu::GreyIMCData>();
+            waveData_ = std::make_unique<wave::GreyIMCData>();
         }
-        STORM_PROFILE_REGION("storm/upload");
+        const VOLT::Region uploadRegion("storm/upload");
 
         const std::size_t buildGeneration = owner_.componentGrid().GetBuildGeneration();
-        if(gpuGridBuildGeneration_ != buildGeneration)
+        if(waveGridBuildGeneration_ != buildGeneration)
         {
-            STORM_PROFILE_REGION("storm/upload/grid");
+            const VOLT::Region profileRegion("storm/upload/grid");
             const auto &gridData = owner_.componentGridData();
             // RICH can retain ghost material cells beyond the owned geometry.
             // Device transport indexes only the owned cells in this snapshot.
@@ -116,7 +113,7 @@ public:
                         owner_.componentGrid(), i,
                         owner_.cells_[i]));
             }
-            gpuData_->UploadGrid(
+            waveData_->UploadGrid(
                 gridData.cellFaceOffsets,
                 gridData.cellCenters,
                 cellIDs,
@@ -125,44 +122,44 @@ public:
                 gridData.nextCellIndices,
                 gridData.boundaryCrossings,
                 gridData.deviceBoundaryBehaviors);
-            gpuData_->UploadSourceTets(
+            waveData_->UploadSourceTets(
                 gridData.tetOffsets,
                 gridData.tetCumVolumes,
                 gridData.tetTris,
                 gridData.vertices);
-            gpuGridBuildGeneration_ = buildGeneration;
+            waveGridBuildGeneration_ = buildGeneration;
         }
         {
-            STORM_PROFILE_REGION("storm/upload/tables");
-            gpuData_->UploadTables(owner_.planckOpacities_, owner_.scatteringOpacities_, owner_.factorFleck_);
+            const VOLT::Region profileRegion("storm/upload/tables");
+            waveData_->UploadTables(owner_.planckOpacities_, owner_.scatteringOpacities_, owner_.factorFleck_);
         }
         if(ddmcDeviceEligible)
         {
-            STORM_PROFILE_REGION("storm/upload/ddmc");
-            gpuData_->UploadDDMC(ddmcSnapshot_);
+            const VOLT::Region profileRegion("storm/upload/ddmc");
+            waveData_->UploadDDMC(ddmcSnapshot_);
         }
         else
         {
-            gpuData_->DisableDDMC();
+            waveData_->DisableDDMC();
         }
         if(owner_.parameters_.withHydro)
         {
-            STORM_PROFILE_REGION("storm/upload/hydro");
-            gpuData_->UploadHydro(owner_.transportCellVelocities_);
+            const VOLT::Region profileRegion("storm/upload/hydro");
+            waveData_->UploadHydro(owner_.transportCellVelocities_);
         }
         else
         {
-            gpuData_->DisableHydro();
+            waveData_->DisableHydro();
         }
 
         if(owner_.parameters_.withMultigroupOpacity &&
-           (owner_.SharedFullIMCKernelEligible() || ddmcDeviceEligible))
+           (this->WaveIMCEligible() || ddmcDeviceEligible))
         {
-            STORM_PROFILE_REGION("storm/upload/spectral");
+            const VOLT::Region profileRegion("storm/upload/spectral");
             std::vector<double> energyBoundaries(
                 owner_.energyBoundaries_.begin(),
                 owner_.energyBoundaries_.end());
-            gpuData_->UploadSpectral(
+            waveData_->UploadSpectral(
                 energyBoundaries,
                 owner_.spectralAbsorptionScale_,
                 owner_.thermalEmissionCdf_,
@@ -170,16 +167,16 @@ public:
                 owner_.opacity_->GetPortableThermalFrequencyLaw());
         }
         else
-            gpuData_->DisableSpectral();
-        gpuData_->ResetCensusTallies();
+            waveData_->DisableSpectral();
+        waveData_->ResetCensusTallies();
 
         if(owner_.parameters_.withRandomWalk && owner_.randomWalk_ &&
-           (owner_.GreyKernelEligible() ||
-            owner_.SharedFullIMCKernelEligible() ||
+           (this->GreyKernelEligible() ||
+            this->WaveIMCEligible() ||
             ddmcDeviceEligible))
         {
-            STORM_PROFILE_REGION("storm/upload/random_walk");
-            gpuData_->UploadRandomWalk(
+            const VOLT::Region profileRegion("storm/upload/random_walk");
+            waveData_->UploadRandomWalk(
                 owner_.rwCellEligible_,
                 owner_.rwCellTotalOpacity_,
                 owner_.rwCellData_,
@@ -187,43 +184,31 @@ public:
                 owner_.parameters_.rwMinParticleOpticalDepth);
         }
         else
-            gpuData_->DisableRandomWalk();
-#endif
+            waveData_->DisableRandomWalk();
     }
 
-    bool SupportsDeviceCensusTallies() const
+    bool SupportsWaveCensusTallies() const
     {
-#ifdef STORM_WITH_GPU
-        return gpuTransportEnabled_ && gpuData_ &&
+        return waveTransportEnabled_ && waveData_ &&
                !owner_.parameters_.withCompton &&
                !owner_.parameters_.postProcess.enabled;
-#else
-        return false;
-#endif
     }
 
     bool copyCensusTallies(std::vector<double> &radiationEnergy, std::vector<double> &groupRadiationEnergy)
     {
-#ifdef STORM_WITH_GPU
-        if(!this->SupportsDeviceCensusTallies())
+        if(!this->SupportsWaveCensusTallies())
         {
             return false;
         }
-        gpuData_->CopyCensusTallies(radiationEnergy, groupRadiationEnergy);
+        waveData_->CopyCensusTallies(radiationEnergy, groupRadiationEnergy);
         return true;
-#else
-        (void) radiationEnergy;
-        (void) groupRadiationEnergy;
-        return false;
-#endif
     }
 
     void addDDMCDiagnostics()
     {
-#ifdef STORM_WITH_GPU
-        if(gpuTransportEnabled_ && gpuData_)
+        if(waveTransportEnabled_ && waveData_)
         {
-            gpuData_->AddDDMCDiagnostics(
+            waveData_->AddDDMCDiagnostics(
                 owner_.ddmcInterfaceIncidentCount_,
                 owner_.ddmcInterfaceAdmittedCount_,
                 owner_.ddmcInterfaceReflectedCount_,
@@ -238,9 +223,6 @@ public:
                 owner_.ddmcExternalSourceThermalizedEnergy_,
                 owner_.ddmcExternalSourceToIMCEnergy_);
         }
-#else
-        (void) 0;
-#endif
     }
 
     void addTallies(std::vector<double> &material,
@@ -256,79 +238,59 @@ public:
                     std::size_t &ddmcRemoteResidentLeaks,
                     std::size_t &ddmcCensus)
     {
-#ifdef STORM_WITH_GPU
-        if(gpuTransportEnabled_)
+        if(waveTransportEnabled_)
         {
-            gpuData_->AddTallies(
+            waveData_->AddTallies(
                 material, radiation, groupRadiation, momentum,
                 ddmcFluxRhs,
                 randomWalkSteps, ddmcSteps, ddmcLeaks,
                 ddmcResidentLeaks, ddmcTransportLeaks,
                 ddmcRemoteResidentLeaks, ddmcCensus);
         }
-#else
-        (void) material;
-        (void) radiation;
-        (void) groupRadiation;
-        (void) momentum;
-        (void) ddmcFluxRhs;
-        (void) randomWalkSteps;
-        (void) ddmcSteps;
-        (void) ddmcLeaks;
-        (void) ddmcResidentLeaks;
-        (void) ddmcTransportLeaks;
-        (void) ddmcRemoteResidentLeaks;
-        (void) ddmcCensus;
-#endif
     }
 
-#ifdef STORM_WITH_GPU
-    bool UsesDeviceTransport() const
+    bool UsesWaveTransport() const
     {
-        return gpuTransportEnabled_;
+        return waveTransportEnabled_;
     }
 
-    gpu::GreyIMCData *DeviceData()
+    wave::GreyIMCData *WaveData()
     {
-        return gpuData_.get();
+        return waveData_.get();
     }
 
-    bool SupportsDeviceSourceGeneration() const
+    bool SupportsWaveSourceGeneration() const
     {
         return !owner_.parameters_.withCompton &&
                !owner_.parameters_.postProcess.enabled &&
                !owner_.adaptiveSourceCellGroupScoresEnabled_ &&
                !owner_.postProcessExternalSourceMode_ &&
-               (owner_.GreyKernelEligible() ||
-                (owner_.SharedFullIMCKernelEligible() && this->PortableSpectralEligible()) ||
-                owner_.SharedDDMCKernelEligible());
+               (this->GreyKernelEligible() ||
+                (this->WaveIMCEligible() && this->PortableSpectralEligible()) ||
+                this->WaveDDMCEligible());
     }
 
-    gpu::GreyIMCViews<gpu::DeviceVec3> GetDeviceTransportViews() const
+    wave::GreyIMCViews<wave::WaveVec3> GetWaveTransportViews() const
     {
         bool comovingTransport = false;
         bool depositMomentum = false;
         if constexpr(radiation_imc_detail::has_member_velocity<CellT>::value)
         {
-            comovingTransport = owner_.parameters_.withHydro and
-                not owner_.parameters_.MMC and
-                not owner_.parameters_.staticScatterers;
+            comovingTransport = owner_.parameters_.withHydro and not owner_.parameters_.MMC and not owner_.parameters_.staticScatterers;
         }
         if constexpr(radiation_imc_detail::has_member_momentum<ExtensivesT>::value)
         {
-            depositMomentum = owner_.parameters_.withHydro &&
-                              !owner_.parameters_.diffusionPressureGradient &&
-                              !owner_.parameters_.noHydroFeedback;
+            depositMomentum = owner_.parameters_.withHydro and not owner_.parameters_.diffusionPressureGradient and not owner_.parameters_.noHydroFeedback;
         }
-        gpu::GreyIMCViews<gpu::DeviceVec3> result = gpuData_->Views(owner_.lightSpeed(), !owner_.parameters_.noHydroFeedback, comovingTransport, depositMomentum, owner_.parameters_.staticScatterers);
-        // Only a DDMC-restricted launch may reject IMC packets on the device.
-        // Grey and full-IMC eligibility also enable device transport, so
-        // keying this off DDMC alone forces every IMC packet to host fallback.
-        result.ddmcOnlyTransport = (owner_.GreyKernelEligible() or owner_.SharedFullIMCKernelEligible())? 0u : 1u;
+        wave::GreyIMCViews<wave::WaveVec3> result = waveData_->Views(owner_.lightSpeed(), !owner_.parameters_.noHydroFeedback, comovingTransport, depositMomentum, owner_.parameters_.staticScatterers);
+        result.weightCutoffFraction = owner_.parameters_.weightCutoffFraction;
+        // Only a DDMC-restricted launch may reject IMC packets. The full DDMC
+        // kernel transports IMC packets too (AdvanceIMC and the DDMC interface,
+        // as the host does then), so only the DDMC event kernel alone rejects them.
+        result.ddmcOnlyTransport = (this->GreyKernelEligible() or this->WaveIMCEligible() or this->WaveDDMCEligible())? 0u : 1u;
         this->SetSlabView(result.grid);
         return result;
     }
-#endif
 
     bool GreyKernelEligible() const
     {
@@ -346,7 +308,7 @@ public:
 #endif
     }
 
-    bool SharedRandomWalkKernelEligible() const
+    bool WaveRandomWalkEligible() const
     {
         return owner_.parameters_.withRandomWalk &&
                this->ThermalSamplingSnapshotEligible() &&
@@ -357,25 +319,25 @@ public:
                !owner_.polarizationEnabled();
     }
 
-    const gpu::GreyIMCViews<PointT> &GetHostTransportViews()
+    // Non-owning view, valid for transport after preStep and until the next
+    // preStep. Do not retain it across changes to geometry or material data.
+    const wave::GreyIMCViews<PointT> &GetHostTransportViews()
     {
         // Geometry, material tables, DDMC snapshots and tally storage are
         // fixed during transport. prepareStep invalidates these pointers on
         // every step, including after mesh changes or vector reallocations.
-        // The differential harness can toggle kernel eligibility mid-step.
-        if(!hostTransportViewsValid_ || hostViewsForceLegacy_ != owner_.imcDiffForceLegacy_)
+        if(not this->hostTransportViewsValid_)
         {
-            hostTransportViews_ = this->BuildHostTransportViews();
-            hostViewsForceLegacy_ = owner_.imcDiffForceLegacy_;
-            hostTransportViewsValid_ = true;
+            this->hostTransportViews_ = this->BuildHostTransportViews();
+            this->hostTransportViewsValid_ = true;
         }
-        return hostTransportViews_;
+        return this->hostTransportViews_;
     }
 
 private:
-    gpu::GreyIMCViews<PointT> BuildHostTransportViews()
+    wave::GreyIMCViews<PointT> BuildHostTransportViews()
     {
-        gpu::GreyIMCViews<PointT> result;
+        wave::GreyIMCViews<PointT> result;
         const auto &gridData = owner_.componentGridData();
         result.grid.cellFaceOffsets = gridData.cellFaceOffsets.data();
         result.grid.cellCenters = gridData.cellCenters.data();
@@ -398,7 +360,7 @@ private:
         result.ddmc.cellTetCumVolumes = gridData.tetCumVolumes.data();
         result.ddmc.cellTetTris = gridData.tetTris.data();
         result.ddmc.cellVertices = gridData.vertices.data();
-        result.ddmc.fluxRhs = owner_.ddmcFluxRhsIntegrated_.data();
+        result.ddmc.fluxRhs = owner_.ddmcFluxRhsIntegrated_.empty() ? nullptr : owner_.ddmcFluxRhsIntegrated_.data();
         result.ddmc.interfaceIncidentCount = &owner_.ddmcInterfaceIncidentCount_;
         result.ddmc.interfaceAdmittedCount = &owner_.ddmcInterfaceAdmittedCount_;
         result.ddmc.interfaceReflectedCount = &owner_.ddmcInterfaceReflectedCount_;
@@ -426,13 +388,7 @@ private:
             result.randomWalk.cellEligible = owner_.rwCellEligible_.data();
             result.randomWalk.cellTotalOpacity = owner_.rwCellTotalOpacity_.data();
             result.randomWalk.pgrwCells = owner_.rwCellData_.data();
-            result.randomWalk.tables.tau = owner_.randomWalk_->GetTauTable().data();
-            result.randomWalk.tables.survival = owner_.randomWalk_->GetSurvivalTable().data();
-            result.randomWalk.tables.radius = owner_.randomWalk_->GetRadiusTable().data();
-            result.randomWalk.tables.tableSize = owner_.randomWalk_->GetTauTable().size();
-            result.randomWalk.tables.radiusTableSize = RandomWalk::GetRadiusTableSize();
-            result.randomWalk.tables.tauMin = RandomWalk::GetMinimumTau();
-            result.randomWalk.tables.tauMax = RandomWalk::GetMaximumTau();
+            result.randomWalk.tables = owner_.randomWalk_->Tables();
             result.randomWalk.minimumParticleOpticalDepth = owner_.parameters_.rwMinParticleOpticalDepth;
             result.randomWalk.enabled = 1;
             result.randomWalk.spectralEnabled = owner_.parameters_.withMultigroupOpacity and owner_.rwCellData_.size() == result.grid.cellCount;
@@ -451,12 +407,12 @@ private:
         {
             result.depositMomentum = owner_.parameters_.withHydro and not owner_.parameters_.diffusionPressureGradient and not owner_.parameters_.noHydroFeedback;
         }
-        result.spectralEnabled = (owner_.SharedFullIMCKernelEligible() or(this->SharedDDMCEventKernelEligible() and owner_.parameters_.withMultigroupOpacity))? 1 : 0;
+        result.spectralEnabled = (this->WaveIMCEligible() or(this->WaveDDMCEventEligible() and owner_.parameters_.withMultigroupOpacity))? 1 : 0;
         return result;
     }
 
 public:
-    bool SharedFullIMCKernelEligible() const
+    bool WaveIMCEligible() const
     {
 #if STORM_DEBUG
         return false;
@@ -464,10 +420,6 @@ public:
 #ifdef STORM_WITH_TRACING_HISTORY
         return false;
 #endif
-        if(owner_.imcDiffForceLegacy_)
-        {
-            return false;
-        }
         return owner_.parameters_.withMultigroupOpacity &&
                !owner_.parameters_.withDDMC &&
                !owner_.parameters_.withCompton &&
@@ -478,7 +430,7 @@ public:
                !owner_.polarizationEnabled();
     }
 
-    bool SharedDDMCKernelEligible() const
+    bool WaveDDMCEligible() const
     {
 #if defined(STORM_DEBUG) || defined(STORM_WITH_TRACING_HISTORY)
         return false;
@@ -492,7 +444,7 @@ public:
 #endif
     }
 
-    bool SharedDDMCEventKernelEligible() const
+    bool WaveDDMCEventEligible() const
     {
 #if defined(STORM_DEBUG) || defined(STORM_WITH_TRACING_HISTORY)
         return false;
@@ -514,9 +466,9 @@ private:
         if(owner_.parameters_.withHydro || owner_.parameters_.withDDMC ||
            owner_.parameters_.withCompton || owner_.parameters_.postProcess.enabled ||
            owner_.observer_ || owner_.polarizationEnabled() ||
-           !(owner_.GreyKernelEligible() || owner_.SharedFullIMCKernelEligible()))
+           !(this->GreyKernelEligible() || this->WaveIMCEligible()))
         {
-            throw StormError("Slab transport requires static shared IMC without DDMC, observers, or polarization");
+            throw StormError("Slab transport requires static wave IMC without DDMC, observers, or polarization");
         }
         const auto &data = owner_.componentGridData();
         // Validate the opt-in against the actual mesh, including every local
@@ -564,7 +516,7 @@ private:
     }
 
     template<typename P>
-    void SetSlabView(gpu::FlatGridView<P> &grid) const
+    void SetSlabView(wave::FlatGridView<P> &grid) const
     {
         grid.slabTransport = slabTransport_;
         grid.slabLowerY = slabBounds_[0];
@@ -586,19 +538,16 @@ private:
     }
 
     ddmc::HostSnapshot<PointT> ddmcSnapshot_;
-    gpu::GreyIMCViews<PointT> hostTransportViews_;
+    wave::GreyIMCViews<PointT> hostTransportViews_;
     bool hostTransportViewsValid_ = false;
-    bool hostViewsForceLegacy_ = false;
     bool ddmcThermalSamplingEligible_ = true;
     bool slabTransport_ = false;
     double slabBounds_[4] = {};
-#ifdef STORM_WITH_GPU
-    std::unique_ptr<gpu::GreyIMCData> gpuData_;
-    bool gpuTransportEnabled_ = false;
-    std::size_t gpuGridBuildGeneration_ = std::numeric_limits<std::size_t>::max();
-#endif
+    std::unique_ptr<wave::GreyIMCData> waveData_;
+    bool waveTransportEnabled_ = false;
+    std::size_t waveGridBuildGeneration_ = std::numeric_limits<std::size_t>::max();
 };
 
 } // namespace STORM::radiation_imc_detail
 
-#endif // STORM_RADIATION_IMC_DEVICE_EXECUTOR_HPP
+#endif // STORM_RADIATION_IMC_WAVE_TRANSPORT_HPP

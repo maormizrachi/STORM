@@ -10,12 +10,7 @@
 #include "../utils/CounterRNG.hpp"
 #include "../types.hpp"
 
-#ifdef STORM_WITH_GPU
-#include "../gpu/KokkosTypes.hpp"
-#define STORM_COMB_INLINE STORM_GPU_INLINE_FUNCTION
-#else
-#define STORM_COMB_INLINE inline
-#endif
+#include "VOLT/Macros.hpp"
 
 namespace STORM
 {
@@ -36,20 +31,18 @@ struct Parameters
     std::size_t Nmax = 0;
 };
 
-STORM_COMB_INLINE
+// The key of a bin: the Comb activation, the rank and the bin's cell and group
+VOLT_INLINE_FUNCTION
 std::uint64_t MakeBinRngKey(
     const std::uint64_t activationEpoch,
     const std::uint64_t rank,
     const std::size_t cellIndex,
     const std::size_t groupIndex = 0)
 {
-    // Preserve field order; equal fields must not cancel one another.
-    const auto cellKey = CounterRNG::makeKey(
-        activationEpoch, rank, static_cast<std::uint64_t>(cellIndex));
-    return CounterRNG::mix(cellKey ^ static_cast<std::uint64_t>(groupIndex));
+    return CounterRNG::makeKey(CounterRNG::makeKey(activationEpoch, rank, cellIndex), 0, groupIndex);
 }
 
-STORM_COMB_INLINE
+VOLT_INLINE_FUNCTION
 std::size_t GlobalBudget(
     const std::size_t globalCellCount,
     const Parameters &parameters)
@@ -61,9 +54,9 @@ std::size_t GlobalBudget(
 }
 
 // Resampling creates a new history. IDs are assigned later by the manager,
-// but shared transport consumes RNG state directly, so initialize it here.
+// but the transport consumes RNG state directly, so initialize it here.
 template<typename ParticleT>
-STORM_COMB_INLINE
+VOLT_INLINE_FUNCTION
 void RekeyClone(ParticleT &particle, const std::uint64_t binKey,
                 const std::size_t outputIndex)
 {
@@ -71,7 +64,7 @@ void RekeyClone(ParticleT &particle, const std::uint64_t binKey,
     particle.rngCounter = 0;
 }
 
-STORM_COMB_INLINE
+VOLT_INLINE_FUNCTION
 std::size_t TargetParticleCount(
     const double binWeight,
     const double totalWeight,
@@ -90,22 +83,7 @@ std::size_t TargetParticleCount(
     return std::min(capCount, std::max(floorCount, proportional));
 }
 
-STORM_COMB_INLINE
-bool LessParticleKey(const rank_t leftRank, const particle_id_t leftID, const rank_t rightRank, const particle_id_t rightID)
-{
-#ifdef STORM_WITH_MPI
-    if(leftRank != rightRank)
-    {
-        return leftRank < rightRank;
-    }
-#else
-    (void)leftRank;
-    (void)rightRank;
-#endif
-    return leftID < rightID;
-}
-
-STORM_COMB_INLINE
+VOLT_INLINE_FUNCTION
 void FisherYatesShuffle(std::size_t *indices, const std::size_t count, const std::uint64_t rngKey)
 {
     for(std::size_t i = count; i > 1; --i)
@@ -118,7 +96,7 @@ void FisherYatesShuffle(std::size_t *indices, const std::size_t count, const std
     }
 }
 
-STORM_COMB_INLINE
+VOLT_INLINE_FUNCTION
 std::size_t CountSplitCopies(const double weight, const double idealWeight)
 {
     if(weight <= 2.0 * idealWeight || idealWeight <= 0.0)
@@ -128,70 +106,8 @@ std::size_t CountSplitCopies(const double weight, const double idealWeight)
     return static_cast<std::size_t>(std::ceil(weight / idealWeight));
 }
 
-STORM_COMB_INLINE
-std::size_t CountUndersampledBin(const double *weights, const std::size_t *sourceIndices, const std::size_t count, const double binWeight, const std::size_t target)
-{
-    if(count == 0 || target == 0 || binWeight <= 0.0)
-    {
-        return 0;
-    }
-    const double idealWeight =
-        binWeight / static_cast<double>(target);
-    std::size_t outputs = 0;
-    for(std::size_t i = 0; i < count; ++i)
-    {
-        outputs += CountSplitCopies(
-            weights[sourceIndices[i]], idealWeight);
-    }
-    return outputs;
-}
-
-STORM_COMB_INLINE
-std::size_t CountOversampledBin(
-    const double *weights,
-    const std::size_t *sourceIndices,
-    const std::size_t count,
-    const double binWeight,
-    const std::size_t target,
-    const double combOffset)
-{
-    if(count == 0 || target == 0 || binWeight <= 0.0)
-    {
-        return 0;
-    }
-    const double survivorWeight =
-        binWeight / static_cast<double>(target);
-    std::size_t outputs = 0;
-    std::size_t combIndex = 0;
-    double cumulativeWeight = 0.0;
-    for(std::size_t i = 0; i < count; ++i)
-    {
-        const double weight = weights[sourceIndices[i]];
-        while((cumulativeWeight + weight) >
-                  (static_cast<double>(combIndex) + combOffset) *
-                      survivorWeight &&
-              combIndex < target)
-        {
-            ++combIndex;
-            ++outputs;
-        }
-        cumulativeWeight += weight;
-    }
-    return outputs;
-}
-
-STORM_COMB_INLINE
-std::size_t CountBin(const double *weights, const std::size_t *sourceIndices, const std::size_t count, const double binWeight, const std::size_t target, const double combOffset)
-{
-    if(count <= target)
-    {
-        return CountUndersampledBin(weights, sourceIndices, count, binWeight, target);
-    }
-    return CountOversampledBin(weights, sourceIndices, count, binWeight, target, combOffset);
-}
-
 template<typename EmitFn>
-STORM_COMB_INLINE
+VOLT_INLINE_FUNCTION
 void EmitUndersampledBin(
     const std::size_t *sourceIndices,
     const double *weights,
@@ -226,7 +142,7 @@ void EmitUndersampledBin(
 }
 
 template<typename EmitFn>
-STORM_COMB_INLINE
+VOLT_INLINE_FUNCTION
 void EmitOversampledBin(
     const std::size_t *sourceIndices,
     const double *weights,
@@ -258,7 +174,7 @@ void EmitOversampledBin(
 }
 
 template<typename EmitFn>
-STORM_COMB_INLINE
+VOLT_INLINE_FUNCTION
 void EmitBin(
     const std::size_t *sourceIndices,
     const double *weights,
@@ -275,6 +191,27 @@ void EmitBin(
         return;
     }
     EmitOversampledBin(sourceIndices, weights, count, binWeight, target, cellIndex, combOffset, emit);
+}
+
+// An EmitBin emitter that only counts the outputs
+struct OutputCounter
+{
+    std::size_t *outputs = nullptr;
+
+    VOLT_INLINE_FUNCTION
+    void operator()(std::size_t, double, double, std::size_t, bool) const
+    {
+        ++*this->outputs;
+    }
+};
+
+// The number of outputs EmitBin writes for this bin
+VOLT_INLINE_FUNCTION
+std::size_t CountBin(const double *weights, const std::size_t *sourceIndices, const std::size_t count, const double binWeight, const std::size_t target, const double combOffset)
+{
+    std::size_t outputs = 0;
+    EmitBin(sourceIndices, weights, count, binWeight, target, 0, combOffset, OutputCounter{&outputs});
+    return outputs;
 }
 
 inline void AllocateStratifiedTargets(
@@ -358,6 +295,5 @@ inline void AllocateStratifiedTargets(
 } // namespace comb
 } // namespace STORM
 
-#undef STORM_COMB_INLINE
 
 #endif // STORM_COMB_CORE_HPP

@@ -185,7 +185,7 @@ static std::pair<std::vector<rank_t>, int> BuildEdgeSchedule(const MPI_Comm &com
 }
 
 void ForEachRankSyncByList(const MPI_Comm &comm, const std::vector<rank_t> &new_neighbors,
-                           const std::function<void(rank_t, MPI_Comm)> &func, bool /*withBarrier*/)
+                           const std::function<void(rank_t, MPI_Comm)> &func)
 {
     auto [my_rounds, num_colors] = BuildEdgeSchedule(comm, new_neighbors);
 
@@ -224,21 +224,6 @@ void ForEachRankSyncByList(const MPI_Comm &comm, const std::vector<rank_t> &new_
     }
 
     MPI_Group_free(&world_group);
-}
-
-void ForEachRankSyncByList(const MPI_Comm &comm, const std::vector<rank_t> &new_neighbors,
-                           const std::function<void(rank_t)> &func, bool /*withBarrier*/)
-{
-    auto [my_rounds, num_colors] = BuildEdgeSchedule(comm, new_neighbors);
-
-    for(int c = 0; c < num_colors; c++)
-    {
-        rank_t partner = my_rounds[static_cast<size_t>(c)];
-        if(partner >= 0)
-        {
-            func(partner);
-        }
-    }
 }
 
 } // namespace STORM

@@ -63,11 +63,7 @@ struct RadiationIMCParameters
     double rwMinCellOpticalDepth = 25.0;
     double rwMinParticleOpticalDepth = 5.0;
     bool withDDMC = false;
-#if defined(STORM_WITH_GPU)
-    bool ddmcGpuEnable = true;
-#else
-    bool ddmcGpuEnable = false;
-#endif
+    bool ddmcWaveEnable = true;
     double ddmcMinCellOpticalDepth = 15.0;
     double ddmcExternalSourceMinFaceOpticalDepth = 5.0;
     bool ddmcUseMovingInterfaceCorrection = true;
@@ -152,7 +148,7 @@ std::ostream &operator<<(std::ostream &os, const RadiationIMCParameters<NumGroup
     }
     if(parameters.withDDMC)
     {
-        os << "\tDDMC GPU transport: " << parameters.ddmcGpuEnable << '\n';
+        os << "\tDDMC GPU transport: " << parameters.ddmcWaveEnable << '\n';
         os << "\tDDMC min cell optical depth: " << parameters.ddmcMinCellOpticalDepth << '\n';
         os << "\tDDMC external-source min face optical depth: "
            << parameters.ddmcExternalSourceMinFaceOpticalDepth << '\n';

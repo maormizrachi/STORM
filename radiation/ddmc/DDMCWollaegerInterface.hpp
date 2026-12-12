@@ -7,7 +7,7 @@
 #include <limits>
 #include <vector>
 
-#include "../transport/TransportPortability.hpp"
+#include "VOLT/Math.hpp"
 
 namespace STORM::ddmc {
 
@@ -231,9 +231,9 @@ private:
 
 } // namespace detail
 
-STORM_TRANSPORT_INLINE double Kernel(const WollaegerKernelView &table, const double mu)
+VOLT_INLINE_FUNCTION double Kernel(const WollaegerKernelView &table, const double mu)
 {
-    if(!transport::IsFinite(mu) || !(mu > 0.0) || mu > 1.0 ||
+    if(!VOLT::IsFinite(mu) || !(mu > 0.0) || mu > 1.0 ||
        table.mu == nullptr || table.scaledKernel == nullptr ||
        table.size < 2)
     {
@@ -265,7 +265,7 @@ STORM_TRANSPORT_INLINE double Kernel(const WollaegerKernelView &table, const dou
     double fraction = 0.0;
     if(table.mu[upper] <= 1.0e-2)
     {
-        fraction = (transport::Log(mu) - transport::Log(table.mu[lower])) / (transport::Log(table.mu[upper]) - transport::Log(table.mu[lower]));
+        fraction = (VOLT::Log(mu) - VOLT::Log(table.mu[lower])) / (VOLT::Log(table.mu[upper]) - VOLT::Log(table.mu[lower]));
     }
     else
     {
@@ -288,10 +288,10 @@ inline double Kernel(double mu)
     return std::isfinite(value)? value : std::numeric_limits<double>::quiet_NaN();
 }
 
-STORM_TRANSPORT_INLINE double MovingFactor(const WollaegerKernelView &table, const double mu, const double normalVelocityOverC)
+VOLT_INLINE_FUNCTION double MovingFactor(const WollaegerKernelView &table, const double mu, const double normalVelocityOverC)
 {
     const double kernel = Kernel(table, mu);
-    if(not transport::IsFinite(kernel) or not transport::IsFinite(normalVelocityOverC))
+    if(not VOLT::IsFinite(kernel) or not VOLT::IsFinite(normalVelocityOverC))
     {
         return std::numeric_limits<double>::quiet_NaN();
     }
@@ -303,7 +303,7 @@ inline double MovingFactor(double mu, double normalVelocityOverC)
     return MovingFactor(GetKernelTable().View(), mu, normalVelocityOverC);
 }
 
-STORM_TRANSPORT_INLINE double StaticAdmissionProbability(const double mu, const double transportOpacity, const double centerToFaceDistance)
+VOLT_INLINE_FUNCTION double StaticAdmissionProbability(const double mu, const double transportOpacity, const double centerToFaceDistance)
 {
     if(not (mu > 0.0) or not (transportOpacity > 0.0) or not (centerToFaceDistance > 0.0))
     {
@@ -316,14 +316,14 @@ STORM_TRANSPORT_INLINE double StaticAdmissionProbability(const double mu, const 
     return value < 0.0 ? 0.0 : (value > 1.0 ? 1.0 : value);
 }
 
-STORM_TRANSPORT_INLINE double Densmore2006SingleScatterAlbedo(
+VOLT_INLINE_FUNCTION double Densmore2006SingleScatterAlbedo(
     const double transportOpacity,
     const double effectiveAbsorptionOpacity)
 {
     if(!(transportOpacity > 0.0) ||
-       !transport::IsFinite(transportOpacity) ||
+       !VOLT::IsFinite(transportOpacity) ||
        !(effectiveAbsorptionOpacity >= 0.0) ||
-       !transport::IsFinite(effectiveAbsorptionOpacity))
+       !VOLT::IsFinite(effectiveAbsorptionOpacity))
     {
         return std::numeric_limits<double>::quiet_NaN();
     }
@@ -334,21 +334,21 @@ STORM_TRANSPORT_INLINE double Densmore2006SingleScatterAlbedo(
 // Eqs. (19), (35), (39), and (48). opticalThickness is sigma_t*Delta_x,
 // where Delta_x is twice the DDMC center-to-face normal distance for the
 // locally planar interface represented by the finite-volume face.
-STORM_TRANSPORT_INLINE double Densmore2006ConversionCoefficient(
+VOLT_INLINE_FUNCTION double Densmore2006ConversionCoefficient(
     const double opticalThickness,
     const double singleScatterAlbedo)
 {
     if(!(opticalThickness >= 0.0) ||
-       !transport::IsFinite(opticalThickness) ||
+       !VOLT::IsFinite(opticalThickness) ||
        !(singleScatterAlbedo >= 0.0) ||
        !(singleScatterAlbedo <= 1.0) ||
-       !transport::IsFinite(singleScatterAlbedo))
+       !VOLT::IsFinite(singleScatterAlbedo))
     {
         return std::numeric_limits<double>::quiet_NaN();
     }
 
     const double attenuation =
-        transport::Sqrt(3.0 * (1.0 - singleScatterAlbedo));
+        VOLT::Sqrt(3.0 * (1.0 - singleScatterAlbedo));
     const double extrapolationDenominator =
         1.0 + ExtrapolationLength * attenuation;
     const double analyticEmissivity =
@@ -363,11 +363,11 @@ STORM_TRANSPORT_INLINE double Densmore2006ConversionCoefficient(
 
     const double halfScaledThickness =
         0.5 * attenuation * opticalThickness;
-    const double absoluteHalfThickness = transport::Abs(halfScaledThickness);
+    const double absoluteHalfThickness = VOLT::Abs(halfScaledThickness);
     const double root = absoluteHalfThickness > 1.0
-        ? absoluteHalfThickness * transport::Sqrt(
+        ? absoluteHalfThickness * VOLT::Sqrt(
             1.0 + 1.0 / (absoluteHalfThickness * absoluteHalfThickness))
-        : transport::Sqrt(
+        : VOLT::Sqrt(
             1.0 + absoluteHalfThickness * absoluteHalfThickness);
     const double betaFactor = root + halfScaledThickness;
     const double denominator =
@@ -377,25 +377,25 @@ STORM_TRANSPORT_INLINE double Densmore2006ConversionCoefficient(
     return analyticEmissivity * betaFactor / denominator;
 }
 
-STORM_TRANSPORT_INLINE bool IsProbabilisticDensmore2006Coefficient(
+VOLT_INLINE_FUNCTION bool IsProbabilisticDensmore2006Coefficient(
     const double coefficient)
 {
     // The 2006 coefficient is combined with the 2012 angular law below.
     // Normal incidence is the maximum, so C*(0.91+1.635)/2 must not exceed 1.
     constexpr double maximumCoefficient = 2.0 / (0.91 + 1.635);
-    return transport::IsFinite(coefficient) &&
+    return VOLT::IsFinite(coefficient) &&
         coefficient >= 0.0 && coefficient <= maximumCoefficient;
 }
 
-STORM_TRANSPORT_INLINE double Densmore2006CellCoefficient(
+VOLT_INLINE_FUNCTION double Densmore2006CellCoefficient(
     const double transportOpacity,
     const double singleScatterAlbedo,
     const double centerToFaceDistance)
 {
     if(!(transportOpacity > 0.0) ||
-       !transport::IsFinite(transportOpacity) ||
+       !VOLT::IsFinite(transportOpacity) ||
        !(centerToFaceDistance >= 0.0) ||
-       !transport::IsFinite(centerToFaceDistance))
+       !VOLT::IsFinite(centerToFaceDistance))
     {
         return std::numeric_limits<double>::quiet_NaN();
     }
@@ -406,12 +406,12 @@ STORM_TRANSPORT_INLINE double Densmore2006CellCoefficient(
         ? coefficient : std::numeric_limits<double>::quiet_NaN();
 }
 
-STORM_TRANSPORT_INLINE double Densmore2006AdmissionProbability(
+VOLT_INLINE_FUNCTION double Densmore2006AdmissionProbability(
     const double mu,
     const double conversionCoefficient)
 {
     if(!IsProbabilisticDensmore2006Coefficient(conversionCoefficient) ||
-       !transport::IsFinite(mu) || mu < 0.0)
+       !VOLT::IsFinite(mu) || mu < 0.0)
     {
         return std::numeric_limits<double>::quiet_NaN();
     }
@@ -420,7 +420,7 @@ STORM_TRANSPORT_INLINE double Densmore2006AdmissionProbability(
         (0.91 + 1.635 * boundedMu);
 }
 
-STORM_TRANSPORT_INLINE double Densmore2006BoundaryLeakRate(
+VOLT_INLINE_FUNCTION double Densmore2006BoundaryLeakRate(
     const double area,
     const double volume,
     const double lightSpeed,
@@ -433,33 +433,6 @@ STORM_TRANSPORT_INLINE double Densmore2006BoundaryLeakRate(
     }
     return lightSpeed * area * conversionCoefficient /
         (4.0 * volume);
-}
-
-inline double SampleAsymptoticMu(double random)
-{
-    random = std::clamp(random, 0.0, 1.0);
-    double lo = 0.0;
-    double hi = 1.0;
-    // p(mu) = mu*(0.91 + 1.635*mu), whose normalized CDF is
-    // 0.455*mu^2 + 0.545*mu^3.  This is the angular weight of the asymptotic
-    // admission law and is used only for the direction a packet carries into
-    // a neighboring DDMC cell.  Leakage from DDMC into transport follows
-    // Densmore et al. (2007) instead: the packet leaves with an isotropic
-    // intensity on the face, mu = sqrt(xi).
-    for(size_t iteration = 0; iteration < 56; ++iteration)
-    {
-        double const mu = 0.5 * (lo + hi);
-        double const cdf = mu * mu * (0.455 + 0.545 * mu);
-        if(cdf < random)
-        {
-            lo = mu;
-        }
-        else
-        {
-            hi = mu;
-        }
-    }
-    return 0.5 * (lo + hi);
 }
 
 inline double BoundaryLeakRate(double area, double volume, double transportOpacity, double centerToFaceDistance, double lightSpeed)

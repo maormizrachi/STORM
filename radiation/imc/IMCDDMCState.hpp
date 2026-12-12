@@ -10,8 +10,7 @@ namespace STORM::radiation_imc_detail {
 
 /// Geometry and point metadata used by the DDMC accelerator.
 template<typename DDMCCellDataT, typename PointT>
-struct IMCDDMCState
-    : IMCDDMCDiagnostics
+struct IMCDDMCState : IMCDDMCDiagnostics
 {
     std::vector<DDMCCellDataT> ddmcCellData_;
     std::vector<int> ddmcPointEligible_;

@@ -12,7 +12,7 @@
 #include "CommunicationEngine.hpp"
 #include "../../utils/GhostMap.hpp"
 #include "../../utils/RankSync.hpp"
-#include "../parallel/RankHandler2.hpp"
+#include "../parallel/RankHandler.hpp"
 #include "../parallel/RegisteredSendBuffer.hpp"
 #include "../parallel/ReallocationAgent.hpp"
 namespace STORM
@@ -48,7 +48,7 @@ class RDMACommunicationEngine : public CommunicationEngine<T>
 {
 
     using MCParticle = Particle<T>;
-    using RankHandler_t = RankHandler2<T, Grid>;
+    using RankHandler_t = RankHandler<T, Grid>;
     using RegisteredSendBuffer_t = RegisteredSendBuffer<MCParticle, RankHandler_t>;
     const Grid &grid;
     MonteCarloConfig config;
@@ -62,7 +62,6 @@ class RDMACommunicationEngine : public CommunicationEngine<T>
     std::vector<MCParticle> localParticles;
     std::shared_ptr<ReallocationAgent> reallocationAgent;
     RDMA_Type rdmaType;
-    size_t transfersCounter = 0;
     std::vector<RegisteredSendBuffer_t> sendBuffers;
     std::vector<rank_t> sendBufferActiveRanks, readySendBufferRanks;
     std::vector<unsigned char> sendBufferActive, sendBufferListed, sendBufferReadyQueued;
@@ -171,7 +170,6 @@ public:
         ranksGhostMap = GetGhostMap(grid);
         PrepareHandlers();
         ResetSendBuffers();
-        transfersCounter = 0;
         progressCycle = 0;
     }
 
@@ -326,11 +324,6 @@ public:
             bytes += buffer.capacity() * sizeof(MCParticle);
         }
         return bytes;
-    }
-
-    size_t Transfers() const override
-    {
-        return transfersCounter;
     }
 
     void ShrinkBuffers() override;

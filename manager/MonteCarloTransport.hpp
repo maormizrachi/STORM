@@ -13,9 +13,6 @@ MonteCarloManager<T, Grid, Physics>::MonteCarloManager(
 #endif
       rankWorld(engine->Rank()), sizeWorld(engine->Size()), physics(physics),
       populationControl(populationControl), boundaryCondition(boundaryCondition),
-#ifdef STORM_WITH_MPI
-      tracker(commWorld),
-#endif
       myIDCounter(0), currentStep(0),
       lastBuildGeneration(std::numeric_limits<size_t>::max()),
       engine(std::move(engine)), detachedRankParticles(sizeWorld)
@@ -354,13 +351,6 @@ MonteCarloManager<T, Grid, Physics>::ApplyTransportEvent(MCParticle &particle,
             particle.cellIndex = neighborIndexInRank;
             particle.sent = false;
             this->engine->Send(otherRank, particle);
-#ifdef STORM_WITH_MPI
-            ++this->telemetrySentParticles;
-            if(static_cast<size_t>(otherRank) < this->telemetrySentTo.size())
-            {
-                ++this->telemetrySentTo[static_cast<size_t>(otherRank)];
-            }
-#endif
             return TransportEventAction::Finished;
         }
     }
@@ -388,17 +378,21 @@ MonteCarloManager<T, Grid, Physics>::ApplyTransportEvent(MCParticle &particle,
     throw eo;
 }
 
-#ifdef STORM_WITH_GPU
 template<typename T, typename Grid, typename Physics>
-void MonteCarloManager<T, Grid, Physics>::IngestHostParticlesForDevice(std::vector<MCParticle> &arrivals)
+wave::WaveTransport &MonteCarloManager<T, Grid, Physics>::WaveTransport()
 {
-    if(not this->gpuTransportExecutor)
+    if(not this->waveTransport)
     {
-        this->gpuTransportExecutor = std::make_unique<gpu::KokkosLocalTransportExecutor>(
-                    this->config.gpuMaxInnerSteps,
-                    this->config.gpuOverlapCommunication && this->sizeWorld > 1);
+        this->waveTransport = std::make_unique<wave::WaveTransport>(
+            this->config.waveMaxInnerSteps, this->config.localTransportBatchSize);
     }
+    return *this->waveTransport;
+}
 
+template<typename T, typename Grid, typename Physics>
+void MonteCarloManager<T, Grid, Physics>::IngestWaveParticles(std::vector<MCParticle> &arrivals)
+{
+    this->WaveTransport();
     for(MCParticle &particle : arrivals)
     {
         if(particle.sent)
@@ -408,11 +402,11 @@ void MonteCarloManager<T, Grid, Physics>::IngestHostParticlesForDevice(std::vect
         }
     }
 
-    this->gpuTransportExecutor->EnablePrivateEnergyTallies();
+    this->waveTransport->EnablePrivateEnergyTallies();
     const std::size_t incoming = arrivals.size();
     const std::chrono::steady_clock::time_point packStart = std::chrono::steady_clock::now();
     this->gpuIngestCount += incoming;
-    this->gpuTransportExecutor->Ingest(arrivals);
+    this->waveTransport->Ingest(arrivals);
     this->gpuPackSeconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - packStart).count();
     arrivals.clear();
 }
@@ -458,62 +452,27 @@ void MonteCarloManager<T, Grid, Physics>::CollectHostParticlesForDevice(std::vec
 template<typename T, typename Grid, typename Physics>
 bool MonteCarloManager<T, Grid, Physics>::TransportResidentOnDevice(std::vector<MCParticle> &arrivals, MonteCarloStepFinalData &stepData, bool &isEmpty)
 {
-    if constexpr(not gpu::HasDeviceTransport<Physics>::value)
+    if constexpr(not wave::HasWaveTransport<Physics>::value)
     {
         return false;
     }
     else
     {
-        if(not this->physics->UsesDeviceTransport())
+        if(not this->physics->UsesWaveTransport())
         {
             return false;
         }
-        this->IngestHostParticlesForDevice(arrivals);
+        this->IngestWaveParticles(arrivals);
 
-        if(this->gpuTransportExecutor->ActiveCount() == 0 and
-           this->gpuTransportExecutor->PendingRemoteCount() == 0 and
-           !this->gpuTransportExecutor->HasPendingRemoteCopy())
+        if(this->waveTransport->ActiveCount() == 0)
         {
-            this->gpuHoldSkips = 0;
             return true;
         }
 
         isEmpty = false;
-        const std::size_t activeCount = this->gpuTransportExecutor->ActiveCount();
-        const std::size_t minLaunch = this->config.gpuMinLaunchSize;
-        const bool fatEnough = minLaunch == 0 or activeCount >= minLaunch or
-            this->gpuTransportExecutor->HasPendingRemoteCopy();
-        const bool heldTooLong = (this->config.gpuHoldMaxSkips > 0) and (this->gpuHoldSkips >= this->config.gpuHoldMaxSkips);
-        if(not fatEnough and not heldTooLong)
-        {
-            ++this->gpuHoldSkips;
-            ++this->gpuHoldCount;
-            gpu::CompletedBatch held = this->gpuTransportExecutor->FlushPendingRemotes(minLaunch, this->config.gpuHoldMaxSkips, false);
-            this->gpuCopyBackSeconds += held.copyBackSeconds;
-            this->ApplyDeviceCompletions(held, stepData);
-            return true;
-        }
-        this->gpuHoldSkips = 0;
-
-        gpu::CompletedBatch completed = this->gpuTransportExecutor->AdvanceWave(
-            this->physics->GetDeviceTransportViews(),
-            [this]()
-            {
-                // Keep queue credits/reallocation handshakes and pending
-                // sends moving while the GPU owns the transport arrays.
-                this->engine->Progress();
-                this->engine->Flush(false);
-            },
-            minLaunch,
-            this->config.gpuHoldMaxSkips,
-            [this, &stepData](gpu::CompletedBatch &remotes)
-            {
-                this->ApplyDeviceCompletions(remotes, stepData, true);
-                this->engine->Flush(false);
-            });
+        wave::CompletedBatch completed = this->waveTransport->AdvanceWave(this->physics->GetWaveTransportViews());
         this->gpuDeviceSeconds += completed.deviceSeconds;
         this->gpuCopyBackSeconds += completed.copyBackSeconds;
-        this->gpuProgressSeconds += completed.progressSeconds;
         this->gpuLaunchCount += completed.launchCount;
         this->gpuParticleCount += completed.launchedParticles;
         this->gpuPhysicsStepCount += completed.physicsSteps;
@@ -521,16 +480,15 @@ bool MonteCarloManager<T, Grid, Physics>::TransportResidentOnDevice(std::vector<
         this->localDecrementAmount -= static_cast<CompletionCounter>(completed.createdParticles);
         this->dynamicallyAdded += completed.createdParticles;
         this->allStepsCounter += completed.censusSteps;
-        this->ApplyDeviceCompletions(completed, stepData);
+        this->ApplyWaveCompletions(completed, stepData);
         return true;
     }
 }
 
 template<typename T, typename Grid, typename Physics>
-void MonteCarloManager<T, Grid, Physics>::ApplyDeviceCompletions(gpu::CompletedBatch &completed, MonteCarloStepFinalData &stepData,
-                                                               const bool transportInFlight)
+void MonteCarloManager<T, Grid, Physics>::ApplyWaveCompletions(wave::CompletedBatch &completed, MonteCarloStepFinalData &stepData)
 {
-    STORM_PROFILE_REGION("storm/host_events");
+    const VOLT::Region profileRegion("storm/host_events");
     if(completed.terminals.empty() and completed.fallbacks.empty() and completed.remotes.empty())
     {
         return;
@@ -550,11 +508,11 @@ void MonteCarloManager<T, Grid, Physics>::ApplyDeviceCompletions(gpu::CompletedB
         }
     };
 
-    auto processFallbacks = [this, &stepData, &context, &bounced, &ensureHostIdentity](const gpu::CompletedTransportSpan span)
+    auto processFallbacks = [this, &stepData, &context, &bounced, &ensureHostIdentity](const wave::CompletedTransportSpan span)
     {
-        for(const gpu::CompletedTransport &transported : span)
+        for(const wave::CompletedTransport &transported : span)
         {
-            if(transported.result.error != gpu::TransportError::HostFallback)
+            if(transported.result.error != wave::TransportError::HostFallback)
             {
                 STORMError eo("MonteCarloManager: non-fallback packet in fallback batch");
                 eo.addEntry("Rank", this->rankWorld);
@@ -562,7 +520,7 @@ void MonteCarloManager<T, Grid, Physics>::ApplyDeviceCompletions(gpu::CompletedB
                 throw eo;
             }
             MCParticle particle;
-            gpu::UnpackParticle(transported.particle, transported.cold, particle);
+            wave::UnpackParticle(transported.particle, transported.cold, particle);
             ensureHostIdentity(particle);
             std::vector<MCParticle> particlesToAdd;
             MonteCarloFunctionality functionality = this->physics->step(particle, particlesToAdd);
@@ -584,11 +542,11 @@ void MonteCarloManager<T, Grid, Physics>::ApplyDeviceCompletions(gpu::CompletedB
         }
     };
 
-    auto processOrdinary = [this, &stepData, &context, &bounced, &ensureHostIdentity](const gpu::CompletedTransportSpan span)
+    auto processOrdinary = [this, &stepData, &context, &bounced, &ensureHostIdentity](const wave::CompletedTransportSpan span)
     {
-        for(const gpu::CompletedTransport &transported : span)
+        for(const wave::CompletedTransport &transported : span)
         {
-            if(transported.result.error != gpu::TransportError::None)
+            if(transported.result.error != wave::TransportError::None)
             {
                 STORMError eo("MonteCarloManager: device grey transport failed");
                 eo.addEntry("Rank", this->rankWorld);
@@ -606,7 +564,7 @@ void MonteCarloManager<T, Grid, Physics>::ApplyDeviceCompletions(gpu::CompletedB
             }
 
             MCParticle particle;
-            gpu::UnpackParticle(transported.particle, transported.cold, particle);
+            wave::UnpackParticle(transported.particle, transported.cold, particle);
             ensureHostIdentity(particle);
             if(transported.result.step.change == MonteCarloParticleStatus::NO_CELL_MOVE or
                this->ApplyTransportEvent(particle, transported.result.step, this->rankWorld, 0, stepData, context) == TransportEventAction::Continue)
@@ -623,29 +581,28 @@ void MonteCarloManager<T, Grid, Physics>::ApplyDeviceCompletions(gpu::CompletedB
 
     if(not bounced.empty())
     {
-        if(transportInFlight)
-            throw STORMError("A pipelined rank-hop unexpectedly returned to local transport");
         this->gpuIngestCount += bounced.size();
-        this->gpuTransportExecutor->Ingest(bounced);
+        this->waveTransport->Ingest(bounced);
     }
 }
 
 template<typename T, typename Grid, typename Physics>
 void MonteCarloManager<T, Grid, Physics>::DrainDeviceCensus(MonteCarloStepFinalData &stepData)
 {
-    if(not this->gpuTransportExecutor)
+    if(not this->waveTransport)
     {
         return;
     }
-    gpu::CompletedBatch census = this->gpuTransportExecutor->FlushPendingCensus();
+    wave::CompletedBatch census = this->waveTransport->FlushPendingCensus();
     if(census.census.empty())
     {
         return;
     }
-    for(const gpu::CompletedTransport &transported : census.census)
+    stepData.remaining.reserve(stepData.remaining.size() + census.census.size());
+    for(std::size_t i = 0; i < census.census.size(); ++i)
     {
         MCParticle particle;
-        gpu::UnpackParticle(transported.particle, transported.cold, particle);
+        wave::UnpackParticle(census.census.packets[i], census.census.cold[i], particle);
         if(particle.id == std::numeric_limits<particle_id_t>::max())
         {
 #ifdef STORM_WITH_MPI
@@ -653,35 +610,18 @@ void MonteCarloManager<T, Grid, Physics>::DrainDeviceCensus(MonteCarloStepFinalD
 #endif
             particle.id = this->myIDCounter++;
         }
-        if(transported.result.error != gpu::TransportError::None)
-        {
-            STORMError eo("MonteCarloManager: device census packet failed");
-            eo.addEntry("Rank", this->rankWorld);
-            eo.addEntry("Particle", particle);
-            eo.addEntry("Transport error", static_cast<int>(transported.result.error));
-            throw eo;
-        }
-        if(transported.result.step.change != MonteCarloParticleStatus::DONE)
-        {
-            STORMError eo("MonteCarloManager: device census pool held a non-DONE packet");
-            eo.addEntry("Rank", this->rankWorld);
-            eo.addEntry("Particle", particle);
-            eo.addEntry("Status", transported.result.step.change);
-            throw eo;
-        }
         stepData.remaining.push_back(std::move(particle));
     }
 }
 
 template<typename T, typename Grid, typename Physics>
-bool MonteCarloManager<T, Grid, Physics>::TransportBatchOnDevice(std::vector<MCParticle> &localParticles,
+bool MonteCarloManager<T, Grid, Physics>::TransportWaveBatch(std::vector<MCParticle> &localParticles,
                                                                      rank_t bufferRank,
                                                                      MonteCarloStepFinalData &stepData,
                                                                      bool &isEmpty)
 {
     return this->TransportResidentOnDevice(localParticles, stepData, isEmpty);
 }
-#endif // STORM_WITH_GPU
 
 template<typename T, typename Grid, typename Physics>
 bool MonteCarloManager<T, Grid, Physics>::HandleAll(MonteCarloStepFinalData &stepData, bool fullNeighborSweep)
@@ -703,15 +643,13 @@ bool MonteCarloManager<T, Grid, Physics>::HandleAll(MonteCarloStepFinalData &ste
     };
 
     bool scanForHostTransport = true;
-#ifdef STORM_WITH_GPU
-    if constexpr(gpu::HasDeviceTransport<Physics>::value)
+    if constexpr(wave::HasWaveTransport<Physics>::value)
     {
-        if(this->physics->UsesDeviceTransport())
+        if(this->physics->UsesWaveTransport())
         {
             scanForHostTransport = false;
         }
     }
-#endif
 
     if((currentActiveRanks.empty() or this->config.fairReceiveScheduling) and scanForHostTransport)
     {
@@ -770,10 +708,9 @@ bool MonteCarloManager<T, Grid, Physics>::HandleAll(MonteCarloStepFinalData &ste
     size_t activeRanksNum = currentActiveRanks.size();
 
     bool handledDeviceSweep = false;
-#ifdef STORM_WITH_GPU
-    if constexpr(gpu::HasDeviceTransport<Physics>::value)
+    if constexpr(wave::HasWaveTransport<Physics>::value)
     {
-        if(this->physics->UsesDeviceTransport())
+        if(this->physics->UsesWaveTransport())
         {
             const std::chrono::steady_clock::time_point mergeStart = std::chrono::steady_clock::now();
             std::vector<MCParticle> &arrivals = this->mergedParticleBuffer;
@@ -789,7 +726,6 @@ bool MonteCarloManager<T, Grid, Physics>::HandleAll(MonteCarloStepFinalData &ste
             }
         }
     }
-#endif
 
     if(not handledDeviceSweep)
     {
@@ -806,20 +742,9 @@ bool MonteCarloManager<T, Grid, Physics>::HandleAll(MonteCarloStepFinalData &ste
             else
             {
                 this->engine->Detach(rank, localParticles);
-#ifdef STORM_WITH_MPI
-                if(rank != this->rankWorld)
-                {
-                    this->telemetryReceivedParticles += localParticles.size();
-                    if(static_cast<size_t>(rank) < this->telemetryReceivedFrom.size())
-                    {
-                        this->telemetryReceivedFrom[static_cast<size_t>(rank)] += localParticles.size();
-                    }
-                }
-#endif
             }
 
-#ifdef STORM_WITH_GPU
-            if(this->TransportBatchOnDevice(localParticles, rank, stepData, isEmpty))
+            if(this->TransportWaveBatch(localParticles, rank, stepData, isEmpty))
             {
                 if(not localParticles.empty())
                 {
@@ -828,7 +753,6 @@ bool MonteCarloManager<T, Grid, Physics>::HandleAll(MonteCarloStepFinalData &ste
                 }
                 continue;
             }
-#endif // STORM_WITH_GPU
 
             size_t eventsRemaining = this->config.fairReceiveScheduling ?
                 std::max<size_t>(1, this->config.localTransportEventBudget) : std::numeric_limits<size_t>::max();
@@ -895,13 +819,6 @@ bool MonteCarloManager<T, Grid, Physics>::HandleAll(MonteCarloStepFinalData &ste
                             std::cerr << std::endl;
                         }
 
-                        const size_t traceStep = particle.steps;
-                        if(particle.on_track)
-                        {
-                            MCParticle trackedParticle = particle;
-                            trackedParticle.steps = traceStep * 2;
-                            this->tracker.ReportParticle(trackedParticle);
-                        }
                         particle.steps++;
                         this->cellsStepsCounters[particle.cellIndex]++;
 
@@ -1062,13 +979,6 @@ bool MonteCarloManager<T, Grid, Physics>::HandleAll(MonteCarloStepFinalData &ste
                         }
 #endif // STORM_DEBUG
 
-                        if(particle.on_track)
-                        {
-                            MCParticle trackedParticle = particle;
-                            trackedParticle.steps = traceStep * 2 + 1;
-                            this->tracker.ReportParticle(trackedParticle);
-                        }
-
 #ifdef STORM_WITH_TRACING_HISTORY
                         particle.recordHistory(particle.cellIndex, static_cast<int>(this->rankWorld), static_cast<int>(functionality.change));
 #endif // STORM_WITH_TRACING_HISTORY
@@ -1134,17 +1044,15 @@ bool MonteCarloManager<T, Grid, Physics>::HandleAll(MonteCarloStepFinalData &ste
         this->activeRankScanRemaining = 0;
         completedNeighborSweep = false;
     }
-#ifdef STORM_WITH_GPU
-    if constexpr(gpu::HasDeviceTransport<Physics>::value)
+    if constexpr(wave::HasWaveTransport<Physics>::value)
     {
         if(handledDeviceSweep)
         {
             completedNeighborSweep = true;
-            const bool deviceBusy = this->gpuTransportExecutor and this->gpuTransportExecutor->DeviceBusy();
+            const bool deviceBusy = this->waveTransport and this->waveTransport->Busy();
             isEmpty = not deviceBusy;
         }
     }
-#endif
     bool toReturn = isEmpty and completedNeighborSweep and particlesToAdd.empty();
     if(not particlesToAdd.empty())
     {

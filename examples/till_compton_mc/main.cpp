@@ -508,7 +508,7 @@ int main(int argc, char **argv)
         const double initialEnergy = energy.front();
 
         manager.getParticles() =
-            physics->generateInitialParticles(options.initialPhotonsPerCell);
+            physics->sourceProcess_->generateInitialParticles(options.initialPhotonsPerCell);
         const double initialDt = 1e-13;
         const double maxDt = 1e-10;
         double timestep = options.forcedDt.value_or(initialDt);

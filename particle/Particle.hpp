@@ -91,7 +91,6 @@ struct ParticleTransportData
     std::uint8_t polarizationInitialized = 0;
 #endif
     particle_step_t steps = 0;
-    std::uint8_t on_track = 0;
 
     ParticleTransportData() = default;
 
@@ -266,7 +265,6 @@ size_t Particle<T>::dump(Serializer *serializer) const
     bytes += serializer->insert(this->radiationState.pendingMeanScatterings);
 #endif
     bytes += serializer->insert(this->steps);
-    bytes += serializer->insert(this->on_track);
     bytes += serializer->insert(this->sent);
     #ifdef STORM_DEBUG
     bytes += serializer->insert(this->checkedHere);
@@ -327,7 +325,6 @@ size_t Particle<T>::load(const Serializer *serializer, size_t byteOffset)
     bytes += serializer->extract(this->radiationState.pendingMeanScatterings, byteOffset + bytes);
 #endif
     bytes += serializer->extract(this->steps, byteOffset + bytes);
-    bytes += serializer->extract(this->on_track, byteOffset + bytes);
     bytes += serializer->extract(this->sent, byteOffset + bytes);
     #ifdef STORM_DEBUG
     bytes += serializer->extract(this->checkedHere, byteOffset + bytes);
