@@ -2,6 +2,7 @@
 #define STORM_PARTICLE_PACKET_PROVENANCE_HPP
 
 #include <cstdint>
+#include "VOLT/Macros.hpp"
 
 namespace STORM
 {
@@ -51,20 +52,35 @@ constexpr std::uint8_t kChannelDDMC = 0x40;
 constexpr std::uint8_t kChannelFace = 0x80;
 constexpr unsigned kChannelShift = 4;
 
-inline std::uint8_t birthBits(unsigned kind, bool exploration)
+VOLT_INLINE_FUNCTION constexpr std::uint8_t zeroImportanceOverweightBit(unsigned c)
+{
+    return static_cast<std::uint8_t>(0x40u << c);
+}
+
+VOLT_INLINE_FUNCTION constexpr std::uint8_t opportunityBit(unsigned c)
+{
+    return static_cast<std::uint8_t>(0x01u << (2u * c));
+}
+
+VOLT_INLINE_FUNCTION constexpr std::uint8_t followedBit(unsigned c)
+{
+    return static_cast<std::uint8_t>(0x02u << (2u * c));
+}
+
+VOLT_INLINE_FUNCTION std::uint8_t birthBits(unsigned kind, bool exploration)
 {
     return static_cast<std::uint8_t>((kind & kBirthKindMask) | (exploration ? kExploration : 0u));
 }
 
 // A committed stochastic event: every candidate whose opportunity was
 // already recorded is now followed by independent transport.
-inline void markStochastic(std::uint8_t &provenance1)
+VOLT_INLINE_FUNCTION void markStochastic(std::uint8_t &provenance1)
 {
     for(unsigned c = 0; c < kCandidates; ++c)
     {
-        if(provenance1 & kOpportunity[c])
+        if(provenance1 & opportunityBit(c))
         {
-            provenance1 = static_cast<std::uint8_t>(provenance1 | kFollowed[c]);
+            provenance1 = static_cast<std::uint8_t>(provenance1 | followedBit(c));
         }
     }
 }
@@ -81,13 +97,13 @@ enum class TailClass : unsigned
 };
 constexpr unsigned kTailClasses = 5;
 
-inline TailClass classify(std::uint8_t provenance0, std::uint8_t provenance1, unsigned candidate)
+VOLT_INLINE_FUNCTION TailClass classify(std::uint8_t provenance0, std::uint8_t provenance1, unsigned candidate)
 {
-    if(provenance1 & kOpportunity[candidate])
+    if(provenance1 & opportunityBit(candidate))
     {
-        return (provenance1 & kFollowed[candidate]) ? TailClass::Useful : TailClass::Ballistic;
+        return (provenance1 & followedBit(candidate)) ? TailClass::Useful : TailClass::Ballistic;
     }
-    if(provenance0 & kZeroImportanceOverweight[candidate])
+    if(provenance0 & zeroImportanceOverweightBit(candidate))
     {
         return TailClass::ZeroImportance;
     }
@@ -98,7 +114,7 @@ inline TailClass classify(std::uint8_t provenance0, std::uint8_t provenance1, un
     return TailClass::None;
 }
 
-inline unsigned channelMask(std::uint8_t provenance1)
+VOLT_INLINE_FUNCTION unsigned channelMask(std::uint8_t provenance1)
 {
     return static_cast<unsigned>(provenance1 >> kChannelShift) & 0x0Fu;
 }

@@ -68,13 +68,11 @@ parameters above. Its late-time errors are **1.661% radiation energy** and
 reported a checker-path failure; the corrected checker was rerun against the
 saved simulation output without rerunning the simulation.
 
-The plotted inputs, generated metrics, and provenance are retained in
-[results/regression_20260910_192213](results/regression_20260910_192213).
-Regenerate the figure with:
+Regenerate the figure from a run's output directory with:
 
 ```bash
-python3 compare.py results/regression_20260910_192213 --check
-cp results/regression_20260910_192213/comparison.png su_olson.png
+python3 compare.py <output-dir> --check
+cp <output-dir>/comparison.png su_olson.png
 ```
 
 ## Example output

@@ -1,6 +1,7 @@
 #ifndef STORM_RADIATION_DDMCENGINE_HPP
 #define STORM_RADIATION_DDMCENGINE_HPP
 
+#include "../DirectionSampling.hpp"
 #include "../imc/IMCComponentBase.hpp"
 
 namespace STORM::radiation_imc_detail {
@@ -184,7 +185,7 @@ public:
                 throw eo;
             }
             double volume = owner_.componentGrid().GetVolume(i);
-            double surfaceArea = owner_.computeCellSurfaceArea(i);
+            double surfaceArea = owner_.randomWalkProcess_->computeCellSurfaceArea(i);
             if(volume <= 0.0 or surfaceArea <= 0.0)
             {
                 continue;
@@ -1180,7 +1181,7 @@ public:
                 particle.location = owner_.componentGrid().GetMeshPoint(cellIndex);
                 if(sampleDirection)
                 {
-                    particle.velocity = owner_.sampleRandomVelocity(
+                    particle.velocity = owner_.lifecycleProcess_->sampleRandomVelocity(
                         owner_.cells_[cellIndex], particle);
                     owner_.notePostProcessStochasticEvent(particle);
                 }
@@ -1267,7 +1268,7 @@ public:
                 }
             }
             double coFreq = frequencyProbe.frequency;
-            owner_.clampFrequencyToBounds(coFreq);
+            owner_.lifecycleProcess_->clampFrequencyToBounds(coFreq);
             if(coFreq >= owner_.energyBoundaries_[data.groupCutoff])
             {
                 exitDDMCToTransport(true);
@@ -1285,7 +1286,7 @@ public:
                     radiation_imc_detail::lorentzTransformToComoving<PointT>(
                         particle, owner_.cells_[cellIndex],
                         owner_.lightSpeed());
-                    owner_.clampFrequencyToBounds(particle.frequency);
+                    owner_.lifecycleProcess_->clampFrequencyToBounds(particle.frequency);
                     convertedIncomingToComoving = true;
                 }
             }
@@ -1306,7 +1307,7 @@ public:
                 if(useComovingFrame)
                 {
                     radiation_imc_detail::lorentzTransformToLab<PointT>(particle, owner_.cells_[cellIndex], owner_.lightSpeed());
-                    owner_.clampFrequencyToBounds(particle.frequency);
+                    owner_.lifecycleProcess_->clampFrequencyToBounds(particle.frequency);
                 }
             }
     #ifdef MONTECARLO_POLARIZATION
@@ -1323,7 +1324,7 @@ public:
         if(owner_.postProcessGroupFleck_)
         {
             double frequencyForGroup = particle.frequency;
-            owner_.clampFrequencyToBounds(frequencyForGroup);
+            owner_.lifecycleProcess_->clampFrequencyToBounds(frequencyForGroup);
             f = owner_.transportFleckFor(cellIndex,
                 owner_.opacity_->findGroup(frequencyForGroup, owner_.energyBoundaries_));
         }
@@ -1343,7 +1344,7 @@ public:
             return false;
         }
 
-        double tEvent = -std::log(owner_.randomUnitOpen(particle)) / eventRate;
+        double tEvent = -std::log(owner_.lifecycleProcess_->randomUnitOpen(particle)) / eventRate;
         double tCensus = particle.timeLeft;
         double tCutoff = std::numeric_limits<double>::max();
         // Compression time the packet may still receive under the post-process
@@ -1358,7 +1359,7 @@ public:
             data.velocityDivergence < 0.0)
         {
             double frequency = particle.frequency;
-            owner_.clampFrequencyToBounds(frequency);
+            owner_.lifecycleProcess_->clampFrequencyToBounds(frequency);
             double const cutoffFrequency = owner_.energyBoundaries_[data.groupCutoff];
             double const growthRate = -data.velocityDivergence / 3.0;
             if(frequency > 0.0 and frequency < cutoffFrequency and growthRate > 0.0)
@@ -1419,7 +1420,7 @@ public:
                     double const weightBeforeShift = particle.weight;
                     particle.frequency *= shift;
                     particle.weight *= shift;
-                    owner_.clampFrequencyToBounds(particle.frequency);
+                    owner_.lifecycleProcess_->clampFrequencyToBounds(particle.frequency);
                     owner_.notePostProcessDDMCRedistribution(particle);
                     // pdV work of the gas on the packet: no source or sink
                     // tallies it, so the energy budget lists it. (Frame
@@ -1449,7 +1450,7 @@ public:
         if(!owner_.parameters_.noHydroFeedback)
         {
             double const absorbedEnergy = -expFactor * oldWeight;
-            owner_.tallyMaterialEnergy(cellIndex, absorbedEnergy);
+            owner_.lifecycleProcess_->tallyMaterialEnergy(cellIndex, absorbedEnergy);
             if constexpr(radiation_imc_detail::has_member_momentum<ExtensivesT>::value &&
                             radiation_imc_detail::has_member_velocity<CellT>::value)
             {
@@ -1459,7 +1460,7 @@ public:
                 if(useComovingFrame && owner_.parameters_.withHydro &&
                     !owner_.parameters_.diffusionPressureGradient)
                 {
-                    owner_.tallyMomentum(
+                    owner_.lifecycleProcess_->tallyMomentum(
                         cellIndex, absorbedEnergy * owner_.cells_[cellIndex].velocity *
                         owner_.inverseLightSpeedSquared());
                 }
@@ -1469,7 +1470,7 @@ public:
         double integratedForTally = (absRate > 0.0)
             ? oldWeight * expFactor * (-1.0 / absRate)
             : oldWeight * dt;
-        owner_.tallyRadiationEnergy(cellIndex, integratedForTally);
+        owner_.lifecycleProcess_->tallyRadiationEnergy(cellIndex, integratedForTally);
 
         if(owner_.parameters_.withEgTimeAvg && owner_.parameters_.withMultigroupOpacity)
         {
@@ -1486,7 +1487,7 @@ public:
                     {
                         double const groupMass = ddmc::PlanckBandMass(
                             owner_.energyBoundaries_, kT, g, g + 1);
-                        owner_.tallyGroupRadiationEnergy(
+                        owner_.lifecycleProcess_->tallyGroupRadiationEnergy(
                             cellIndex, g,
                             integratedForTally * groupMass / bandMass);
                     }
@@ -1498,7 +1499,7 @@ public:
                     particle.frequency, owner_.energyBoundaries_);
                 if(g < NumGroups)
                 {
-                    owner_.tallyGroupRadiationEnergy(
+                    owner_.lifecycleProcess_->tallyGroupRadiationEnergy(
                         cellIndex, g, integratedForTally);
                 }
             }
@@ -1524,14 +1525,14 @@ public:
             functionality.change = ParticleStatus::REMOVE;
             if(!owner_.parameters_.noHydroFeedback)
             {
-                owner_.tallyMaterialEnergy(cellIndex, particle.weight);
+                owner_.lifecycleProcess_->tallyMaterialEnergy(cellIndex, particle.weight);
                 if constexpr(radiation_imc_detail::has_member_momentum<ExtensivesT>::value &&
                                 radiation_imc_detail::has_member_velocity<CellT>::value)
                 {
                     if(useComovingFrame && owner_.parameters_.withHydro &&
                         !owner_.parameters_.diffusionPressureGradient)
                     {
-                        owner_.tallyMomentum(cellIndex, particle.weight * owner_.cells_[cellIndex].velocity * owner_.inverseLightSpeedSquared());
+                        owner_.lifecycleProcess_->tallyMomentum(cellIndex, particle.weight * owner_.cells_[cellIndex].velocity * owner_.inverseLightSpeedSquared());
                     }
                 }
             }
@@ -1548,7 +1549,7 @@ public:
             particle.radiationState.set(RadiationTransportState<PointT>::CompressionConverted);
             particle.frequency = std::nextafter(owner_.energyBoundaries_[data.groupCutoff], std::numeric_limits<double>::max());
             owner_.notePostProcessDDMCRedistribution(particle);
-            particle.velocity = owner_.sampleRandomVelocity(owner_.cells_[cellIndex], particle);
+            particle.velocity = owner_.lifecycleProcess_->sampleRandomVelocity(owner_.cells_[cellIndex], particle);
             owner_.notePostProcessStochasticEvent(particle);
             finalizePolarization(particle.velocity);
             convertResidentToLab();
@@ -1569,7 +1570,7 @@ public:
             // controlled representative position avoids asking the transport
             // geometry to interpret a stale IMC ray on the next event.
             particle.location = owner_.componentGrid().GetMeshPoint(cellIndex);
-            particle.velocity = owner_.sampleRandomVelocity(owner_.cells_[cellIndex], particle);
+            particle.velocity = owner_.lifecycleProcess_->sampleRandomVelocity(owner_.cells_[cellIndex], particle);
             owner_.notePostProcessStochasticEvent(particle);
         }
 
@@ -1599,7 +1600,7 @@ public:
                         eo.addEntry("Group cutoff", data.groupCutoff);
                         throw eo;
                     }
-                    double remaining = owner_.randomUnitOpen(particle) * bandMass;
+                    double remaining = owner_.lifecycleProcess_->randomUnitOpen(particle) * bandMass;
                     for(std::size_t group = 0; group < data.groupCutoff; ++group)
                     {
                         double const groupMass = ddmc::PlanckBandMass(
@@ -1608,7 +1609,7 @@ public:
                         {
                             double const localRandom = groupMass > 0.0
                                 ? std::clamp(remaining / groupMass, 0.0, 1.0)
-                                : owner_.randomUnitOpen(particle);
+                                : owner_.lifecycleProcess_->randomUnitOpen(particle);
                             particle.frequency = owner_.opacity_->SampleThermalEnergyInGroup(
                                 owner_.cells_[cellIndex], group, localRandom,
                                 owner_.energyBoundaries_);
@@ -1623,12 +1624,12 @@ public:
                 }
                 if(!sampledResidentBand)
                 {
-                    particle.frequency = owner_.opacity_->GetThermalEnergy(owner_.cells_[cellIndex], owner_.randomUnitOpen(particle), owner_.energyBoundaries_);
+                    particle.frequency = owner_.opacity_->GetThermalEnergy(owner_.cells_[cellIndex], owner_.lifecycleProcess_->randomUnitOpen(particle), owner_.energyBoundaries_);
                     owner_.notePostProcessDDMCRedistribution(particle);
                 }
-                owner_.clampFrequencyToBounds(particle.frequency);
+                owner_.lifecycleProcess_->clampFrequencyToBounds(particle.frequency);
             }
-            particle.velocity = owner_.sampleRandomVelocity(owner_.cells_[cellIndex], particle);
+            particle.velocity = owner_.lifecycleProcess_->sampleRandomVelocity(owner_.cells_[cellIndex], particle);
             owner_.notePostProcessStochasticEvent(particle);
             finalizePolarization(particle.velocity);
             convertResidentToLab();
@@ -1642,10 +1643,10 @@ public:
             return true;
         }
 
-        double eventPick = owner_.randomUnitOpen(particle) * eventRate;
+        double eventPick = owner_.lifecycleProcess_->randomUnitOpen(particle) * eventRate;
         if(eventPick <= data.totalLeakRate)
         {
-            double facePick = owner_.randomUnitOpen(particle) * data.totalLeakRate;
+            double facePick = owner_.lifecycleProcess_->randomUnitOpen(particle) * data.totalLeakRate;
             const DDMCFaceLeak *chosen = nullptr;
             for(const DDMCFaceLeak &fl : data.faceLeaks)
             {
@@ -1707,8 +1708,8 @@ public:
                 owner_.ddmcExternalSourceThermalizedEnergy_ += eventEnergy;
                 if(owner_.parameters_.withMultigroupOpacity)
                 {
-                    particle.frequency = owner_.samplePostProcessExternalSourcePlanckFrequency(owner_.cells_[cellIndex]);
-                    owner_.clampFrequencyToBounds(particle.frequency);
+                    particle.frequency = owner_.observerProcess_->samplePostProcessExternalSourcePlanckFrequency(owner_.cells_[cellIndex]);
+                    owner_.lifecycleProcess_->clampFrequencyToBounds(particle.frequency);
                     owner_.notePostProcessDDMCRedistribution(particle);
                 }
 
@@ -1717,7 +1718,7 @@ public:
                                             particle.frequency >= owner_.energyBoundaries_[data.groupCutoff];
                 if(leaveDDMCBand)
                 {
-                    particle.velocity = owner_.lightSpeed() * owner_.samplePostProcessExternalSourceDirection(nOut, particle);
+                    particle.velocity = owner_.lightSpeed() * owner_.observerProcess_->samplePostProcessExternalSourceDirection(nOut, particle);
     #ifdef MONTECARLO_POLARIZATION
                     if(owner_.polarizationEnabled())
                     {
@@ -1731,7 +1732,7 @@ public:
                         if(useComovingFrame)
                         {
                             radiation_imc_detail::lorentzTransformToLab<PointT>(particle, owner_.cells_[cellIndex], owner_.lightSpeed());
-                            owner_.clampFrequencyToBounds(particle.frequency);
+                            owner_.lifecycleProcess_->clampFrequencyToBounds(particle.frequency);
                         }
                     }
                     static constexpr double nudge = 1.0e-8;
@@ -1746,7 +1747,7 @@ public:
                 }
 
                 particle.location = owner_.componentGrid().GetMeshPoint(cellIndex);
-                particle.velocity = owner_.sampleRandomVelocity(owner_.cells_[cellIndex], particle);
+                particle.velocity = owner_.lifecycleProcess_->sampleRandomVelocity(owner_.cells_[cellIndex], particle);
                 owner_.notePostProcessStochasticEvent(particle);
     #ifdef MONTECARLO_POLARIZATION
                 if(owner_.polarizationEnabled())
@@ -1774,14 +1775,14 @@ public:
             bool useDDMCChannel = false;
             if(chosen->advectiveRate > 0.0)
             {
-                double const channelPick = owner_.randomUnitOpen(particle) * chosen->rate;
+                double const channelPick = owner_.lifecycleProcess_->randomUnitOpen(particle) * chosen->rate;
                 advectiveHop = channelPick < chosen->advectiveRate;
                 useDDMCChannel = !advectiveHop && chosen->ddmcRate > 0.0 &&
                     channelPick < chosen->advectiveRate + chosen->ddmcRate;
             }
             else
             {
-                useDDMCChannel = chosen->ddmcRate > 0.0 and owner_.randomUnitOpen(particle) < chosen->ddmcRate / chosen->rate;
+                useDDMCChannel = chosen->ddmcRate > 0.0 and owner_.lifecycleProcess_->randomUnitOpen(particle) < chosen->ddmcRate / chosen->rate;
             }
             if(advectiveHop)
             {
@@ -1791,7 +1792,7 @@ public:
                 // nothing to the face-flux moment, which estimates the diffusive
                 // flux F0.
                 particle.location = leakFaceCenter;
-                particle.velocity = owner_.sampleRandomVelocity(owner_.cells_[cellIndex], particle);
+                particle.velocity = owner_.lifecycleProcess_->sampleRandomVelocity(owner_.cells_[cellIndex], particle);
                 owner_.notePostProcessStochasticEvent(particle);
                 particle.radiationState.set(RadiationTransportState<PointT>::DDMCMode);
                 owner_.notePostProcessRepresentation(particle);
@@ -1810,9 +1811,9 @@ public:
                 return true;
             }
             double mu = useDDMCChannel
-                ? ddmc::SampleAsymptoticMu(owner_.randomUnitOpen(particle))
-                : std::sqrt(owner_.randomUnitOpen(particle));
-            double phiLeak = 2.0 * DDMC_PI * owner_.randomUnitOpen(particle);
+                ? SampleAsymptoticMu(owner_.lifecycleProcess_->randomUnitOpen(particle))
+                : std::sqrt(owner_.lifecycleProcess_->randomUnitOpen(particle));
+            double phiLeak = 2.0 * DDMC_PI * owner_.lifecycleProcess_->randomUnitOpen(particle);
             double sinTheta = std::sqrt(std::max(0.0, 1.0 - mu * mu));
 
             PointT helper = (std::abs(ScalarProd(
@@ -1854,7 +1855,7 @@ public:
                 double const bandMass = ddmc::PlanckBandMass(owner_.energyBoundaries_, kT, beginGroup, data.groupCutoff);
                 if(bandMass > 0.0)
                 {
-                    double remaining = owner_.randomUnitOpen(particle) * bandMass;
+                    double remaining = owner_.lifecycleProcess_->randomUnitOpen(particle) * bandMass;
                     for(std::size_t group = beginGroup; group < data.groupCutoff; ++group)
                     {
                         double const groupMass = ddmc::PlanckBandMass(owner_.energyBoundaries_, kT, group, group + 1);
@@ -1862,7 +1863,7 @@ public:
                         {
                             double const localRandom = groupMass > 0.0
                                 ? std::clamp(remaining / groupMass, 0.0, 1.0)
-                                : owner_.randomUnitOpen(particle);
+                                : owner_.lifecycleProcess_->randomUnitOpen(particle);
                             particle.frequency = owner_.opacity_->SampleThermalEnergyInGroup(owner_.cells_[cellIndex], group, localRandom, owner_.energyBoundaries_);
                             owner_.notePostProcessDDMCRedistribution(particle);
                             break;
@@ -1894,7 +1895,7 @@ public:
 
             std::size_t const diagnosticGroup = (targetDDMC or not owner_.parameters_.withMultigroupOpacity)?
                 DDMC_DIAGNOSTIC_GREY_GROUP : owner_.opacity_->findGroup(particle.frequency, owner_.energyBoundaries_);
-            owner_.recordDDMCDiagnosticEvent(targetDDMC ? DDMCDiagnosticEventKind::DDMCToDDMC : DDMCDiagnosticEventKind::DDMCToIMC,
+            this->recordDDMCDiagnosticEvent(targetDDMC ? DDMCDiagnosticEventKind::DDMCToDDMC : DDMCDiagnosticEventKind::DDMCToIMC,
                                             cellIndex, chosen->nextCellIndex, chosen->faceIndex,
                                             diagnosticGroup, fluxWeightComoving, data.groupCutoff,
                                             chosen->targetGroupCutoff,
@@ -1907,12 +1908,12 @@ public:
             // R by <mu> (about 0.71 for the asymptotic exit law).  The same vector
             // enters the target cell, whose outward normal on this face is -nOut.
             PointT const fluxContribution = fluxWeightComoving * nOut;
-            owner_.addDDMCFluxContribution(cellIndex, fluxContribution);
+            this->addDDMCFluxContribution(cellIndex, fluxContribution);
             if(targetDDMC)
             {
                 if(chosen->nextCellIndex < owner_.componentGrid().GetPointNo())
                 {
-                    owner_.addDDMCFluxContribution(chosen->nextCellIndex, fluxContribution);
+                    this->addDDMCFluxContribution(chosen->nextCellIndex, fluxContribution);
                 }
                 else
                 {
@@ -1968,7 +1969,7 @@ public:
             CellT &cell = owner_.cells_[cellIndex];
             GroupArray const cumulativeOpacity = owner_.opacity_->GetCumulativeOpacity(cell, owner_.energyBoundaries_);
             double const opacityCdfCoordinate =
-                ddmc::UpperBandOpacityCdfCoordinate(cumulativeOpacity, data.groupCutoff, owner_.randomUnitOpen(particle));
+                ddmc::UpperBandOpacityCdfCoordinate(cumulativeOpacity, data.groupCutoff, owner_.lifecycleProcess_->randomUnitOpen(particle));
             if(!std::isfinite(opacityCdfCoordinate))
             {
                 StormError eo("RadiationIMC DDMC upscatter has no opacity-weighted upper frequency band");
@@ -1981,9 +1982,9 @@ public:
             }
             particle.frequency = owner_.opacity_->GetThermalEnergy(
                 cell, opacityCdfCoordinate, owner_.energyBoundaries_);
-            owner_.clampFrequencyToBounds(particle.frequency);
+            owner_.lifecycleProcess_->clampFrequencyToBounds(particle.frequency);
             owner_.notePostProcessDDMCRedistribution(particle);
-            particle.velocity = owner_.sampleRandomVelocity(cell, particle);
+            particle.velocity = owner_.lifecycleProcess_->sampleRandomVelocity(cell, particle);
             owner_.notePostProcessStochasticEvent(particle);
             exitDDMCToTransport(false);
             functionality.change = ParticleStatus::NO_CELL_MOVE;
@@ -2168,7 +2169,7 @@ public:
         std::size_t const sourceGroupCutoff = (sourceCellIndex < owner_.ddmcPointGroupCutoff_.size())? owner_.ddmcPointGroupCutoff_[sourceCellIndex] : 0;
         std::size_t const targetGroupCutoff = (targetCellIndex < owner_.ddmcPointGroupCutoff_.size())? owner_.ddmcPointGroupCutoff_[targetCellIndex] : 0;
         std::size_t const diagnosticGroup = owner_.parameters_.withMultigroupOpacity? owner_.opacity_->findGroup(targetComoving.frequency, owner_.energyBoundaries_) : DDMC_DIAGNOSTIC_GREY_GROUP;
-        owner_.recordDDMCDiagnosticEvent(
+        this->recordDDMCDiagnosticEvent(
             DDMCDiagnosticEventKind::IMCCandidate, sourceCellIndex,
             targetCellIndex, faceIndex, diagnosticGroup, faceComoving.weight,
             sourceGroupCutoff, targetGroupCutoff,
@@ -2179,10 +2180,10 @@ public:
         {
             std::size_t const cutoff = owner_.ddmcPointGroupCutoff_[targetCellIndex];
             double frequency = targetComoving.frequency;
-            owner_.clampFrequencyToBounds(frequency);
+            owner_.lifecycleProcess_->clampFrequencyToBounds(frequency);
             if(cutoff == 0 or cutoff > NumGroups or frequency >= owner_.energyBoundaries_[cutoff])
             {
-                owner_.recordDDMCDiagnosticEvent(
+                this->recordDDMCDiagnosticEvent(
                     DDMCDiagnosticEventKind::IMCFrequencyReject,
                     sourceCellIndex, targetCellIndex, faceIndex,
                     diagnosticGroup, faceComoving.weight, sourceGroupCutoff,
@@ -2209,7 +2210,7 @@ public:
         double movingFactor = 1.0;
         auto bypassMovingInterface = [&]()
         {
-            owner_.recordDDMCDiagnosticEvent(
+            this->recordDDMCDiagnosticEvent(
                 DDMCDiagnosticEventKind::IMCBypass, sourceCellIndex,
                 targetCellIndex, faceIndex, diagnosticGroup, faceComoving.weight,
                 sourceGroupCutoff, targetGroupCutoff, mu,
@@ -2273,23 +2274,23 @@ public:
             // Outside Eq. (59)'s probabilistic range, retain the paired
             // legacy admission probability initialized above.
         }
-        owner_.recordDDMCDiagnosticEvent(
+        this->recordDDMCDiagnosticEvent(
             DDMCDiagnosticEventKind::IMCIncident, sourceCellIndex,
             targetCellIndex, faceIndex, diagnosticGroup, faceComoving.weight,
             sourceGroupCutoff, targetGroupCutoff, mu, admission);
 
-        if(owner_.randomUnitOpen(particle) > admission)
+        if(owner_.lifecycleProcess_->randomUnitOpen(particle) > admission)
         {
             ++owner_.ddmcInterfaceReflectedCount_;
             // Diffuse-albedo rejection stays in the source IMC cell.  The
             // incoming direction is not reflected specularly at a transport-
             // diffusion interface.
             constexpr double pi = 3.14159265358979323846;
-            double const reflectedMu = std::sqrt(owner_.randomUnitOpen(particle));
+            double const reflectedMu = std::sqrt(owner_.lifecycleProcess_->randomUnitOpen(particle));
             owner_.notePostProcessStochasticEvent(particle);
             double const sinTheta = std::sqrt(
                 std::max(0.0, 1.0 - reflectedMu * reflectedMu));
-            double const phi = 2.0 * pi * owner_.randomUnitOpen(particle);
+            double const phi = 2.0 * pi * owner_.lifecycleProcess_->randomUnitOpen(particle);
             PointT helper = std::abs(ScalarProd(normal, PointT(1.0, 0.0, 0.0))) < 0.9
                 ? PointT(1.0, 0.0, 0.0) : PointT(0.0, 1.0, 0.0);
             PointT e1 = helper - ScalarProd(helper, normal) * normal;
@@ -2330,7 +2331,7 @@ public:
             particle.location = (1.0 - 1.0e-10) * owner_.componentGrid().FaceCM(faceIndex) +
                 1.0e-10 * sourceCenter;
             functionality.change = ParticleStatus::NO_CELL_MOVE;
-            owner_.recordDDMCDiagnosticEvent(
+            this->recordDDMCDiagnosticEvent(
                 DDMCDiagnosticEventKind::IMCReflected, sourceCellIndex,
                 targetCellIndex, faceIndex, diagnosticGroup, faceComoving.weight,
                 sourceGroupCutoff, targetGroupCutoff, mu, admission);
@@ -2400,7 +2401,7 @@ public:
             PointT const contribution = admittedTargetWeight * normal;
             if(targetCellIndex < owner_.componentGrid().GetPointNo())
             {
-                owner_.addDDMCFluxContribution(targetCellIndex, contribution);
+                this->addDDMCFluxContribution(targetCellIndex, contribution);
                 ++owner_.ddmcInterfaceFluxTallyCount_;
             }
             else
@@ -2412,7 +2413,7 @@ public:
             }
         }
         particle.location = owner_.componentGrid().FaceCM(faceIndex);
-        particle.velocity = owner_.sampleRandomVelocity(
+        particle.velocity = owner_.lifecycleProcess_->sampleRandomVelocity(
             owner_.cells_[sourceCellIndex], particle);
         owner_.notePostProcessStochasticEvent(particle);
     #ifdef MONTECARLO_POLARIZATION
@@ -2434,7 +2435,7 @@ public:
             particlesToAdd.push_back(std::move(extra));
             ++owner_.ddmcInterfaceSplitPacketCount_;
         }
-        owner_.recordDDMCDiagnosticEvent(
+        this->recordDDMCDiagnosticEvent(
             DDMCDiagnosticEventKind::IMCAdmitted, sourceCellIndex,
             targetCellIndex, faceIndex, diagnosticGroup, admittedTargetWeight,
             sourceGroupCutoff, targetGroupCutoff, mu, admission);
@@ -2535,7 +2536,7 @@ public:
         }
         if(owner_.parameters_.withMultigroupOpacity)
         {
-            owner_.clampFrequencyToBounds(targetComoving.frequency);
+            owner_.lifecycleProcess_->clampFrequencyToBounds(targetComoving.frequency);
         }
         // Only multigroup DDMC has a diffusive band; grey DDMC leaves
         // groupCutoff at zero and admits every frequency.
@@ -2575,9 +2576,9 @@ public:
 
         if(particle.rngKey == std::numeric_limits<std::uint64_t>::max())
         {
-            owner_.initializeParticleRNG(particle);
+            owner_.lifecycleProcess_->initializeParticleRNG(particle);
         }
-        if(owner_.randomUnitOpen(particle) > admission)
+        if(owner_.lifecycleProcess_->randomUnitOpen(particle) > admission)
         {
             return false;
         }
@@ -2586,13 +2587,13 @@ public:
         particle.frequency = targetComoving.frequency;
         particle.weight = targetComoving.weight;
         // Energy entering through the source face counts as -E n_out.
-        owner_.addDDMCFluxContribution(cellIndex, -particle.weight * outwardNormal);
+        this->addDDMCFluxContribution(cellIndex, -particle.weight * outwardNormal);
         particle.radiationState.set(RadiationTransportState<PointT>::DDMCMode);
         owner_.notePostProcessRepresentation(particle);
         particle.radiationState.set(RadiationTransportState<PointT>::DDMCCellResident);
         particle.radiationState.set(RadiationTransportState<PointT>::DDMCComovingFrame);
         particle.location = cellCenter;
-        particle.velocity = owner_.sampleRandomVelocity(owner_.cells_[cellIndex], particle);
+        particle.velocity = owner_.lifecycleProcess_->sampleRandomVelocity(owner_.cells_[cellIndex], particle);
         owner_.notePostProcessStochasticEvent(particle);
         return true;
     }

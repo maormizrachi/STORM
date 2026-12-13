@@ -6,10 +6,13 @@
 #include <cstdint>
 #include <limits>
 
-#include "TransportPortability.hpp"
+#include "Accumulate.hpp"
+#include "VOLT/Math.hpp"
 #include "../ddmc/AdvanceDDMC.hpp"
+#include "../DirectionSampling.hpp"
+#include "../../utils/LorentzTransformation.hpp"
 #include "../../boundary/BoundaryCondition.hpp"
-#include "../../gpu/FlatGridView.hpp"
+#include "../../wave/FlatGridView.hpp"
 #include "../../particle/StepResult.hpp"
 #include "../../utils/CounterRNG.hpp"
 #include "../ddmc/DDMCSampling.hpp"
@@ -50,7 +53,7 @@ struct IMCOpacityState
 struct GreyOpacityPolicy
 {
     template<typename ParticleT, typename ViewsT>
-    STORM_TRANSPORT_INLINE
+    VOLT_INLINE_FUNCTION
     IMCOpacityState Evaluate(const ParticleT &, const ViewsT &views, const std::size_t cellIndex, const double) const
     {
         IMCOpacityState result;
@@ -61,29 +64,21 @@ struct GreyOpacityPolicy
     }
 
     template<typename ParticleT, typename ViewsT>
-    STORM_TRANSPORT_INLINE
+    VOLT_INLINE_FUNCTION
     void Scatter(ParticleT &particle, const ViewsT &views, const std::size_t, const IMCOpacityState &, const bool, const double) const
     {
-        const double random1 = CounterRNG::unitOpen(particle.rngKey, particle.rngCounter++);
-        const double random2 = CounterRNG::unitOpen(particle.rngKey, particle.rngCounter++);
-        const double mu = 1.0 - 2.0 * random1;
-        const double phi = 6.28318530717958647692 * random2;
-        const double radial = 1.0 - mu * mu;
-        const double sinTheta = Sqrt(radial > 0.0 ? radial : 0.0);
-        particle.velocity.x = sinTheta * Cos(phi) * views.speedOfLight;
-        particle.velocity.y = sinTheta * Sin(phi) * views.speedOfLight;
-        particle.velocity.z = mu * views.speedOfLight;
+        particle.velocity = SampleIsotropicDirection<decltype(particle.velocity)>(particle.rngKey, particle.rngCounter, views.speedOfLight);
     }
 
     template<typename ParticleT, typename ViewsT>
-    STORM_TRANSPORT_INLINE void TallyGroupRadiation(const ParticleT &, const ViewsT &, const std::size_t, const IMCOpacityState &, const double) const
+    VOLT_INLINE_FUNCTION void TallyGroupRadiation(const ParticleT &, const ViewsT &, const std::size_t, const IMCOpacityState &, const double) const
     {}
 };
 
 struct SpectralTableOpacityPolicy
 {
     template<typename ViewsT>
-    STORM_TRANSPORT_INLINE std::size_t FindGroup(const ViewsT &views, const double frequency) const
+    VOLT_INLINE_FUNCTION std::size_t FindGroup(const ViewsT &views, const double frequency) const
     {
         const std::size_t groupCount = views.groupCount;
         if(groupCount == 0 || views.energyBoundaries == nullptr)
@@ -108,7 +103,7 @@ struct SpectralTableOpacityPolicy
     }
 
     template<typename ParticleT, typename ViewsT>
-    STORM_TRANSPORT_INLINE IMCOpacityState Evaluate(const ParticleT &, const ViewsT &views, const std::size_t cellIndex, const double transportFrequency) const
+    VOLT_INLINE_FUNCTION IMCOpacityState Evaluate(const ParticleT &, const ViewsT &views, const std::size_t cellIndex, const double transportFrequency) const
     {
         IMCOpacityState result;
         result.group = this->FindGroup(views, transportFrequency);
@@ -127,17 +122,9 @@ struct SpectralTableOpacityPolicy
     }
 
     template<typename ParticleT, typename ViewsT>
-    STORM_TRANSPORT_INLINE void Scatter(ParticleT &particle, const ViewsT &views, const std::size_t cellIndex, const IMCOpacityState &, const bool effectiveScatter, const double dopplerShift) const
+    VOLT_INLINE_FUNCTION void Scatter(ParticleT &particle, const ViewsT &views, const std::size_t cellIndex, const IMCOpacityState &, const bool effectiveScatter, const double dopplerShift) const
     {
-        const double random1 = CounterRNG::unitOpen(particle.rngKey, particle.rngCounter++);
-        const double random2 = CounterRNG::unitOpen(particle.rngKey, particle.rngCounter++);
-        const double mu = 1.0 - 2.0 * random1;
-        const double phi = 6.28318530717958647692 * random2;
-        const double radial = 1.0 - mu * mu;
-        const double sinTheta = Sqrt((radial > 0.0)? radial : 0.0);
-        particle.velocity.x = sinTheta * Cos(phi) * views.speedOfLight;
-        particle.velocity.y = sinTheta * Sin(phi) * views.speedOfLight;
-        particle.velocity.z = mu * views.speedOfLight;
+        particle.velocity = SampleIsotropicDirection<decltype(particle.velocity)>(particle.rngKey, particle.rngCounter, views.speedOfLight);
 
         particle.frequency *= dopplerShift;
         particle.frequency = ddmc::ClampFrequency(views.energyBoundaries, views.groupCount, particle.frequency);
@@ -151,7 +138,7 @@ struct SpectralTableOpacityPolicy
     }
 
     template<typename ParticleT, typename ViewsT>
-    STORM_TRANSPORT_INLINE
+    VOLT_INLINE_FUNCTION
     void TallyGroupRadiation(const ParticleT &particle, const ViewsT &views, const std::size_t cellIndex, const IMCOpacityState &, const double integratedEnergy) const
     {
         const std::size_t group = FindGroup(views, particle.frequency);
@@ -159,74 +146,27 @@ struct SpectralTableOpacityPolicy
         {
             return;
         }
-        STORM_TRANSPORT_ACCUMULATE(views.pendingGroupRadiationEnergy[cellIndex * views.groupCount + group], integratedEnergy);
+        // Shared by all threads (only material and radiation are thread-private)
+        VOLT::AtomicAdd(&views.pendingGroupRadiationEnergy[cellIndex * views.groupCount + group], integratedEnergy);
     }
 };
 
-template<typename PointT>
-STORM_TRANSPORT_INLINE double Dot(const PointT &left, const PointT &right)
-{
-    return left.x * right.x + left.y * right.y + left.z * right.z;
-}
-
 template<typename ViewsT>
-STORM_TRANSPORT_INLINE void AddMomentum(const ViewsT &views, const std::size_t cellIndex, const double x, const double y, const double z)
+VOLT_INLINE_FUNCTION void AddMomentum(const ViewsT &views, const std::size_t cellIndex, const double x, const double y, const double z)
 {
     if(not views.depositMomentum)
     {
         return;
     }
-    STORM_TRANSPORT_ACCUMULATE(views.pendingMomentum[cellIndex].x, x);
-    STORM_TRANSPORT_ACCUMULATE(views.pendingMomentum[cellIndex].y, y);
-    STORM_TRANSPORT_ACCUMULATE(views.pendingMomentum[cellIndex].z, z);
+    ::STORM::transport::AccumulateShared(views.pendingMomentum[cellIndex], x, y, z);
 }
 
-template<typename ParticleT, typename PointT>
-STORM_TRANSPORT_INLINE bool TransformToLab(ParticleT &particle, const PointT &cellVelocity, const double speedOfLight)
-{
-    const double velocitySquared = Dot(cellVelocity, cellVelocity);
-    if(velocitySquared < 1.0e-30)
-    {
-        return true;
-    }
-    const double inverseC2 = 1.0 / (speedOfLight * speedOfLight);
-    const double gammaArgument = 1.0 - velocitySquared * inverseC2;
-    if(not (gammaArgument > 0.0) or not IsFinite(gammaArgument))
-    {
-        return false;
-    }
-    const double gamma = 1.0 / Sqrt(gammaArgument);
-    const double dopplerShift = gamma * (1.0 + Dot(cellVelocity, particle.velocity) * inverseC2);
-    if(not (dopplerShift > 0.0) or not IsFinite(dopplerShift))
-    {
-        return false;
-    }
-    particle.frequency *= dopplerShift;
-    particle.weight *= dopplerShift;
-
-    const double velocityDotNegativeCell = -Dot(particle.velocity, cellVelocity);
-    const double factor = (gamma - 1.0) * velocityDotNegativeCell / velocitySquared - gamma;
-    particle.velocity.x -= cellVelocity.x * factor;
-    particle.velocity.y -= cellVelocity.y * factor;
-    particle.velocity.z -= cellVelocity.z * factor;
-
-    const double newSpeed = Sqrt(Dot(particle.velocity, particle.velocity));
-    if(newSpeed > 0.0)
-    {
-        const double scale = speedOfLight / newSpeed;
-        particle.velocity.x *= scale;
-        particle.velocity.y *= scale;
-        particle.velocity.z *= scale;
-    }
-    return true;
-}
-
-// Shared IMC event kernel. Host code supplies ordinary pointers and device
+// The IMC event kernel. Host code supplies ordinary pointers and device
 // code supplies device pointers through the same small Views value. Opacity
 // and frequency-changing scatter are isolated in a policy so spectral models
 // can be added without duplicating tracking, event selection, or tallies.
-template<typename ParticleT, typename ViewsT, typename OpacityPolicyT>
-STORM_TRANSPORT_INLINE TransportResult AdvanceIMC(ParticleT &particle, const ViewsT &views, const OpacityPolicyT &opacity)
+template<typename ParticleT, typename ColdT, typename ViewsT, typename OpacityPolicyT>
+VOLT_INLINE_FUNCTION TransportResult AdvanceIMC(ParticleT &particle, ColdT &cold, const ViewsT &views, const OpacityPolicyT &opacity)
 {
     TransportResult result;
     const std::size_t cellIndex = static_cast<std::size_t>(particle.cellIndex);
@@ -236,8 +176,8 @@ STORM_TRANSPORT_INLINE TransportResult AdvanceIMC(ParticleT &particle, const Vie
         return result;
     }
 
-    const double speed = Sqrt(particle.velocity.x * particle.velocity.x + particle.velocity.y * particle.velocity.y + particle.velocity.z * particle.velocity.z);
-    const gpu::Intersection intersection = gpu::FindIntersection(particle, views.grid, speed);
+    const double speed = VOLT::Sqrt(particle.velocity.x * particle.velocity.x + particle.velocity.y * particle.velocity.y + particle.velocity.z * particle.velocity.z);
+    const wave::Intersection intersection = wave::FindIntersection(particle, views.grid, speed);
     if(not intersection.valid)
     {
         result.error = TransportError::NoIntersection;
@@ -252,24 +192,11 @@ STORM_TRANSPORT_INLINE TransportResult AdvanceIMC(ParticleT &particle, const Vie
             result.error = TransportError::InvalidDoppler;
             return result;
         }
-        const auto &cellVelocity = views.cellVelocities[cellIndex];
-        const double velocitySquared = Dot(cellVelocity, cellVelocity);
-        if(velocitySquared >= 1.0e-30)
+        dopplerShift = DopplerShift(particle.velocity, views.cellVelocities[cellIndex], views.speedOfLight);
+        if(not (dopplerShift > 0.0) or not VOLT::IsFinite(dopplerShift))
         {
-            const double inverseC2 = 1.0 / (views.speedOfLight * views.speedOfLight);
-            const double gammaArgument = 1.0 - velocitySquared * inverseC2;
-            if(not (gammaArgument > 0.0) or not IsFinite(gammaArgument))
-            {
-                result.error = TransportError::InvalidDoppler;
-                return result;
-            }
-            const double gamma = 1.0 / Sqrt(gammaArgument);
-            dopplerShift = gamma * (1.0 - Dot(cellVelocity, particle.velocity) * inverseC2);
-                if(not (dopplerShift > 0.0) or not IsFinite(dopplerShift))
-                {
-                    result.error = TransportError::InvalidDoppler;
-                    return result;
-                }
+            result.error = TransportError::InvalidDoppler;
+            return result;
         }
     }
 
@@ -278,7 +205,7 @@ STORM_TRANSPORT_INLINE TransportResult AdvanceIMC(ParticleT &particle, const Vie
     const double absorptionOpacity = opacityState.absorption;
     const double scatteringOpacity = opacityState.scattering;
     const double fleck = opacityState.fleck;
-    if(not IsFinite(absorptionOpacity) or not IsFinite(scatteringOpacity) or absorptionOpacity < 0.0 or scatteringOpacity < 0.0 or fleck < 0.0 or fleck > 1.0)
+    if(not VOLT::IsFinite(absorptionOpacity) or not VOLT::IsFinite(scatteringOpacity) or absorptionOpacity < 0.0 or scatteringOpacity < 0.0 or fleck < 0.0 or fleck > 1.0)
     {
         result.error = TransportError::InvalidOpacity;
         return result;
@@ -287,14 +214,7 @@ STORM_TRANSPORT_INLINE TransportResult AdvanceIMC(ParticleT &particle, const Vie
     const double effectiveAbsorptionOpacity = (1.0 - fleck) * absorptionOpacity;
     const double eventOpacity = scatteringOpacity + effectiveAbsorptionOpacity;
     const double distanceRandom = CounterRNG::unitOpen(particle.rngKey, particle.rngCounter++);
-#if defined(STORM_CPU_DIRECT_LOG) && !defined(STORM_WITH_GPU)
-    // unitOpen produces (2*m+1)*2^-53. Subtracting one is exact on this
-    // lattice, so both expressions are mathematically identical. The two
-    // libm entry points may differ in the last bit of the rounded result.
-    const double randomDistance = -Log(distanceRandom);
-#else
-    const double randomDistance = -Log1p(distanceRandom - 1.0);
-#endif
+    const double randomDistance = -VOLT::Log(distanceRandom);
     const double scatteringDistance = (eventOpacity > 0.0)? randomDistance / (eventOpacity * dopplerShift) : DBL_MAX;
     const double scatteringTime = (speed > 0.0)? scatteringDistance / speed : DBL_MAX;
 
@@ -319,13 +239,17 @@ STORM_TRANSPORT_INLINE TransportResult AdvanceIMC(ParticleT &particle, const Vie
     }
 
     particle.timeLeft -= dt;
+    if(views.postProcessEnabled != 0 && views.ddmc.compressionClockRate != nullptr && cellIndex < views.ddmc.cellCount)
+    {
+        ddmc::AdvanceCompressionClock(particle, cold, views, views.ddmc.compressionClockRate[cellIndex], dt);
+    }
     // The laboratory weight decays at the comoving rate times the Doppler
     // factor D, and the path-length estimator integrates that same weight,
     // w (1 - exp(-lambda D dt)) / (lambda D).
     const double weightRate = absorptionOpacity * fleck * views.speedOfLight * dopplerShift;
-    const double weightExpFactor = Expm1(-dt * weightRate);
+    const double weightExpFactor = VOLT::Expm1(-dt * weightRate);
     double integratedEnergy = particle.weight * dt;
-    if(Abs(weightRate * dt) >= 1.0e-12)
+    if(VOLT::Abs(weightRate * dt) >= 1.0e-12)
     {
         integratedEnergy = particle.weight * weightExpFactor * (-1.0 / weightRate);
     }
@@ -335,9 +259,9 @@ STORM_TRANSPORT_INLINE TransportResult AdvanceIMC(ParticleT &particle, const Vie
     particle.location.z += particle.velocity.z * dt;
     if(views.grid.slabTransport)
     {
-        gpu::FoldSlabCoordinate(particle.location.y, particle.velocity.y,
+        wave::FoldSlabCoordinate(particle.location.y, particle.velocity.y,
                                views.grid.slabLowerY, views.grid.slabUpperY);
-        gpu::FoldSlabCoordinate(particle.location.z, particle.velocity.z,
+        wave::FoldSlabCoordinate(particle.location.z, particle.velocity.z,
                                views.grid.slabLowerZ, views.grid.slabUpperZ);
     }
 
@@ -346,22 +270,22 @@ STORM_TRANSPORT_INLINE TransportResult AdvanceIMC(ParticleT &particle, const Vie
         // Lab-frame energy the packet loses (same factor as the weight
         // update); the host derives the internal-energy share from it and
         // the momentum tally.
-        STORM_TRANSPORT_ACCUMULATE(views.pendingMaterialEnergy[cellIndex], -weightExpFactor * particle.weight);
+        ::STORM::transport::AccumulateEnergy(views, views.pendingMaterialEnergy[cellIndex], -weightExpFactor * particle.weight);
     }
     const double inverseC2 = 1.0 / (views.speedOfLight * views.speedOfLight);
     AddMomentum(views, cellIndex,
             -weightExpFactor * particle.weight * particle.velocity.x * inverseC2,
             -weightExpFactor * particle.weight * particle.velocity.y * inverseC2,
             -weightExpFactor * particle.weight * particle.velocity.z * inverseC2);
-    STORM_TRANSPORT_ACCUMULATE(views.pendingRadiationEnergy[cellIndex], integratedEnergy);
+    ::STORM::transport::AccumulateEnergy(views, views.pendingRadiationEnergy[cellIndex], integratedEnergy);
     opacity.TallyGroupRadiation(particle, views, cellIndex, opacityState, integratedEnergy);
 
     particle.weight *= 1.0 + weightExpFactor;
-    if(Abs(particle.weight) < particle.initialWeight * views.weightCutoffFraction)
+    if(VOLT::Abs(particle.weight) < particle.initialWeight * views.weightCutoffFraction)
     {
         if(views.depositMaterialEnergy)
         {
-            STORM_TRANSPORT_ACCUMULATE(views.pendingMaterialEnergy[cellIndex], particle.weight);
+            ::STORM::transport::AccumulateEnergy(views, views.pendingMaterialEnergy[cellIndex], particle.weight);
             AddMomentum(views, cellIndex,
                     particle.weight * particle.velocity.x * inverseC2,
                     particle.weight * particle.velocity.y * inverseC2,
@@ -407,6 +331,10 @@ STORM_TRANSPORT_INLINE TransportResult AdvanceIMC(ParticleT &particle, const Vie
         const double oldVelocityX = particle.velocity.x;
         const double oldVelocityY = particle.velocity.y;
         const double oldVelocityZ = particle.velocity.z;
+        const std::size_t provenanceGroupBefore =
+            (views.postProcessProvenance != 0 && views.groupCount > 0)
+                ? SpectralTableOpacityPolicy{}.FindGroup(views, particle.frequency)
+                : 0;
         const double eventRandom = CounterRNG::unitOpen(particle.rngKey, particle.rngCounter++) * eventOpacity;
         const bool effectiveScatter = eventRandom >= scatteringOpacity;
         opacity.Scatter(particle, views, cellIndex, opacityState, effectiveScatter, dopplerShift);
@@ -414,14 +342,14 @@ STORM_TRANSPORT_INLINE TransportResult AdvanceIMC(ParticleT &particle, const Vie
         {
             const double weightBeforeTransform = particle.weight;
             particle.weight *= dopplerShift;
-            if(not TransformToLab(particle, views.cellVelocities[cellIndex], views.speedOfLight))
+            if(not LorentzBoost(particle, Scale(views.cellVelocities[cellIndex], -1.0), views.speedOfLight))
             {
                 result.error = TransportError::InvalidDoppler;
                 return result;
             }
             if(views.depositMaterialEnergy)
             {
-                STORM_TRANSPORT_ACCUMULATE(views.pendingMaterialEnergy[cellIndex], weightBeforeTransform - particle.weight);
+                ::STORM::transport::AccumulateEnergy(views, views.pendingMaterialEnergy[cellIndex], weightBeforeTransform - particle.weight);
             }
             AddMomentum(views, cellIndex,
                     (weightBeforeTransform * oldVelocityX - particle.weight * particle.velocity.x) * inverseC2,
@@ -435,6 +363,17 @@ STORM_TRANSPORT_INLINE TransportResult AdvanceIMC(ParticleT &particle, const Vie
                 particle.weight * (oldVelocityY - particle.velocity.y) * inverseC2,
                 particle.weight * (oldVelocityZ - particle.velocity.z) * inverseC2);
         }
+        if(views.postProcessProvenance != 0)
+        {
+            ddmc::NotePostProcessStochastic(particle, cold, views);
+            if(views.groupCount > 0 &&
+               SpectralTableOpacityPolicy{}.FindGroup(views, particle.frequency) != provenanceGroupBefore)
+            {
+                std::uint8_t &p1 = ddmc::Provenance1(particle, cold);
+                p1 = static_cast<std::uint8_t>(
+                    p1 | (effectiveScatter ? provenance::kChannelThermal : provenance::kChannelElastic));
+            }
+        }
         result.step.change = ParticleStatus::NO_CELL_MOVE;
     }
     else
@@ -445,15 +384,31 @@ STORM_TRANSPORT_INLINE TransportResult AdvanceIMC(ParticleT &particle, const Vie
     return result;
 }
 
-template<typename ParticleT, typename ViewsT>
-STORM_TRANSPORT_INLINE
-TransportResult AdvanceIMC(ParticleT &particle, const ViewsT &views)
+template<typename ParticleT, typename ColdT, typename ViewsT>
+VOLT_INLINE_FUNCTION
+TransportResult AdvanceIMC(ParticleT &particle, ColdT &cold, const ViewsT &views)
 {
     if(views.spectralEnabled)
     {
-        return AdvanceIMC(particle, views, SpectralTableOpacityPolicy{});
+        return AdvanceIMC(particle, cold, views, SpectralTableOpacityPolicy{});
     }
-    return AdvanceIMC(particle, views, GreyOpacityPolicy{});
+    return AdvanceIMC(particle, cold, views, GreyOpacityPolicy{});
+}
+
+template<typename ParticleT, typename ViewsT, typename OpacityPolicyT>
+VOLT_INLINE_FUNCTION
+TransportResult AdvanceIMC(ParticleT &particle, const ViewsT &views, const OpacityPolicyT &opacity)
+{
+    ddmc::ColdState<typename ViewsT::point_type> cold;
+    return AdvanceIMC(particle, cold, views, opacity);
+}
+
+template<typename ParticleT, typename ViewsT>
+VOLT_INLINE_FUNCTION
+TransportResult AdvanceIMC(ParticleT &particle, const ViewsT &views)
+{
+    ddmc::ColdState<typename ViewsT::point_type> cold;
+    return AdvanceIMC(particle, cold, views);
 }
 
 } // namespace transport

@@ -1,19 +1,39 @@
-#ifndef STORM_GPU_GREY_IMC_KERNEL_HPP
-#define STORM_GPU_GREY_IMC_KERNEL_HPP
+#ifndef STORM_WAVE_GREY_IMC_KERNEL_HPP
+#define STORM_WAVE_GREY_IMC_KERNEL_HPP
 
 #include <cstddef>
 #include <cstdint>
 #include <limits>
 
 #include "FlatGridView.hpp"
+#include "../particle/PacketProvenance.hpp"
 #include "../radiation/ddmc/AdvanceDDMC.hpp"
 #include "../radiation/random_walk/AdvanceRandomWalk.hpp"
 #include "../radiation/transport/AdvanceIMC.hpp"
 
 namespace STORM
 {
-namespace gpu
+namespace wave
 {
+
+struct PostProcessWindowView
+{
+    double scalarWindow = 0.0;
+    const double *importance = nullptr;
+    std::size_t importanceCount = 0;
+    const double *groupMaxWeight = nullptr;
+    double minMaxWeight = 0.0;
+    double importanceFloor = 0.0;
+    const double *shadowMaxWeight = nullptr;
+    double shadowMinMaxWeight = 0.0;
+    std::size_t maxCopies = 1;
+    std::uint8_t groupActive = 0;
+    std::uint8_t provenance = 0;
+    std::uint8_t shadowValid = 0;
+    std::size_t *skippedResident = nullptr;
+    std::size_t *skippedNoImportance = nullptr;
+    std::size_t *groupSkippedNoImportance = nullptr;
+};
 
 template<typename PointT>
 struct GreyIMCViews
@@ -51,23 +71,16 @@ struct GreyIMCViews
     std::uint8_t staticScatterers = 0;
     std::uint8_t spectralEnabled = 0;
     std::uint8_t ddmcOnlyTransport = 0;
+    std::uint8_t postProcessEnabled = 0;
+    std::uint8_t postProcessProvenance = 0;
+    PostProcessWindowView postProcessWindow;
 };
 
 using TransportError = transport::TransportError;
 using TransportResult = transport::TransportResult;
 
-STORM_GPU_INLINE_FUNCTION
-void AccumulateCensusValue(double *destination, double value)
-{
-#ifdef STORM_WITH_GPU
-    Kokkos::atomic_add(destination, value);
-#else
-    *destination += value;
-#endif
-}
-
 template<typename ParticleT, typename PointT>
-STORM_GPU_INLINE_FUNCTION
+VOLT_INLINE_FUNCTION
 void AccumulateCensusEnergy(
     const ParticleT &particle,
     const GreyIMCViews<PointT> &views)
@@ -79,8 +92,7 @@ void AccumulateCensusEnergy(
     {
         return;
     }
-    AccumulateCensusValue(
-        &views.censusRadiationEnergy[cellIndex], particle.weight);
+    VOLT::AtomicAdd(&views.censusRadiationEnergy[cellIndex], particle.weight);
     if(views.spectralEnabled != 0 &&
        views.censusGroupRadiationEnergy != nullptr &&
        views.groupCount > 0)
@@ -88,15 +100,12 @@ void AccumulateCensusEnergy(
         const std::size_t group =
             transport::SpectralTableOpacityPolicy{}.FindGroup(
                 views, particle.frequency);
-        AccumulateCensusValue(
-            &views.censusGroupRadiationEnergy[
-                cellIndex * views.groupCount + group],
-            particle.weight);
+        VOLT::AtomicAdd(&views.censusGroupRadiationEnergy[cellIndex * views.groupCount + group], particle.weight);
     }
 }
 
 template<typename ParticleT, typename PointT>
-STORM_GPU_INLINE_FUNCTION
+VOLT_INLINE_FUNCTION
 void NudgeTowardCellCenter(ParticleT &particle,
                            const GreyIMCViews<PointT> &views,
                            const std::size_t cellIndex)
@@ -109,7 +118,7 @@ void NudgeTowardCellCenter(ParticleT &particle,
 }
 
 template<typename ParticleT, typename PointT>
-STORM_GPU_INLINE_FUNCTION
+VOLT_INLINE_FUNCTION
 void ApplyDeviceReflect(ParticleT &particle,
                         const GreyIMCViews<PointT> &views,
                         const std::size_t directedFace)
@@ -134,7 +143,7 @@ void ApplyDeviceReflect(ParticleT &particle,
 // stays on device until host Comb. REMOVE, HostOnly boundaries, and MPI rank
 // hops still leave the GCD during the loop.
 template<typename ParticleT, typename ColdParticleT, typename PointT>
-STORM_GPU_INLINE_FUNCTION
+VOLT_INLINE_FUNCTION
 bool TryKeepPacketOnDevice(ParticleT &particle,
                            ColdParticleT &cold,
                            TransportResult &result,
@@ -200,7 +209,7 @@ bool TryKeepPacketOnDevice(ParticleT &particle,
 }
 
 template<typename ParticleT>
-STORM_GPU_INLINE_FUNCTION
+VOLT_INLINE_FUNCTION
 bool IsCensusTerminal(const ParticleT &,
                       const TransportResult &result)
 {
@@ -209,7 +218,7 @@ bool IsCensusTerminal(const ParticleT &,
 }
 
 template<typename ParticleT, typename PointT>
-STORM_GPU_INLINE_FUNCTION
+VOLT_INLINE_FUNCTION
 bool IsRankHopTerminal(const ParticleT &particle,
                        const TransportResult &result,
                        const GreyIMCViews<PointT> &views)
@@ -246,7 +255,7 @@ bool IsRankHopTerminal(const ParticleT &particle,
 }
 
 template<typename ParticleT, typename ColdT, typename PointT>
-STORM_GPU_INLINE_FUNCTION
+VOLT_INLINE_FUNCTION
 ddmc::InterfaceResult ApplyDDMCInterface(ParticleT &particle,
                                            ColdT &cold,
                                            TransportResult &result,
@@ -284,7 +293,111 @@ ddmc::InterfaceResult ApplyDDMCInterface(ParticleT &particle,
 }
 
 template<typename ParticleT, typename ColdT, typename PointT>
-STORM_GPU_INLINE_FUNCTION
+VOLT_INLINE_FUNCTION
+bool NeedsPostProcessWeightSplitFallback(ParticleT &particle,
+                                         ColdT &cold,
+                                         const GreyIMCViews<PointT> &views)
+{
+    const PostProcessWindowView &win = views.postProcessWindow;
+    if(!(win.scalarWindow > 0.0))
+    {
+        return false;
+    }
+    const std::uint8_t flags = ddmc::RadiationFlags(particle);
+    const bool isResident = (flags & RadiationTransportState<PointT>::DDMCMode) != 0;
+    const bool hasPending = (flags & RadiationTransportState<PointT>::PendingFlux) != 0;
+    if(win.provenance != 0)
+    {
+        std::uint8_t &p0 = ddmc::Provenance0(particle, cold);
+        if(isResident)
+        {
+            p0 = static_cast<std::uint8_t>(p0 | provenance::kEverDDMC);
+        }
+        if(hasPending)
+        {
+            p0 = static_cast<std::uint8_t>(p0 | provenance::kEverPendingFlux);
+        }
+    }
+    const double smallestWindow = win.groupActive != 0 ? win.minMaxWeight : win.scalarWindow;
+    const bool shadow = win.provenance != 0 && win.shadowValid != 0 &&
+        win.shadowMaxWeight != nullptr && views.groupCount > 0;
+    const double rejectBelow = shadow
+        ? (smallestWindow < win.shadowMinMaxWeight ? smallestWindow : win.shadowMinMaxWeight)
+        : smallestWindow;
+    const double weight = VOLT::Abs(particle.weight);
+    if(!(weight > rejectBelow))
+    {
+        return false;
+    }
+    const bool overSmallestWindow = weight > smallestWindow;
+    if(isResident || hasPending)
+    {
+        if(overSmallestWindow && win.skippedResident != nullptr)
+        {
+            VOLT::AtomicAdd(&(*win.skippedResident), std::size_t(1));
+        }
+        return false;
+    }
+    const std::size_t cell = static_cast<std::size_t>(particle.cellIndex);
+    const bool validCell = win.importance != nullptr && cell < win.importanceCount;
+    double importance = 0.0;
+    if(validCell)
+    {
+        importance = win.importance[cell] < 1.0 ? win.importance[cell] : 1.0;
+        if(win.groupActive != 0 && importance < win.importanceFloor)
+        {
+            importance = win.importanceFloor;
+        }
+    }
+    const bool byGroup = (win.groupActive != 0 || win.provenance != 0) && views.groupCount > 0;
+    const std::size_t group = byGroup
+        ? transport::SpectralTableOpacityPolicy{}.FindGroup(views, particle.frequency)
+        : 0;
+    if(shadow)
+    {
+        for(unsigned c = 0; c < provenance::kCandidates; ++c)
+        {
+            const double candidate = win.shadowMaxWeight[c * views.groupCount + group];
+            if(validCell && importance > 0.0)
+            {
+                if(weight > candidate / importance)
+                {
+                    std::uint8_t &p1 = ddmc::Provenance1(particle, cold);
+                    p1 = static_cast<std::uint8_t>(p1 | provenance::opportunityBit(c));
+                }
+            }
+            else if(validCell && weight > candidate)
+            {
+                std::uint8_t &p0 = ddmc::Provenance0(particle, cold);
+                p0 = static_cast<std::uint8_t>(p0 | provenance::zeroImportanceOverweightBit(c));
+            }
+        }
+    }
+    const double maxWeight = (win.groupActive != 0 && win.groupMaxWeight != nullptr)
+        ? win.groupMaxWeight[group]
+        : win.scalarWindow;
+    if(!validCell || !(importance > 0.0))
+    {
+        if(overSmallestWindow && win.skippedNoImportance != nullptr)
+        {
+            VOLT::AtomicAdd(&(*win.skippedNoImportance), std::size_t(1));
+        }
+        if(byGroup && weight > maxWeight && win.groupSkippedNoImportance != nullptr)
+        {
+            VOLT::AtomicAdd(&win.groupSkippedNoImportance[group], std::size_t(1));
+        }
+        return false;
+    }
+    const double window = maxWeight / importance;
+    if(!(weight > window) || !VOLT::IsFinite(weight))
+    {
+        return false;
+    }
+    return true;
+}
+
+template<typename ParticleT, typename ColdT, typename PointT>
+VOLT_INLINE_FUNCTION
 TransportResult AdvanceOne(ParticleT &particle, ColdT &cold,
                            const GreyIMCViews<PointT> &views)
 {
@@ -297,10 +410,17 @@ TransportResult AdvanceOne(ParticleT &particle, ColdT &cold,
         result.error = TransportError::HostFallback;
         return result;
     }
+    if(NeedsPostProcessWeightSplitFallback(particle, cold, views))
+    {
+        TransportResult result;
+        result.error = TransportError::HostFallback;
+        result.hostFallbackReason = ddmc::HostFallbackReason::PostProcessWeightSplit;
+        return result;
+    }
     if(!packetInDDMC && views.randomWalk.enabled)
     {
         const transport::RandomWalkResult randomWalk =
-            transport::TryAdvanceRandomWalk(particle, views);
+            transport::TryAdvanceRandomWalk(particle, cold, views);
         if(randomWalk.invalid)
         {
             TransportResult result;
@@ -330,20 +450,20 @@ TransportResult AdvanceOne(ParticleT &particle, ColdT &cold,
     {
         TransportResult result{ddmcResult.step, TransportError::None};
         result.ddmcExtraSplits = ddmcResult.extraSplitCount;
-        if(views.ddmcOnlyTransport &&
-           (ddmc::RadiationFlags(particle) &
-            RadiationTransportState<PointT>::DDMCMode) == 0)
-        {
-            result.error = TransportError::HostFallback;
-        }
         return result;
     }
-    TransportResult result = transport::AdvanceIMC(particle, views);
+    if(views.ddmcOnlyTransport)
+    {
+        TransportResult result;
+        result.error = TransportError::HostFallback;
+        return result;
+    }
+    TransportResult result = transport::AdvanceIMC(particle, cold, views);
     ApplyDDMCInterface(particle, cold, result, views);
     return result;
 }
 
-} // namespace gpu
+} // namespace wave
 } // namespace STORM
 
-#endif // STORM_GPU_GREY_IMC_KERNEL_HPP
+#endif // STORM_WAVE_GREY_IMC_KERNEL_HPP

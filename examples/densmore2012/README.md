@@ -36,13 +36,6 @@ type. The GPU build uses one device. The literature reference plotted by the
 example is at 1 ns and must not be used as a correctness threshold for this
 shortened run.
 
-Multi-rank GPU communication overlap is opt-in through
-`MonteCarloConfig::gpuOverlapCommunication`. Set `STORM_DENSMORE_OVERLAP=1`
-in this example to enable it; `STORM_DENSMORE_NO_OVERLAP=1` overrides that
-setting for a synchronous comparison. The four-rank Densmore check showed
-about 1.5% overhead, so overlap is not enabled globally by default.
-Serial runs disable network overlap because there are no remote ranks.
-
 ```bash
 ./densmore2012 [Nx] [new_per_cell] [boundary_per_cell]
 ```

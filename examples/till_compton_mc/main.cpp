@@ -508,7 +508,7 @@ int main(int argc, char **argv)
         const double initialEnergy = energy.front();
 
         manager.getParticles() =
-            physics->generateInitialParticles(options.initialPhotonsPerCell);
+            physics->sourceProcess_->generateInitialParticles(options.initialPhotonsPerCell);
         const double initialDt = 1e-13;
         const double maxDt = 1e-10;
         double timestep = options.forcedDt.value_or(initialDt);
@@ -520,7 +520,7 @@ int main(int argc, char **argv)
                 break;
             }
             // Thinned Compton events (the default) plan each step from the census.
-            physics->adjustExistingParticles(manager.getParticles(), stepDt);
+            physics->sourceProcess_->adjustExistingParticles(manager.getParticles(), stepDt);
             manager.step(stepDt);
             time.push_back(time.back() + stepDt);
             gasTemperature.push_back(cells.front().temperature);

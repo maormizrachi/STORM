@@ -5,10 +5,8 @@
 #include "../../particle/PacketProvenance.hpp"
 #include "SourceCore.hpp"
 
-#ifdef STORM_WITH_GPU
-#include "../../gpu/DeviceSourceContext.hpp"
-#include "../../gpu/SourceDeviceEmit.hpp"
-#endif
+#include "../../wave/WaveSources.hpp"
+#include "../../wave/WaveSources.hpp"
 
 namespace STORM::radiation_imc_detail {
 
@@ -96,19 +94,9 @@ public:
         return views;
     }
 
-    void cacheCreationRank()
+    void assignPlanRngKeys(source::Plan &plan)
     {
-        if(!owner_.creationRankCached_)
-        {
-#ifdef STORM_WITH_MPI
-            int rank = 0;
-            MPI_Comm_rank(MPI_COMM_WORLD, &rank);
-            owner_.creationRank_ = static_cast<std::uint64_t>(rank);
-#else
-            owner_.creationRank_ = 0;
-#endif
-            owner_.creationRankCached_ = true;
-        }
+        source::AssignEntryRngKeys(plan, owner_.particleRngSeed_);
     }
 
     // The cell loses exactly the lab four-momentum its packets carry.  Each
@@ -143,13 +131,12 @@ public:
             for(; entry < entryCount && plan.entryCell[entry] == cellIndex; ++entry)
             {
                 energy += entryFourMomentum[4 * entry];
-                momentum += PointT(entryFourMomentum[4 * entry + 1],
-                    entryFourMomentum[4 * entry + 2], entryFourMomentum[4 * entry + 3]);
+                momentum += PointT(entryFourMomentum[4 * entry + 1], entryFourMomentum[4 * entry + 2], entryFourMomentum[4 * entry + 3]);
             }
             plan.emittedEnergy += energy;
             if(!owner_.parameters_.noHydroFeedback)
             {
-                owner_.applyMaterialExchange(cellIndex, -energy, coupleMomentum ? -1.0 * momentum : PointT{});
+                owner_.lifecycleProcess_->applyMaterialExchange(cellIndex, -energy, coupleMomentum ? -1.0 * momentum : PointT{});
             }
         }
     }
@@ -162,7 +149,7 @@ public:
         {
             return;
         }
-        this->cacheCreationRank();
+        this->assignPlanRngKeys(plan);
         source::SampleViews<PointT> views = this->hostSampleViews();
         views.fullDt = fullDt;
         views.clampLabFrequency = plan.clampLabFrequency ? 1 : 0;
@@ -171,13 +158,9 @@ public:
         newParticles.resize(firstSlot + plan.totalPhotons);
         for(std::size_t slot = 0; slot < plan.totalPhotons; ++slot)
         {
-            const std::size_t entry = source::EntryFromPhotonSlot(
-                plan.entryOffsets.data(), entryCount, slot);
+            const std::size_t entry = source::EntryFromPhotonSlot(plan.entryOffsets.data(), entryCount, slot);
             const std::size_t cellIndex = plan.entryCell[entry];
-            const std::uint64_t rngKey = source::MakeSourceRngKey(
-                owner_.particleRngSeed_,
-                owner_.creationRank_,
-                plan.rngStreamBase + slot);
+            const std::uint64_t rngKey = source::PhotonRngKey(plan.entryRngKey[entry], slot - plan.entryOffsets[entry]);
             source::EmittedScalars scalars;
             PointT location{};
             PointT velocity{};
@@ -199,8 +182,7 @@ public:
             particle.rngKey = scalars.rngKey;
             particle.rngCounter = scalars.rngCounter;
             particle.cellIndex = scalars.cellIndex;
-            particle.cellID = radiation_imc_detail::cellID(
-                owner_.cells_[cellIndex]);
+            particle.cellID = radiation_imc_detail::cellID(owner_.cells_[cellIndex]);
             particle.sourceCellID = particle.cellID;
             particle.id = std::numeric_limits<std::size_t>::max();
             particle.timeLeft = scalars.timeLeft;
@@ -243,8 +225,7 @@ public:
             for(std::size_t slot = plan.entryOffsets[entry]; slot < plan.entryOffsets[entry + 1]; ++slot)
             {
                 const MCParticle &particle = newParticles[firstSlot + slot];
-                source::AddPacketFourMomentum(particle.weight, particle.velocity,
-                    views.invClight2, energy, momentum);
+                source::AddPacketFourMomentum(particle.weight, particle.velocity, views.invClight2, energy, momentum);
             }
             entryFourMomentum[4 * entry] = energy;
             entryFourMomentum[4 * entry + 1] = momentum.x;
@@ -252,30 +233,24 @@ public:
             entryFourMomentum[4 * entry + 3] = momentum.z;
         }
         this->debitPlanEmission(plan, entryFourMomentum);
-        owner_.sourceRngStreamCounter_ =
-            plan.rngStreamBase + plan.totalPhotons;
+        owner_.sourceRngStreamCounter_ = plan.rngStreamBase + plan.totalPhotons;
     }
 
-#ifdef STORM_WITH_GPU
-    void emitPlanToDevice(
-        gpu::DeviceSourceContext &context,
-        source::Plan &plan)
+    void emitPlanToDevice(wave::WaveSourceContext &context, source::Plan &plan)
     {
+        this->assignPlanRngKeys(plan);
         context.plan = &plan;
         context.particleRngSeed = owner_.particleRngSeed_;
-        this->cacheCreationRank();
-        context.creationRank = owner_.creationRank_;
+        context.creationRank = owner_.CreationRank();
         const source::SampleViews<PointT> views = this->hostSampleViews();
         context.sampleFrequency = views.sampleFrequency;
         context.applyLabFrame = views.applyLabFrame;
         context.speedOfLight = views.speedOfLight;
         context.invClight2 = views.invClight2;
-        gpu::EmitSourcesOnDevice(context);
+        wave::EmitWaveSources(context);
         this->debitPlanEmission(plan, context.emittedFourMomentum);
-        owner_.sourceRngStreamCounter_ =
-            plan.rngStreamBase + plan.totalPhotons;
+        owner_.sourceRngStreamCounter_ = plan.rngStreamBase + plan.totalPhotons;
     }
-#endif
 
     typename Owner::MCParticle
     generateSingleParticle(std::size_t cellIndex, const CellT &cell)
@@ -307,7 +282,8 @@ public:
             std::vector<MCParticle> comptonParticles;
             source::Plan &plan = owner_.lastSourcePlan_;
             plan.reset(owner_.sourceRngStreamCounter_);
-            owner_.buildComptonSourcePlan(plan);
+            plan.emissionCall = owner_.sourceEmissionCall_++;
+            owner_.comptonProcess_->buildComptonSourcePlan(plan);
             if(materializeHost)
             {
                 this->emitPlanToHost(plan, comptonParticles, fullDt);
@@ -321,8 +297,7 @@ public:
         std::vector<std::size_t> externalSourceIndices;
         if(owner_.postProcessExternalSourceMode_)
         {
-            if(owner_.postProcessExternalSourceLocalCellIndices_.size() !=
-                owner_.postProcessExternalSources_.size())
+            if(owner_.postProcessExternalSourceLocalCellIndices_.size() != owner_.postProcessExternalSources_.size())
             {
                 throw StormError("External source-to-cell map has inconsistent size");
             }
@@ -345,14 +320,10 @@ public:
             }
             externalSourceIndices.resize(externalSourceOffsets.back());
             std::vector<std::size_t> cursor = externalSourceOffsets;
-            for(std::size_t sourceIndex = 0;
-                sourceIndex < owner_.postProcessExternalSources_.size();
-                ++sourceIndex)
+            for(std::size_t sourceIndex = 0; sourceIndex < owner_.postProcessExternalSources_.size(); ++sourceIndex)
             {
-                PostProcessExternalSource const &source =
-                    owner_.postProcessExternalSources_[sourceIndex];
-                std::size_t const cellIndex =
-                    owner_.postProcessExternalSourceLocalCellIndices_[sourceIndex];
+                PostProcessExternalSource const &source = owner_.postProcessExternalSources_[sourceIndex];
+                std::size_t const cellIndex = owner_.postProcessExternalSourceLocalCellIndices_[sourceIndex];
                 if(source.luminosity > 0.0 && cellIndex < Ncells)
                 {
                     externalSourceIndices[cursor[cellIndex]++] = sourceIndex;
@@ -494,8 +465,7 @@ public:
     #ifdef STORM_WITH_MPI
         MPI_Allreduce(MPI_IN_PLACE, &globalTotalEnergy, 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
         MPI_Allreduce(MPI_IN_PLACE, &globalTotalCells, 1, MPI_UNSIGNED_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
-        MPI_Allreduce(MPI_IN_PLACE, &globalSourceCells, 1,
-                        MPI_UNSIGNED_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+        MPI_Allreduce(MPI_IN_PLACE, &globalSourceCells, 1, MPI_UNSIGNED_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
     #endif
 
         // Most packets the weight bounds below may split one cell into: 1e7
@@ -515,8 +485,7 @@ public:
         {
             throw StormError("External source particle budget overflow");
         }
-        std::size_t totalParticles =
-            budgetCells * owner_.parameters_.newPhotonsPerCell * 10;
+        std::size_t totalParticles = budgetCells * owner_.parameters_.newPhotonsPerCell * 10;
         std::vector<std::size_t> nPhotonsVec(Ncells);
         for(std::size_t i = 0; i < Ncells; ++i)
         {
@@ -530,12 +499,7 @@ public:
             std::size_t const baseMax = (owner_.postProcessVolumeEmission_ && owner_.postProcessVolumeEmissionExactBase_)
                     ? std::max<std::size_t>(baseMin, owner_.parameters_.newPhotonsPerCell)
                     : owner_.parameters_.newPhotonsPerCell * 20;
-            nPhotonsVec[i] = source::PhotonCount(
-                energyToCreateVec[i],
-                globalTotalEnergy,
-                totalParticles,
-                baseMin,
-                baseMax);
+            nPhotonsVec[i] = source::PhotonCount(energyToCreateVec[i], globalTotalEnergy, totalParticles, baseMin, baseMax);
         }
 
         if(owner_.sourceEmissionControlEnabled_)
@@ -558,8 +522,7 @@ public:
             }
 
             std::size_t const basePhotons = owner_.parameters_.newPhotonsPerCell * owner_.sourceEmissionBaseMultiplier_;
-            std::size_t const maxPhotons = static_cast<std::size_t>(std::ceil(
-                static_cast<double>(std::max<std::size_t>(1, owner_.parameters_.newPhotonsPerCell))
+            std::size_t const maxPhotons = static_cast<std::size_t>(std::ceil(static_cast<double>(std::max<std::size_t>(1, owner_.parameters_.newPhotonsPerCell))
                 * owner_.adaptiveSourceMaxFactor_ * owner_.adaptiveSourceObserverBudgetMultiplier_));
             for(std::size_t i = 0; i < Ncells; ++i)
             {
@@ -573,20 +536,17 @@ public:
                 }
                 std::size_t cellId = radiation_imc_detail::cellID(owner_.cells_[i]);
                 auto const it = owner_.adaptiveSourceScores_.find(cellId);
-                bool const learned = owner_.adaptiveSourceScoresEnabled_ && it != owner_.adaptiveSourceScores_.end()
-                    && std::isfinite(it->second) && it->second > 0.0;
+                bool const learned = owner_.adaptiveSourceScoresEnabled_ and it != owner_.adaptiveSourceScores_.end() and std::isfinite(it->second) and it->second > 0.0;
 
                 std::size_t photons = owner_.sourceEmissionIncludeUniformBase_ ? basePhotons : 0;
-                if(owner_.sourceEmissionUseLearnedScores_ && learned)
+                if(owner_.sourceEmissionUseLearnedScores_ and learned)
                 {
                     std::size_t learnedPhotons = owner_.parameters_.newPhotonsPerCell * owner_.sourceEmissionLearnedBoostFactor_;
                     if(scoreSum > 0.0 && owner_.sourceEmissionLearnedExtraBudget_ > 0)
                     {
                         learnedPhotons += static_cast<std::size_t>(std::ceil(
                             owner_.adaptiveSourceStrength_ * static_cast<double>(owner_.sourceEmissionLearnedExtraBudget_)
-                            * std::pow(it->second,
-                                        owner_.adaptiveSourceScorePower_) /
-                                scoreSum));
+                            * std::pow(it->second, owner_.adaptiveSourceScorePower_) / scoreSum));
                     }
                     std::size_t const minLearned = static_cast<std::size_t>(std::ceil(
                         static_cast<double>(std::max<std::size_t>(1, owner_.parameters_.newPhotonsPerCell))
@@ -594,15 +554,11 @@ public:
                     learnedPhotons = std::max(learnedPhotons, minLearned);
                     if(owner_.adaptiveSourceLearnedMinPhotons_ > 0)
                     {
-                        learnedPhotons = std::max(
-                            learnedPhotons,
-                            owner_.adaptiveSourceLearnedMinPhotons_);
+                        learnedPhotons = std::max(learnedPhotons, owner_.adaptiveSourceLearnedMinPhotons_);
                     }
                     if(owner_.adaptiveSourceLearnedMaxPhotons_ > 0)
                     {
-                        learnedPhotons = std::min(
-                            learnedPhotons,
-                            owner_.adaptiveSourceLearnedMaxPhotons_);
+                        learnedPhotons = std::min(learnedPhotons, owner_.adaptiveSourceLearnedMaxPhotons_);
                     }
                     photons = std::max(photons, learnedPhotons);
                 }
@@ -694,27 +650,18 @@ public:
             std::sort(adaptiveScores.begin(), adaptiveScores.end());
             auto percentile = [&adaptiveScores](double quantile)
             {
-                double const position = quantile *
-                    static_cast<double>(adaptiveScores.size() - 1);
+                double const position = quantile * static_cast<double>(adaptiveScores.size() - 1);
                 std::size_t const lower = static_cast<std::size_t>(position);
-                std::size_t const upper = std::min(
-                    lower + 1, adaptiveScores.size() - 1);
+                std::size_t const upper = std::min(lower + 1, adaptiveScores.size() - 1);
                 double const fraction = position - static_cast<double>(lower);
-                return (1.0 - fraction) * adaptiveScores[lower] +
-                    fraction * adaptiveScores[upper];
+                return (1.0 - fraction) * adaptiveScores[lower] + fraction * adaptiveScores[upper];
             };
-            owner_.lastSourceAllocationSummary_.adaptiveScoreP05 =
-                percentile(0.05);
-            owner_.lastSourceAllocationSummary_.adaptiveScoreP50 =
-                percentile(0.50);
-            owner_.lastSourceAllocationSummary_.adaptiveScoreP95 =
-                percentile(0.95);
-            owner_.lastSourceAllocationSummary_.adaptiveScoreMax =
-                adaptiveScores.back();
-            owner_.lastSourceAllocationSummary_.adaptiveScoreSpanLow =
-                adaptiveScores.front();
-            owner_.lastSourceAllocationSummary_.adaptiveScoreSpanHigh =
-                adaptiveScores.back();
+            owner_.lastSourceAllocationSummary_.adaptiveScoreP05 = percentile(0.05);
+            owner_.lastSourceAllocationSummary_.adaptiveScoreP50 = percentile(0.50);
+            owner_.lastSourceAllocationSummary_.adaptiveScoreP95 = percentile(0.95);
+            owner_.lastSourceAllocationSummary_.adaptiveScoreMax = adaptiveScores.back();
+            owner_.lastSourceAllocationSummary_.adaptiveScoreSpanLow = adaptiveScores.front();
+            owner_.lastSourceAllocationSummary_.adaptiveScoreSpanHigh = adaptiveScores.back();
         }
         owner_.lastSourceAllocationSummary_.minPhotons = std::numeric_limits<std::size_t>::max();
         owner_.lastSourceAllocationSummary_.learnedMinPhotons = std::numeric_limits<std::size_t>::max();
@@ -743,10 +690,8 @@ public:
                 ++owner_.lastSourceAllocationSummary_.learnedCells;
                 owner_.lastSourceAllocationSummary_.learnedPhotons += photons;
                 owner_.lastSourceAllocationSummary_.adaptiveScoreSum += it->second;
-                owner_.lastSourceAllocationSummary_.learnedMinPhotons =
-                    std::min(owner_.lastSourceAllocationSummary_.learnedMinPhotons, photons);
-                owner_.lastSourceAllocationSummary_.learnedMaxPhotons =
-                    std::max(owner_.lastSourceAllocationSummary_.learnedMaxPhotons, photons);
+                owner_.lastSourceAllocationSummary_.learnedMinPhotons = std::min(owner_.lastSourceAllocationSummary_.learnedMinPhotons, photons);
+                owner_.lastSourceAllocationSummary_.learnedMaxPhotons = std::max(owner_.lastSourceAllocationSummary_.learnedMaxPhotons, photons);
                 if(photons >= 1000)
                 {
                     ++owner_.lastSourceAllocationSummary_.learnedPhotonsAtLeast1000;
@@ -783,6 +728,7 @@ public:
 
         source::Plan &plan = owner_.lastSourcePlan_;
         plan.reset(owner_.sourceRngStreamCounter_);
+        plan.emissionCall = owner_.sourceEmissionCall_++;
         for(std::size_t i = 0; i < Ncells; ++i)
         {
             // One entry per emitting cell with the comoving packet energy; the
@@ -796,6 +742,8 @@ public:
         }
 
         const bool useSharedThermalEmit =
+            !batching &&
+            !owner_.parameters_.postProcess.enabled &&
             !owner_.postProcessExternalSourceMode_ &&
             !owner_.adaptiveSourceCellGroupScoresEnabled_ &&
             (!owner_.parameters_.withMultigroupOpacity ||
@@ -828,7 +776,7 @@ public:
         std::vector<std::size_t> batchSizes;
         if(batching)
         {
-            this->cacheCreationRank();
+            (void) owner_.CreationRank();
             std::size_t localPlanned = 0;
             for(std::size_t i = 0; i < Ncells; ++i)
             {
@@ -1131,7 +1079,7 @@ public:
                             cell, owner_.energyBoundaries_)
                         : owner_.postProcessExternalSourceGroupSpectra_
                             ? cellFaceGroupLuminosity(i)
-                            : owner_.buildPostProcessExternalSourcePlanckPdf(cell);
+                            : owner_.observerProcess_->buildPostProcessExternalSourcePlanckPdf(cell);
                     groupPdfValid = buildGroupSamplingPdf(physicalPdf, it->second, samplingPdf);
                 }
             }
@@ -1178,7 +1126,7 @@ public:
             for(std::size_t j = 0; j < nPhotonsCell; ++j)
             {
                 MCParticle particle;
-                owner_.initializeParticleRNG(particle);
+                owner_.lifecycleProcess_->initializeParticleRNG(particle);
                 bool volumePacket = false;
                 // Face packets of faces with group spectra: the group chosen
                 // with the face, and the weight correction of that choice.
@@ -1200,10 +1148,10 @@ public:
                     // Split packets between the face sources and the volume
                     // term in proportion to their energy.
                     if(volumeEnergy > 0.0 &&
-                       (begin == end || owner_.randomUnitOpen(particle) * energyToCreate < volumeEnergy))
+                       (begin == end || owner_.lifecycleProcess_->randomUnitOpen(particle) * energyToCreate < volumeEnergy))
                     {
                         volumePacket = true;
-                        particle = owner_.generateSingleParticle(i, cell, cellDecomposition);
+                        particle = this->generateSingleParticle(i, cell, cellDecomposition);
                     }
                     else if(owner_.postProcessExternalSourceGroupSpectra_)
                     {
@@ -1220,7 +1168,7 @@ public:
                         {
                             throw StormError("External source cell has face packets but no group luminosity");
                         }
-                        double const groupTarget = owner_.randomUnitOpen(particle);
+                        double const groupTarget = owner_.lifecycleProcess_->randomUnitOpen(particle);
                         double groupCumulative = 0.0;
                         std::size_t group = NumGroups;
                         for(std::size_t g = 0; g < NumGroups; ++g)
@@ -1248,7 +1196,7 @@ public:
                         faceGroup = group;
                         faceGroupCorrection = groupPdfValid
                             ? (cellGroups[group] / cellTotal) / samplingPdf[group] : 1.0;
-                        double const faceTarget = owner_.randomUnitOpen(particle) * cellGroups[group];
+                        double const faceTarget = owner_.lifecycleProcess_->randomUnitOpen(particle) * cellGroups[group];
                         double cumulative = 0.0;
                         std::size_t selectedSource = std::numeric_limits<std::size_t>::max();
                         for(std::size_t offset = begin; offset < end; ++offset)
@@ -1270,7 +1218,7 @@ public:
                         {
                             throw StormError("External source cell has no face with luminosity in the sampled group");
                         }
-                        particle = owner_.generatePostProcessExternalSourceParticle(
+                        particle = owner_.observerProcess_->generatePostProcessExternalSourceParticle(
                             i, cell,
                             owner_.postProcessExternalSources_[selectedSource]);
                     }
@@ -1278,29 +1226,25 @@ public:
                     {
                     double const faceEnergy = energyToCreate - volumeEnergy;
                     double const totalLuminosity = faceEnergy / fullDt;
-                    double const target = owner_.randomUnitOpen(particle) * totalLuminosity;
+                    double const target = owner_.lifecycleProcess_->randomUnitOpen(particle) * totalLuminosity;
                     double cumulative = 0.0;
                     std::size_t selectedSource = externalSourceIndices[end - 1];
                     for(std::size_t offset = begin; offset < end; ++offset)
                     {
-                        std::size_t const sourceIndex =
-                            externalSourceIndices[offset];
-                        cumulative += owner_.postProcessExternalSources_[
-                            sourceIndex].luminosity;
+                        std::size_t const sourceIndex = externalSourceIndices[offset];
+                        cumulative += owner_.postProcessExternalSources_[sourceIndex].luminosity;
                         if(target <= cumulative)
                         {
                             selectedSource = sourceIndex;
                             break;
                         }
                     }
-                    particle = owner_.generatePostProcessExternalSourceParticle(
-                        i, cell,
-                        owner_.postProcessExternalSources_[selectedSource]);
+                    particle = owner_.observerProcess_->generatePostProcessExternalSourceParticle(i, cell, owner_.postProcessExternalSources_[selectedSource]);
                     }
                 }
                 else
                 {
-                    particle = owner_.generateSingleParticle(i, cell, cellDecomposition);
+                    particle = this->generateSingleParticle(i, cell, cellDecomposition);
                 }
                 // Volume packets sample the thermal emission spectrum of the
                 // cell (kappa_a B_nu), not the face Planck spectrum, through
@@ -1308,7 +1252,7 @@ public:
                 bool const faceSpectrum = owner_.postProcessExternalSourceMode_ && !volumePacket;
                 particle.cellID = radiation_imc_detail::cellID(cell);
                 particle.sourceCellID = particle.cellID;
-                particle.timeLeft = fullDt * owner_.randomUnitOpen(particle);
+                particle.timeLeft = fullDt * owner_.lifecycleProcess_->randomUnitOpen(particle);
 
                 double weightCorrection = 1.0;
                 bool usedGroupFrequencySampling = false;
@@ -1339,7 +1283,7 @@ public:
                         std::size_t selectedGroup = lastAllowed;
                         if(volumePdfValid)
                         {
-                            double const target = owner_.randomUnitOpen(particle);
+                            double const target = owner_.lifecycleProcess_->randomUnitOpen(particle);
                             double cumulative = 0.0;
                             std::size_t lastSampled = NumGroups;
                             selectedGroup = NumGroups;
@@ -1376,7 +1320,7 @@ public:
                         }
                         else
                         {
-                            double const target = owner_.randomUnitOpen(particle) * allowedTotal;
+                            double const target = owner_.lifecycleProcess_->randomUnitOpen(particle) * allowedTotal;
                             double cumulative = 0.0;
                             for(std::size_t g = 0; g < NumGroups; ++g)
                             {
@@ -1393,7 +1337,7 @@ public:
                             }
                         }
                         double const freqCo = owner_.opacity_->SampleThermalEnergyInGroup(
-                            cell, selectedGroup, owner_.randomUnitOpen(particle),
+                            cell, selectedGroup, owner_.lifecycleProcess_->randomUnitOpen(particle),
                             owner_.energyBoundaries_);
                         if((owner_.parameters_.withHydro && !owner_.parameters_.MMC &&
                             !owner_.parameters_.staticScatterers) ||
@@ -1420,9 +1364,9 @@ public:
                     double const left = owner_.energyBoundaries_[faceGroup];
                     double const right = owner_.energyBoundaries_[faceGroup + 1];
                     double freqCo = (left > 0.0 && right > left)
-                        ? left * std::pow(right / left, owner_.randomUnitOpen(particle))
+                        ? left * std::pow(right / left, owner_.lifecycleProcess_->randomUnitOpen(particle))
                         : 0.5 * (left + right);
-                    owner_.clampFrequencyToBounds(freqCo);
+                    owner_.lifecycleProcess_->clampFrequencyToBounds(freqCo);
                     weightCorrection = faceGroupCorrection;
                     if(groupPdfValid)
                     {
@@ -1455,7 +1399,7 @@ public:
                 }
                 else if(groupPdfValid && !volumePacket)
                 {
-                    double rndGroup = owner_.randomUnitOpen(particle);
+                    double rndGroup = owner_.lifecycleProcess_->randomUnitOpen(particle);
                     double cumul = 0.0;
                     std::size_t selectedGroup = NumGroups - 1;
                     for(std::size_t g = 0; g < NumGroups; ++g)
@@ -1498,13 +1442,10 @@ public:
                             ++owner_.lastGroupSamplingDiagnostics_.weightCorrectionCount;
                             ++owner_.lastGroupSamplingDiagnostics_.totalSampled;
                             owner_.lastGroupSamplingDiagnostics_.sampledEnergy += energyPerPhoton;
-                            double rndFreq = owner_.randomUnitOpen(particle);
+                            double rndFreq = owner_.lifecycleProcess_->randomUnitOpen(particle);
                             freqCo = faceSpectrum
-                                ? owner_.samplePostProcessExternalSourcePlanckFrequencyInGroup(
-                                    cell, selectedGroup)
-                                : owner_.opacity_->SampleThermalEnergyInGroup(
-                                    cell, selectedGroup, rndFreq,
-                                    owner_.energyBoundaries_);
+                                ? owner_.observerProcess_->samplePostProcessExternalSourcePlanckFrequencyInGroup(cell, selectedGroup)
+                                : owner_.opacity_->SampleThermalEnergyInGroup(cell, selectedGroup, rndFreq, owner_.energyBoundaries_);
                             usedGroupFrequencySampling = true;
                             learnedGroup = true;
                         }
@@ -1523,8 +1464,7 @@ public:
                           !owner_.parameters_.staticScatterers) ||
                         (owner_.parameters_.postProcess.enabled && owner_.parameters_.postProcess.useCellVelocities)))
                     {
-                        double D = radiation_imc_detail::computeDopplerShift<PointT>(
-                            particle, cell, owner_.lightSpeed());
+                        double D = radiation_imc_detail::computeDopplerShift<PointT>(particle, cell, owner_.lightSpeed());
                         particle.frequency = freqCo / D;
                         particle.weight = energyToCreate / (nPhotonsCell * D) * weightCorrection;
                     }
@@ -1540,15 +1480,13 @@ public:
                       !owner_.parameters_.staticScatterers) ||
                     (owner_.parameters_.postProcess.enabled && owner_.parameters_.postProcess.useCellVelocities)))
                 {
-                    double D = radiation_imc_detail::computeDopplerShift<PointT>(
-                        particle, cell, owner_.lightSpeed());
+                    double D = radiation_imc_detail::computeDopplerShift<PointT>(particle, cell, owner_.lightSpeed());
                     if(owner_.parameters_.withMultigroupOpacity)
                     {
-                        double rnd = owner_.randomUnitOpen(particle);
-                        double freqCo = faceSpectrum
-                            ? owner_.samplePostProcessExternalSourcePlanckFrequency(cell)
-                            : owner_.opacity_->GetThermalEnergy(
-                                cell, rnd, owner_.energyBoundaries_);
+                        double rnd = owner_.lifecycleProcess_->randomUnitOpen(particle);
+                        double freqCo = faceSpectrum?
+                                        owner_.observerProcess_->samplePostProcessExternalSourcePlanckFrequency(cell)
+                                        : owner_.opacity_->GetThermalEnergy(cell, rnd, owner_.energyBoundaries_);
                         particle.frequency = freqCo / D;
                     }
                     particle.weight = energyToCreate / (nPhotonsCell * D);
@@ -1558,14 +1496,12 @@ public:
                     if(owner_.parameters_.withMultigroupOpacity)
                     {
                         particle.frequency = faceSpectrum
-                            ? owner_.samplePostProcessExternalSourcePlanckFrequency(cell)
-                            : owner_.opacity_->GetThermalEnergy(
-                                cell, owner_.randomUnitOpen(particle),
-                                owner_.energyBoundaries_);
+                            ? owner_.observerProcess_->samplePostProcessExternalSourcePlanckFrequency(cell)
+                            : owner_.opacity_->GetThermalEnergy(cell, owner_.lifecycleProcess_->randomUnitOpen(particle), owner_.energyBoundaries_);
                     }
                     particle.weight = energyPerPhoton;
                 }
-                owner_.setInitialWeightFromWeight(particle);
+                owner_.lifecycleProcess_->setInitialWeightFromWeight(particle);
                 particle.birthGroup = provenance::kUnknownGroup;
                 particle.provenance0 = 0;
                 particle.provenance1 = 0;
@@ -1605,10 +1541,11 @@ public:
         return newParticles;
     }
 
+    /// `decomposition` may be null, in which case the sampler rebuilds it internally.
     typename Owner::MCParticle generateSingleParticle(std::size_t cellIndex, const CellT &cell, const PositionDecomposition *decomposition)
     {
         MCParticle particle;
-        owner_.initializeParticleRNG(particle);
+        owner_.lifecycleProcess_->initializeParticleRNG(particle);
         particle.id = std::numeric_limits<std::size_t>::max();
         particle.cellIndex = cellIndex;
         particle.cellID = radiation_imc_detail::cellID(cell);
@@ -1651,7 +1588,7 @@ public:
             particle.location = particle.location + 1e-8 * (meshPoint - particle.location);
         }
 
-        particle.velocity = owner_.sampleRandomVelocity(cell, particle);
+        particle.velocity = owner_.lifecycleProcess_->sampleRandomVelocity(cell, particle);
 
     #ifdef MONTECARLO_POLARIZATION
         if(owner_.polarizationEnabled())
@@ -1709,7 +1646,7 @@ public:
 
         for(std::size_t i = 0; i < Ncells; ++i)
         {
-            const double totalErad = owner_.totalRadiationEnergy(i);
+            const double totalErad = owner_.lifecycleProcess_->totalRadiationEnergy(i);
             if(totalErad <= 0.0)
             {
                 continue;
@@ -1724,7 +1661,7 @@ public:
                 {
                     for(std::size_t g = 1; g <= Ngroups; ++g)
                     {
-                        double const groupEnergy = std::max(0.0, owner_.traits_.groupEnergyPerMass(owner_.cells_[i], g - 1) * owner_.density(i) * owner_.componentGrid().GetVolume(i));
+                        double const groupEnergy = std::max(0.0, owner_.traits_.groupEnergyPerMass(owner_.cells_[i], g - 1) * owner_.lifecycleProcess_->density(i) * owner_.componentGrid().GetVolume(i));
                         cumulativePlanck[g] = cumulativePlanck[g - 1] + groupEnergy;
                     }
                 }
@@ -1746,11 +1683,11 @@ public:
             const double weightPerPhoton = totalErad / static_cast<double>(particlesPerCell);
             for(std::size_t j = 0; j < particlesPerCell; ++j)
             {
-                MCParticle particle = owner_.generateSingleParticle(i, owner_.cells_[i]);
+                MCParticle particle = this->generateSingleParticle(i, owner_.cells_[i]);
                 double comovingFrequency = 0.0;
                 if(owner_.parameters_.withMultigroupOpacity and not cumulativePlanck.empty())
                 {
-                    double rnd = owner_.randomUnitOpen(particle);
+                    double rnd = owner_.lifecycleProcess_->randomUnitOpen(particle);
                     double const total = cumulativePlanck.back();
                     if(owner_.parameters_.withCompton)
                     {
@@ -1767,7 +1704,7 @@ public:
                 }
                 if(owner_.parameters_.withCompton)
                 {
-                    owner_.setPacketFromComovingState(particle, owner_.cells_[i], comovingFrequency, weightPerPhoton);
+                    owner_.comptonProcess_->setPacketFromComovingState(particle, owner_.cells_[i], comovingFrequency, weightPerPhoton);
                 }
                 else
                 {
@@ -1775,10 +1712,10 @@ public:
                     if(owner_.parameters_.withMultigroupOpacity and not cumulativePlanck.empty())
                     {
                         particle.frequency = comovingFrequency;
-                        owner_.clampFrequencyToBounds(particle.frequency);
+                        owner_.lifecycleProcess_->clampFrequencyToBounds(particle.frequency);
                     }
                 }
-                owner_.setInitialWeightFromWeight(particle);
+                owner_.lifecycleProcess_->setInitialWeightFromWeight(particle);
                 result.push_back(particle);
             }
         }
@@ -1796,7 +1733,7 @@ public:
         std::size_t const Ncells = owner_.componentGrid().GetPointNo();
         owner_.factorFleck_.assign(Ncells, 1.0);
         owner_.planckOpacities_.assign(Ncells, 0.0);
-        owner_.precomputeComptonData(fullDt);
+        owner_.comptonProcess_->precomputeComptonData(fullDt);
         owner_.comptonDataReusableInPreStep_ = true;
 
         std::vector<std::vector<std::size_t>> bins(Ncells * NumGroups);
@@ -1808,7 +1745,7 @@ public:
                 continue;
             }
             double frequency = particle.frequency;
-            owner_.clampFrequencyToBounds(frequency);
+            owner_.lifecycleProcess_->clampFrequencyToBounds(frequency);
             std::size_t const group = owner_.opacity_->findGroup(frequency, owner_.energyBoundaries_);
             if(group >= NumGroups or owner_.comptonData_[particle.cellIndex].riskTargetPackets[group] == 0)
             {
@@ -1878,11 +1815,9 @@ public:
                     }
                     std::size_t const particleIndex = bin[index];
                     std::size_t const pieces = copies + 1;
-                    double const splitWeight =
-                        particles[particleIndex].weight /
-                        static_cast<double>(pieces);
+                    double const splitWeight = particles[particleIndex].weight / static_cast<double>(pieces);
                     particles[particleIndex].weight = splitWeight;
-                    owner_.setInitialWeightFromWeight(particles[particleIndex]);
+                    owner_.lifecycleProcess_->setInitialWeightFromWeight(particles[particleIndex]);
                     for(std::size_t copy = 0; copy < copies; ++copy)
                     {
                         MCParticle duplicate = particles[particleIndex];
@@ -1891,8 +1826,8 @@ public:
                         duplicate.steps = 0;
                         // A copy keeps the parent's RNG key and counter and would
                         // replay its history; give it a fresh, never reused stream.
-                        owner_.initializeParticleRNG(duplicate);
-                        owner_.setInitialWeightFromWeight(duplicate);
+                        owner_.lifecycleProcess_->initializeParticleRNG(duplicate);
+                        owner_.lifecycleProcess_->setInitialWeightFromWeight(duplicate);
                         particles.push_back(duplicate);
                     }
                 }
@@ -1908,13 +1843,13 @@ public:
         {
             for(MCParticle &particle : particles)
             {
-                if(!particle.radiationState.isResident())
+                if(not particle.radiationState.isResident())
                 {
                     owner_.normalizeParticleSpeed(particle);
                 }
             }
         }
-        owner_.splitComptonRiskyParticles(particles, fullDt);
+        this->splitComptonRiskyParticles(particles, fullDt);
         if(owner_.parameters_.withCompton and owner_.parameters_.withMultigroupOpacity)
         {
             // Thinned mode: census moments and reservoir plan, after splitting.

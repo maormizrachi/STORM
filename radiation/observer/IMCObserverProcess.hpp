@@ -239,9 +239,9 @@ public:
         tangent1 = tangent1 / tangentMagnitude;
         PointT tangent2 = CrossProduct(normal, tangent1);
         tangent2 = tangent2 / std::max(fastabs(tangent2), std::numeric_limits<double>::min());
-        double const mu = std::sqrt(owner_.randomUnitOpen(particle));
+        double const mu = std::sqrt(owner_.lifecycleProcess_->randomUnitOpen(particle));
         double const sinTheta = std::sqrt(std::max(0.0, 1.0 - mu * mu));
-        double const phi = 2.0 * 3.14159265358979323846 * owner_.randomUnitOpen(particle);
+        double const phi = 2.0 * 3.14159265358979323846 * owner_.lifecycleProcess_->randomUnitOpen(particle);
         return mu * normal + sinTheta * (std::cos(phi) * tangent1 + std::sin(phi) * tangent2);
     }
 
@@ -308,7 +308,7 @@ public:
         {
             return 0.5 * (left + right);
         }
-        double const target = owner_.randomUnitOpen() * groupMass;
+        double const target = owner_.lifecycleProcess_->randomUnitOpen() * groupMass;
         double lo = left;
         double hi = right;
         for(int iteration = 0; iteration < 56; ++iteration)
@@ -325,14 +325,14 @@ public:
             }
         }
         double frequency = 0.5 * (lo + hi);
-        owner_.clampFrequencyToBounds(frequency);
+        owner_.lifecycleProcess_->clampFrequencyToBounds(frequency);
         return frequency;
     }
 
     double samplePostProcessExternalSourcePlanckFrequency(const CellT &cell)
     {
-        GroupArray const pdf = owner_.buildPostProcessExternalSourcePlanckPdf(cell);
-        double const target = owner_.randomUnitOpen();
+        GroupArray const pdf = this->buildPostProcessExternalSourcePlanckPdf(cell);
+        double const target = owner_.lifecycleProcess_->randomUnitOpen();
         double cumulative = 0.0;
         std::size_t selectedGroup = NumGroups - 1;
         for(std::size_t group = 0; group < NumGroups; ++group)
@@ -344,17 +344,17 @@ public:
                 break;
             }
         }
-        return owner_.samplePostProcessExternalSourcePlanckFrequencyInGroup(cell, selectedGroup);
+        return this->samplePostProcessExternalSourcePlanckFrequencyInGroup(cell, selectedGroup);
     }
 
     typename Owner::MCParticle generatePostProcessExternalSourceParticle(std::size_t cellIndex, const CellT &cell, const PostProcessExternalSource &source)
     {
         MCParticle particle;
-        owner_.initializeParticleRNG(particle);
+        owner_.lifecycleProcess_->initializeParticleRNG(particle);
         particle.id = std::numeric_limits<std::size_t>::max();
         particle.cellIndex = cellIndex;
         particle.velocity = owner_.lightSpeed() *
-            owner_.samplePostProcessExternalSourceDirection(
+            this->samplePostProcessExternalSourceDirection(
                 source.outwardNormal, particle);
         static constexpr double nudge = 1.0e-8;
         particle.location = (1.0 - nudge) * source.location + nudge * owner_.componentGrid().GetMeshPoint(cellIndex);
@@ -421,10 +421,10 @@ public:
         // taken from particle would be rolled back and reused by the next step
         // (its scattering depth would equal -ln(mu^2) of this direction).
         materialParticle.velocity = owner_.lightSpeed() *
-            owner_.samplePostProcessExternalSourceDirection(normal, materialParticle);
+            this->samplePostProcessExternalSourceDirection(normal, materialParticle);
         if(owner_.parameters_.withMultigroupOpacity)
         {
-            materialParticle.frequency = owner_.samplePostProcessExternalSourcePlanckFrequency(owner_.cells_[cellIndex]);
+            materialParticle.frequency = this->samplePostProcessExternalSourcePlanckFrequency(owner_.cells_[cellIndex]);
         }
     #ifdef MONTECARLO_POLARIZATION
         if(owner_.polarizationEnabled())
@@ -443,7 +443,7 @@ public:
                 radiation_imc_detail::lorentzTransformToLab<PointT>(
                     materialParticle, owner_.cells_[cellIndex],
                     owner_.lightSpeed());
-                owner_.clampFrequencyToBounds(materialParticle.frequency);
+                owner_.lifecycleProcess_->clampFrequencyToBounds(materialParticle.frequency);
             }
         }
         static constexpr double nudge = 1.0e-8;

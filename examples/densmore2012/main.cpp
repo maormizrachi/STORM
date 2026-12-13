@@ -24,6 +24,7 @@
  *   MPI parallel: mpirun -np N ./densmore2012 [--ddmc] [Nx] [new_per_cell] [boundary_per_cell] [comb|none] [iterations] [dt_scale] [opacity_scale] [materialize_each_step]
  */
 
+#include "VOLT/Host.hpp"
 #include <iostream>
 #include <fstream>
 #include <iomanip>
@@ -283,11 +284,6 @@ int main(int argc, char *argv[])
         }
 
         STORM::MonteCarloConfig transportConfig;
-#ifdef STORM_WITH_GPU
-        transportConfig.gpuOverlapCommunication =
-            std::getenv("STORM_DENSMORE_OVERLAP") != nullptr &&
-            std::getenv("STORM_DENSMORE_NO_OVERLAP") == nullptr;
-#endif
 #ifdef STORM_WITH_MPI
         STORM::MonteCarloManager<Vector3D, Grid, IMC> manager = STORM::CreateMonteCarloManager<Vector3D, Grid>(
             grid, physics, popControl, boundary,
@@ -445,12 +441,8 @@ int main(int argc, char *argv[])
     }
 #ifdef STORM_WITH_MPI
     RMAFactory::Finalize(RDMA_Type::AUTO_RDMA);
-#ifdef STORM_WITH_GPU
-    STORM::gpu::KokkosRuntime::Finalize();
-#endif
+    VOLT::Finalize(); // the device before MPI (needed with HIP and OFI)
     MPI_Finalize();
-#elif defined(STORM_WITH_GPU)
-    STORM::gpu::KokkosRuntime::Finalize();
 #endif
     return 0;
 }

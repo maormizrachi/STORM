@@ -5,7 +5,6 @@
 #include <limits>
 
 #include "../imc/IMCComponentBase.hpp"
-#include "../../gpu/ProfileRegion.hpp"
 
 namespace STORM::radiation_imc_detail {
 
@@ -290,27 +289,20 @@ public:
 
     void initializeParticleRNG(MCParticle &particle)
     {
-        // Queried once: this runs per emitted particle, and the rank cannot change.
-        if(!owner_.creationRankCached_)
-        {
-    #ifdef STORM_WITH_MPI
-            int rank = 0;
-            MPI_Comm_rank(MPI_COMM_WORLD, &rank);
-            owner_.creationRank_ = static_cast<std::uint64_t>(rank);
-    #else
-            owner_.creationRank_ = 0;
-    #endif
-            owner_.creationRankCached_ = true;
-        }
-        particle.rngKey = CounterRNG::makeKey(
-            owner_.particleRngSeed_, owner_.creationRank_, owner_.sourceRngStreamCounter_++);
+        this->initializeParticleRNG(particle, owner_.CreationRank(), owner_.sourceRngStreamCounter_++);
+    }
+
+    //! \brief The particle's random stream: source stream `stream` of rank `creationRank`
+    void initializeParticleRNG(MCParticle &particle, std::uint64_t creationRank, std::uint64_t stream) const
+    {
+        particle.rngKey = CounterRNG::makeKey(owner_.particleRngSeed_, creationRank, stream);
         particle.rngCounter = 0;
     }
 
     PointT sampleRandomVelocity(const CellT &cell, MCParticle &particle)
     {
-        const double random1 = owner_.randomUnitOpen(particle);
-        const double random2 = owner_.randomUnitOpen(particle);
+        const double random1 = this->randomUnitOpen(particle);
+        const double random2 = this->randomUnitOpen(particle);
         PointT velocity = owner_.opacity_->getRandomVelocity(cell, random1, random2);
         if(owner_.lightSpeed() == units::clight)
         {
@@ -326,8 +318,8 @@ public:
 
     PointT sampleScatterVelocity(const CellT &cell, MCParticle &particle)
     {
-        const double random1 = owner_.randomUnitOpen(particle);
-        const double random2 = owner_.randomUnitOpen(particle);
+        const double random1 = this->randomUnitOpen(particle);
+        const double random2 = this->randomUnitOpen(particle);
         PointT velocity = owner_.opacity_->getNewScatterVelocity(
             cell, particle.velocity, particle.frequency, random1, random2);
         if(owner_.lightSpeed() == units::clight)
@@ -345,7 +337,7 @@ public:
 
     void resetTransportTallies(std::size_t cellCount)
     {
-        owner_.deviceExecutor_->InvalidateHostTransportViews();
+        owner_.waveTransport_->InvalidateHostTransportViews();
         owner_.pendingMaterialEnergy_.assign(cellCount, 0.0);
         owner_.pendingMomentum_.assign(cellCount, PointT{});
         owner_.transportCellVelocities_.assign(cellCount, PointT{});
@@ -580,7 +572,7 @@ public:
             {
                 eo.addEntry("Mass", owner_.extensives_[cellIndex].mass);
             }
-            eo.addEntry("Density", owner_.density(cellIndex));
+            eo.addEntry("Density", this->density(cellIndex));
             eo.addEntry("Temperature", owner_.cells_[cellIndex].temperature);
             throw eo;
     }
@@ -592,7 +584,7 @@ public:
             {
                 return;
             }
-            owner_.tallyMaterialEnergy(cellIndex, energy);
+            this->tallyMaterialEnergy(cellIndex, energy);
     }
 
     void synchronizeMaterialCell(std::size_t cellIndex)
@@ -600,7 +592,7 @@ public:
 
             CellT &cell = owner_.cells_[cellIndex];
             const double volume = owner_.componentGrid().GetVolume(cellIndex);
-            const double specificEnergy = owner_.specificInternalEnergy(cellIndex);
+            const double specificEnergy = this->specificInternalEnergy(cellIndex);
 
             if constexpr(radiation_imc_detail::has_member_internal_energy_specific<CellT>::value)
             {
@@ -613,10 +605,10 @@ public:
 
             const auto &tracers = owner_.traits_.tracers(cell);
             const auto &tracerNames = owner_.traits_.tracerNames(cell);
-            cell.temperature = owner_.eos_->de2T(owner_.density(cellIndex), specificEnergy, tracers, tracerNames);
+            cell.temperature = owner_.eos_->de2T(this->density(cellIndex), specificEnergy, tracers, tracerNames);
             if constexpr(radiation_imc_detail::has_member_pressure<CellT>::value)
             {
-                cell.pressure = owner_.eos_->de2p(owner_.density(cellIndex), specificEnergy, tracers, tracerNames);
+                cell.pressure = owner_.eos_->de2p(this->density(cellIndex), specificEnergy, tracers, tracerNames);
             }
             if constexpr(radiation_imc_detail::has_member_velocity<CellT>::value && radiation_imc_detail::has_member_momentum<ExtensivesT>::value)
             {
@@ -648,8 +640,9 @@ public:
     void setAdaptiveSourceCellScores(
         std::unordered_map<std::size_t, double> scores, double strength, double maxFactor,
         double learnedReserveFrac, double learnedMinFactor,
-        double observerBudgetMultiplier, std::size_t learnedMinPhotons,
-        std::size_t learnedMaxPhotons, double scorePower, double globalScoreSum)
+        double observerBudgetMultiplier, std::size_t learnedMinPhotons = 0,
+        std::size_t learnedMaxPhotons = 0, double scorePower = 1.0,
+        double globalScoreSum = std::numeric_limits<double>::quiet_NaN())
     {
 
             owner_.adaptiveSourceScores_ = std::move(scores);
@@ -686,413 +679,408 @@ public:
             owner_.adaptiveSourceScorePower_ = 1.0;
     }
 
-    void setAdaptiveSourceCellGroupScores(
-        std::unordered_map<std::size_t, GroupArray> scores, double strength, double pdfFloor, double maxBias, double maxWeightCorrection)
+    void setAdaptiveSourceCellGroupScores(std::unordered_map<std::size_t, GroupArray> scores, double strength, double pdfFloor, double maxBias, double maxWeightCorrection)
     {
-
-            owner_.adaptiveSourceCellGroupScores_ = std::move(scores);
-            owner_.adaptiveGroupStrength_ = std::clamp(strength, 0.0, 1.0);
-            owner_.adaptiveGroupPdfFloor_ = std::clamp(pdfFloor, 0.0, 1.0);
-            owner_.adaptiveGroupMaxBias_ = std::max(1.0, maxBias);
-            owner_.adaptiveGroupMaxWeightCorrection_ = std::max(1.0, maxWeightCorrection);
-            owner_.adaptiveSourceCellGroupScoresEnabled_ = !owner_.adaptiveSourceCellGroupScores_.empty() && owner_.adaptiveGroupStrength_ > 0.0;
+        owner_.adaptiveSourceCellGroupScores_ = std::move(scores);
+        owner_.adaptiveGroupStrength_ = std::clamp(strength, 0.0, 1.0);
+        owner_.adaptiveGroupPdfFloor_ = std::clamp(pdfFloor, 0.0, 1.0);
+        owner_.adaptiveGroupMaxBias_ = std::max(1.0, maxBias);
+        owner_.adaptiveGroupMaxWeightCorrection_ = std::max(1.0, maxWeightCorrection);
+        owner_.adaptiveSourceCellGroupScoresEnabled_ = !owner_.adaptiveSourceCellGroupScores_.empty() && owner_.adaptiveGroupStrength_ > 0.0;
     }
 
     void clearAdaptiveSourceCellGroupScores()
     {
-
-            owner_.adaptiveSourceCellGroupScores_.clear();
-            owner_.adaptiveSourceCellGroupScoresEnabled_ = false;
-            owner_.adaptiveGroupStrength_ = 0.0;
-            owner_.adaptiveGroupPdfFloor_ = 0.0;
-            owner_.adaptiveGroupMaxBias_ = 1.0;
-            owner_.adaptiveGroupMaxWeightCorrection_ = 1.0;
+        owner_.adaptiveSourceCellGroupScores_.clear();
+        owner_.adaptiveSourceCellGroupScoresEnabled_ = false;
+        owner_.adaptiveGroupStrength_ = 0.0;
+        owner_.adaptiveGroupPdfFloor_ = 0.0;
+        owner_.adaptiveGroupMaxBias_ = 1.0;
+        owner_.adaptiveGroupMaxWeightCorrection_ = 1.0;
     }
 
-    void setSourceEmissionControl(
-        bool useLearnedScores, bool includeUniformBase, std::size_t baseMultiplier, std::size_t learnedBoostFactor, std::size_t learnedExtraBudget)
+    void setSourceEmissionControl(bool useLearnedScores, bool includeUniformBase, std::size_t baseMultiplier, std::size_t learnedBoostFactor = 20, std::size_t learnedExtraBudget = 0)
     {
-
-            owner_.sourceEmissionControlEnabled_ = true;
-            owner_.sourceEmissionUseLearnedScores_ = useLearnedScores;
-            owner_.sourceEmissionIncludeUniformBase_ = includeUniformBase;
-            owner_.sourceEmissionBaseMultiplier_ = std::max<std::size_t>(1, baseMultiplier);
-            owner_.sourceEmissionLearnedBoostFactor_ = std::max<std::size_t>(1, learnedBoostFactor);
-            owner_.sourceEmissionLearnedExtraBudget_ = learnedExtraBudget;
+        owner_.sourceEmissionControlEnabled_ = true;
+        owner_.sourceEmissionUseLearnedScores_ = useLearnedScores;
+        owner_.sourceEmissionIncludeUniformBase_ = includeUniformBase;
+        owner_.sourceEmissionBaseMultiplier_ = std::max<std::size_t>(1, baseMultiplier);
+        owner_.sourceEmissionLearnedBoostFactor_ = std::max<std::size_t>(1, learnedBoostFactor);
+        owner_.sourceEmissionLearnedExtraBudget_ = learnedExtraBudget;
     }
 
     void clearSourceEmissionControl()
     {
-
-            owner_.sourceEmissionControlEnabled_ = false;
-            owner_.sourceEmissionUseLearnedScores_ = false;
-            owner_.sourceEmissionIncludeUniformBase_ = true;
-            owner_.sourceEmissionBaseMultiplier_ = 1;
-            owner_.sourceEmissionLearnedBoostFactor_ = 20;
-            owner_.sourceEmissionLearnedExtraBudget_ = 0;
+        owner_.sourceEmissionControlEnabled_ = false;
+        owner_.sourceEmissionUseLearnedScores_ = false;
+        owner_.sourceEmissionIncludeUniformBase_ = true;
+        owner_.sourceEmissionBaseMultiplier_ = 1;
+        owner_.sourceEmissionLearnedBoostFactor_ = 20;
+        owner_.sourceEmissionLearnedExtraBudget_ = 0;
     }
 
     double preparePreStepTables(double fullDt)
     {
+        if(!std::isfinite(fullDt) || fullDt <= 0.0)
+        {
+            StormError eo("RadiationIMC::preStep requires a finite, positive timestep");
+            eo.addEntry("Full dt", fullDt);
+            throw eo;
+        }
+        const std::size_t Ncells = owner_.componentGrid().GetPointNo();
+        this->resetTransportTallies(Ncells);
+        double const fleckDt = owner_.parameters_.postProcess.enabled
+            ? owner_.parameters_.postProcess.sourceDt : fullDt;
+        double const sourceDt = owner_.parameters_.postProcess.enabled
+            ? owner_.parameters_.postProcess.sourceDt : fullDt;
+        bool const reuseComptonPrecompute =
+            !owner_.parameters_.postProcess.enabled &&
+            owner_.parameters_.withCompton &&
+            owner_.parameters_.withMultigroupOpacity &&
+            owner_.comptonDataReusableInPreStep_ &&
+            owner_.comptonData_.size() == Ncells &&
+            owner_.factorFleck_.size() == Ncells &&
+            owner_.planckOpacities_.size() == Ncells &&
+            owner_.comptonRiskPrecomputeDt_ == sourceDt;
+        if(!reuseComptonPrecompute)
+        {
+            owner_.planckOpacities_.assign(Ncells, 0.0);
+            owner_.factorFleck_.assign(Ncells, 1.0);
+        }
+        owner_.scatteringOpacities_.assign(Ncells, 0.0);
+        owner_.Erad_time_avg_.assign(Ncells, 0.0);
+        if((owner_.parameters_.withEgTimeAvg ||
+            owner_.parameters_.withCompton) &&
+            owner_.parameters_.withMultigroupOpacity)
+        {
+            GroupArray zeros{};
+            owner_.Eg_time_avg_.assign(Ncells, zeros);
+        }
 
-            if(!std::isfinite(fullDt) || fullDt <= 0.0)
+        for(std::size_t i = 0; i < Ncells; ++i)
+        {
+            CellT &cell = owner_.cells_[i];
+
+            double const volume = owner_.componentGrid().GetVolume(i);
+            if(!std::isfinite(volume) || volume <= 0.0)
             {
-                StormError eo("RadiationIMC::preStep requires a finite, positive timestep");
-                eo.addEntry("Full dt", fullDt);
+                StormError eo("RadiationIMC::preStep requires finite, positive cell volumes");
+                eo.addEntry("Cell index", i);
+                eo.addEntry("Volume", volume);
                 throw eo;
             }
-            const std::size_t Ncells = owner_.componentGrid().GetPointNo();
-            owner_.resetTransportTallies(Ncells);
-            double const fleckDt = owner_.parameters_.postProcess.enabled
-                ? owner_.parameters_.postProcess.sourceDt : fullDt;
-            double const sourceDt = owner_.parameters_.postProcess.enabled
-                ? owner_.parameters_.postProcess.sourceDt : fullDt;
-            bool const reuseComptonPrecompute =
-                !owner_.parameters_.postProcess.enabled &&
-                owner_.parameters_.withCompton &&
-                owner_.parameters_.withMultigroupOpacity &&
-                owner_.comptonDataReusableInPreStep_ &&
-                owner_.comptonData_.size() == Ncells &&
-                owner_.factorFleck_.size() == Ncells &&
-                owner_.planckOpacities_.size() == Ncells &&
-                owner_.comptonRiskPrecomputeDt_ == sourceDt;
-            if(!reuseComptonPrecompute)
+
+            double gamma = 1.0;
+            if constexpr(radiation_imc_detail::has_member_velocity<CellT>::value)
             {
-                owner_.planckOpacities_.assign(Ncells, 0.0);
-                owner_.factorFleck_.assign(Ncells, 1.0);
-            }
-            owner_.scatteringOpacities_.assign(Ncells, 0.0);
-            owner_.Erad_time_avg_.assign(Ncells, 0.0);
-            if((owner_.parameters_.withEgTimeAvg ||
-                owner_.parameters_.withCompton) &&
-               owner_.parameters_.withMultigroupOpacity)
-            {
-                GroupArray zeros{};
-                owner_.Eg_time_avg_.assign(Ncells, zeros);
+                if((owner_.parameters_.withHydro && !owner_.parameters_.MMC &&
+                    !owner_.parameters_.staticScatterers) ||
+                    (owner_.parameters_.postProcess.enabled && owner_.parameters_.postProcess.useCellVelocities))
+                {
+                    gamma = 1.0 / std::sqrt(
+                        1.0 - ScalarProd(cell.velocity, cell.velocity) *
+                        owner_.inverseLightSpeedSquared());
+                }
             }
 
-            for(std::size_t i = 0; i < Ncells; ++i)
+            if(owner_.parameters_.withCompton)
             {
-                CellT &cell = owner_.cells_[i];
-
-                double const volume = owner_.componentGrid().GetVolume(i);
-                if(!std::isfinite(volume) || volume <= 0.0)
+                if(!reuseComptonPrecompute)
                 {
-                    StormError eo("RadiationIMC::preStep requires finite, positive cell volumes");
-                    eo.addEntry("Cell index", i);
-                    eo.addEntry("Volume", volume);
-                    throw eo;
-                }
-
-                double gamma = 1.0;
-                if constexpr(radiation_imc_detail::has_member_velocity<CellT>::value)
-                {
-                    if((owner_.parameters_.withHydro && !owner_.parameters_.MMC &&
-                        !owner_.parameters_.staticScatterers) ||
-                       (owner_.parameters_.postProcess.enabled && owner_.parameters_.postProcess.useCellVelocities))
-                    {
-                        gamma = 1.0 / std::sqrt(
-                            1.0 - ScalarProd(cell.velocity, cell.velocity) *
-                            owner_.inverseLightSpeedSquared());
-                    }
-                }
-
-                if(owner_.parameters_.withCompton)
-                {
-                    if(!reuseComptonPrecompute)
-                    {
-                        owner_.planckOpacities_[i] = 0.0;
-                        owner_.factorFleck_[i] = 1.0;
-                    }
-                    continue;
-                }
-
-                owner_.planckOpacities_[i] = owner_.opacity_->CalcPlanckOpacity(cell);
-                if(!std::isfinite(owner_.planckOpacities_[i]) ||
-                   owner_.planckOpacities_[i] < 0.0)
-                {
-                    StormError eo("RadiationIMC::preStep received an invalid Planck opacity");
-                    eo.addEntry("Cell index", i);
-                    eo.addEntry("Planck opacity", owner_.planckOpacities_[i]);
-                    throw eo;
-                }
-                owner_.scatteringOpacities_[i] =
-                    owner_.opacity_->CalcScatteringOpacity(cell);
-                if(!std::isfinite(owner_.scatteringOpacities_[i]) ||
-                   owner_.scatteringOpacities_[i] < 0.0)
-                {
-                    StormError eo("RadiationIMC::preStep received an invalid scattering opacity");
-                    eo.addEntry("Cell index", i);
-                    eo.addEntry("Scattering opacity", owner_.scatteringOpacities_[i]);
-                    throw eo;
-                }
-                const auto &tracers = owner_.traits_.tracers(cell);
-                const auto &tracerNames = owner_.traits_.tracerNames(cell);
-                double cv = owner_.eos_->dT2cv(owner_.density(i), cell.temperature, tracers, tracerNames);
-                if(!std::isfinite(cv) || cv <= 0.0)
-                {
-                    StormError eo("RadiationIMC::preStep requires a finite, positive heat capacity");
-                    eo.addEntry("Cell index", i);
-                    eo.addEntry("cv", cv);
-                    throw eo;
-                }
-                // The Fleck linearization acts on the material internal energy,
-                // which evolves in the fluid's proper time, dtau = dt / gamma
-                // (Roth et al. 2022, ApJ 933, 226, Eq. 44).
-                owner_.factorFleck_[i] = 1.0 / (1.0 + owner_.parameters_.fleckArgumentScale * (4.0 * units::arad * boost::math::pow<3>(cell.temperature) * owner_.planckOpacities_[i] * owner_.lightSpeed() * fleckDt / gamma) / cv);
-                if(owner_.postProcessVolumeEmission_)
-                {
-                    // Fixed-temperature post-process with explicit volume
-                    // emission: absorption is real and emission is the snapshot
-                    // emissivity everywhere. Deep emission is absorbed within a
-                    // mean free path (Eddington-Barbier), so nothing has to be
-                    // transported through thick layers and no packet is immortal.
+                    owner_.planckOpacities_[i] = 0.0;
                     owner_.factorFleck_[i] = 1.0;
                 }
-                if(!std::isfinite(owner_.factorFleck_[i]) ||
-                   owner_.factorFleck_[i] < 0.0 || owner_.factorFleck_[i] > 1.0)
-                {
-                    StormError eo("Invalid factor fleck in RadiationIMC::preStep");
-                    eo.addEntry("Factor fleck", owner_.factorFleck_[i]);
-                    eo.addEntry("Planck opacity", owner_.planckOpacities_[i]);
-                    eo.addEntry("Temperature", cell.temperature);
-                    eo.addEntry("Density", owner_.density(i));
-                    eo.addEntry("Gamma", gamma);
-                    eo.addEntry("cv", cv);
-                    eo.addEntry("Full dt", fleckDt);
-                    throw eo;
-                }
+                continue;
             }
 
-            if(owner_.parameters_.withMultigroupOpacity && !owner_.parameters_.withCompton)
+            owner_.planckOpacities_[i] = owner_.opacity_->CalcPlanckOpacity(cell);
+            if(!std::isfinite(owner_.planckOpacities_[i]) ||
+                owner_.planckOpacities_[i] < 0.0)
             {
-                const bool tabulated = owner_.opacity_->GetPortableAbsorptionLaw() == PortableAbsorptionLaw::PiecewiseConstant;
+                StormError eo("RadiationIMC::preStep received an invalid Planck opacity");
+                eo.addEntry("Cell index", i);
+                eo.addEntry("Planck opacity", owner_.planckOpacities_[i]);
+                throw eo;
+            }
+            owner_.scatteringOpacities_[i] =
+                owner_.opacity_->CalcScatteringOpacity(cell);
+            if(!std::isfinite(owner_.scatteringOpacities_[i]) ||
+                owner_.scatteringOpacities_[i] < 0.0)
+            {
+                StormError eo("RadiationIMC::preStep received an invalid scattering opacity");
+                eo.addEntry("Cell index", i);
+                eo.addEntry("Scattering opacity", owner_.scatteringOpacities_[i]);
+                throw eo;
+            }
+            const auto &tracers = owner_.traits_.tracers(cell);
+            const auto &tracerNames = owner_.traits_.tracerNames(cell);
+            double cv = owner_.eos_->dT2cv(this->density(i), cell.temperature, tracers, tracerNames);
+            if(!std::isfinite(cv) || cv <= 0.0)
+            {
+                StormError eo("RadiationIMC::preStep requires a finite, positive heat capacity");
+                eo.addEntry("Cell index", i);
+                eo.addEntry("cv", cv);
+                throw eo;
+            }
+            // The Fleck linearization acts on the material internal energy,
+            // which evolves in the fluid's proper time, dtau = dt / gamma
+            // (Roth et al. 2022, ApJ 933, 226, Eq. 44).
+            owner_.factorFleck_[i] = 1.0 / (1.0 + owner_.parameters_.fleckArgumentScale * (4.0 * units::arad * boost::math::pow<3>(cell.temperature) * owner_.planckOpacities_[i] * owner_.lightSpeed() * fleckDt / gamma) / cv);
+            if(owner_.postProcessVolumeEmission_)
+            {
+                // Fixed-temperature post-process with explicit volume
+                // emission: absorption is real and emission is the snapshot
+                // emissivity everywhere. Deep emission is absorbed within a
+                // mean free path (Eddington-Barbier), so nothing has to be
+                // transported through thick layers and no packet is immortal.
+                owner_.factorFleck_[i] = 1.0;
+            }
+            if(!std::isfinite(owner_.factorFleck_[i]) ||
+                owner_.factorFleck_[i] < 0.0 || owner_.factorFleck_[i] > 1.0)
+            {
+                StormError eo("Invalid factor fleck in RadiationIMC::preStep");
+                eo.addEntry("Factor fleck", owner_.factorFleck_[i]);
+                eo.addEntry("Planck opacity", owner_.planckOpacities_[i]);
+                eo.addEntry("Temperature", cell.temperature);
+                eo.addEntry("Density", this->density(i));
+                eo.addEntry("Gamma", gamma);
+                eo.addEntry("cv", cv);
+                eo.addEntry("Full dt", fleckDt);
+                throw eo;
+            }
+        }
+
+        if(owner_.parameters_.withMultigroupOpacity && !owner_.parameters_.withCompton)
+        {
+            const bool tabulated = owner_.opacity_->GetPortableAbsorptionLaw() == PortableAbsorptionLaw::PiecewiseConstant;
+            if(tabulated)
+                owner_.groupAbsorptionOpacities_.resize(Ncells * NumGroups);
+            const double referenceEnergy =
+                owner_.energyBoundaries_[0];
+            const double referenceEnergyCubed =
+                referenceEnergy * referenceEnergy * referenceEnergy;
+            for(std::size_t i = 0; i < Ncells; ++i)
+            {
+                const double absorption =
+                    owner_.opacity_->CalcAbsorptionOpacity(
+                        owner_.cells_[i], referenceEnergy);
+                owner_.spectralAbsorptionScale_[i] =
+                    absorption * referenceEnergyCubed;
+                owner_.thermalKT_[i] = units::k_boltz * owner_.cells_[i].temperature;
                 if(tabulated)
-                    owner_.groupAbsorptionOpacities_.resize(Ncells * NumGroups);
-                const double referenceEnergy =
-                    owner_.energyBoundaries_[0];
-                const double referenceEnergyCubed =
-                    referenceEnergy * referenceEnergy * referenceEnergy;
-                for(std::size_t i = 0; i < Ncells; ++i)
                 {
-                    const double absorption =
-                        owner_.opacity_->CalcAbsorptionOpacity(
-                            owner_.cells_[i], referenceEnergy);
-                    owner_.spectralAbsorptionScale_[i] =
-                        absorption * referenceEnergyCubed;
-                    owner_.thermalKT_[i] = units::k_boltz * owner_.cells_[i].temperature;
-                    if(tabulated)
-                    {
-                        for(std::size_t group = 0; group < NumGroups; ++group)
-                        {
-                            const double energy = 0.5 * (owner_.energyBoundaries_[group] + owner_.energyBoundaries_[group + 1]);
-                            owner_.groupAbsorptionOpacities_[i * NumGroups + group] = owner_.opacity_->CalcAbsorptionOpacity(owner_.cells_[i], energy);
-                        }
-                    }
-                    const GroupArray upper =
-                        owner_.opacity_->GetCumulativeOpacity(
-                            owner_.cells_[i], owner_.energyBoundaries_);
-                    owner_.thermalEmissionCdf_[i * (NumGroups + 1)] = 0.0;
                     for(std::size_t group = 0; group < NumGroups; ++group)
                     {
-                        owner_.thermalEmissionCdf_[
-                            i * (NumGroups + 1) + group + 1] =
-                            upper[group];
+                        const double energy = 0.5 * (owner_.energyBoundaries_[group] + owner_.energyBoundaries_[group + 1]);
+                        owner_.groupAbsorptionOpacities_[i * NumGroups + group] = owner_.opacity_->CalcAbsorptionOpacity(owner_.cells_[i], energy);
                     }
                 }
+                const GroupArray upper =
+                    owner_.opacity_->GetCumulativeOpacity(
+                        owner_.cells_[i], owner_.energyBoundaries_);
+                owner_.thermalEmissionCdf_[i * (NumGroups + 1)] = 0.0;
+                for(std::size_t group = 0; group < NumGroups; ++group)
+                {
+                    owner_.thermalEmissionCdf_[
+                        i * (NumGroups + 1) + group + 1] =
+                        upper[group];
+                }
             }
+        }
 
-            if(owner_.GreyKernelEligible() ||
-               owner_.SharedFullIMCKernelEligible() ||
-               owner_.parameters_.withRandomWalk ||
-               owner_.parameters_.withDDMC)
-            {
-                owner_.updateGridData();
-            }
-            if(owner_.parameters_.withRandomWalk)
-            {
-                owner_.precomputeRandomWalkData();
-                owner_.rwStepCount_ = 0;
-            }
-            if(owner_.parameters_.withDDMC)
-            {
-                owner_.ddmcFluxRhsIntegrated_.assign(Ncells, PointT{});
-                owner_.ddmcMomentumFeedbackCount_ = 0;
-                owner_.ddmcMomentumMatrixFallbackCount_ = 0;
-                owner_.precomputeDDMCData();
-                owner_.ddmcStepCount_ = 0;
-                owner_.ddmcLeakCount_ = 0;
-                owner_.ddmcCensusCount_ = 0;
-                owner_.ddmcUpscatterCount_ = 0;
-                owner_.ddmcFallbackCount_ = 0;
-                owner_.ddmcMovingInterfaceBypassCount_ = 0;
-                owner_.ddmcMovingInterfaceMaxFactor_ = 0.0;
-                owner_.ddmcAdvectiveLeakCount_ = 0;
-                owner_.ddmcCompressionCutoffCount_ = 0;
-                owner_.ddmcCompressionCutoffEnergy_ = 0.0;
-                owner_.ddmcCompressionLimitedStepCount_ = 0;
-                owner_.ddmcCompressionMovingStepCount_ = 0;
-                owner_.ddmcCompressionWorkGain_ = 0.0;
-                owner_.ddmcCompressionWorkLoss_ = 0.0;
-            }
-            else
-            {
-                owner_.ddmcFluxRhsIntegrated_.clear();
-            }
+        if(owner_.waveTransport_->GreyKernelEligible() ||
+            owner_.waveTransport_->WaveIMCEligible() ||
+            owner_.parameters_.withRandomWalk ||
+            owner_.parameters_.withDDMC)
+        {
+            owner_.updateGridData();
+        }
+        if(owner_.parameters_.withRandomWalk)
+        {
+            owner_.randomWalkProcess_->precomputeRandomWalkData();
+            owner_.rwStepCount_ = 0;
+        }
+        if(owner_.parameters_.withDDMC)
+        {
+            owner_.ddmcFluxRhsIntegrated_.assign(Ncells, PointT{});
+            owner_.ddmcMomentumFeedbackCount_ = 0;
+            owner_.ddmcMomentumMatrixFallbackCount_ = 0;
+            owner_.ddmcEngine_->precomputeDDMCData();
+            owner_.ddmcStepCount_ = 0;
+            owner_.ddmcLeakCount_ = 0;
+            owner_.ddmcCensusCount_ = 0;
+            owner_.ddmcUpscatterCount_ = 0;
+            owner_.ddmcFallbackCount_ = 0;
+            owner_.ddmcMovingInterfaceBypassCount_ = 0;
+            owner_.ddmcMovingInterfaceMaxFactor_ = 0.0;
+            owner_.ddmcAdvectiveLeakCount_ = 0;
+            owner_.ddmcCompressionCutoffCount_ = 0;
+            owner_.ddmcCompressionCutoffEnergy_ = 0.0;
+            owner_.ddmcCompressionLimitedStepCount_ = 0;
+            owner_.ddmcCompressionMovingStepCount_ = 0;
+            owner_.ddmcCompressionWorkGain_ = 0.0;
+            owner_.ddmcCompressionWorkLoss_ = 0.0;
+        }
+        else
+        {
+            owner_.ddmcFluxRhsIntegrated_.clear();
+        }
 
-            if(owner_.parameters_.withCompton && !reuseComptonPrecompute)
-            {
-                owner_.precomputeComptonData(sourceDt);
-            }
-            if(owner_.parameters_.withCompton && owner_.parameters_.withMultigroupOpacity)
-            {
-                owner_.comptonProcess_->beginThinnedStep(Ncells, reuseComptonPrecompute);
-            }
-            owner_.comptonDataReusableInPreStep_ = false;
-            owner_.deviceExecutor_->prepareStep();
-            return sourceDt;
+        if(owner_.parameters_.withCompton && !reuseComptonPrecompute)
+        {
+            owner_.comptonProcess_->precomputeComptonData(sourceDt);
+        }
+        if(owner_.parameters_.withCompton && owner_.parameters_.withMultigroupOpacity)
+        {
+            owner_.comptonProcess_->beginThinnedStep(Ncells, reuseComptonPrecompute);
+        }
+        owner_.comptonDataReusableInPreStep_ = false;
+        owner_.waveTransport_->prepareStep();
+        return sourceDt;
     }
 
-    void appendBoundaryParticles(std::vector<MCParticle> &newParticles, double fullDt, double transportDt)
-    {
-            if(!owner_.componentBoundary())
+void appendBoundaryParticles(std::vector<MCParticle> &newParticles, double fullDt, double transportDt)
+{
+        if(!owner_.componentBoundary())
+        {
+            return;
+        }
+        std::vector<MCParticle> boundaryParticles = owner_.componentBoundary()->generateNewBoundaryParticles(fullDt);
+        // The particles the boundary left without a stream take the next source streams, in their order
+        const std::uint64_t unkeyed = std::numeric_limits<std::uint64_t>::max();
+        std::vector<std::uint64_t> streams(boundaryParticles.size(), unkeyed);
+        for(std::size_t i = 0; i < boundaryParticles.size(); ++i)
+        {
+            if(boundaryParticles[i].rngKey == unkeyed)
             {
-                return;
+                streams[i] = owner_.sourceRngStreamCounter_++;
             }
-            std::vector<MCParticle> boundaryParticles = owner_.componentBoundary()->generateNewBoundaryParticles(fullDt);
-            for(MCParticle &particle : boundaryParticles)
+        }
+        const std::uint64_t creationRank = owner_.CreationRank();
+        VOLT::HostParallelFor("storm.transport.sources", boundaryParticles.size(), [&](std::size_t i)
+        {
+            MCParticle &particle = boundaryParticles[i];
+            if(streams[i] != unkeyed)
             {
-                if(particle.rngKey == std::numeric_limits<std::uint64_t>::max())
-                {
-                    owner_.initializeParticleRNG(particle);
-                }
-                if(owner_.lightSpeed() != units::clight)
-                {
-                    owner_.normalizeParticleSpeed(particle);
-                }
-                owner_.setInitialWeightFromWeight(particle);
-                if(owner_.parameters_.postProcess.enabled)
-                {
-                    particle.timeLeft = transportDt * owner_.randomUnitOpen(particle);
-                }
+                this->initializeParticleRNG(particle, creationRank, streams[i]);
             }
-            boundaryParticles.erase(std::remove_if(boundaryParticles.begin(), boundaryParticles.end(),
-                                                [&](MCParticle &particle)
-                                                {
-                                                    return !owner_.ddmcEngine_->keepDDMCThermalBoundaryParticle(particle);
-                                                }),
-                                    boundaryParticles.end());
+            if(owner_.lightSpeed() != units::clight)
+            {
+                owner_.normalizeParticleSpeed(particle);
+            }
+            this->setInitialWeightFromWeight(particle);
+            if(owner_.parameters_.postProcess.enabled)
+            {
+                particle.timeLeft = transportDt * this->randomUnitOpen(particle);
+            }
+        });
+        boundaryParticles.erase(std::remove_if(boundaryParticles.begin(), boundaryParticles.end(),
+                                            [&](MCParticle &particle)
+                                            {
+                                                return !owner_.ddmcEngine_->keepDDMCThermalBoundaryParticle(particle);
+                                            }),
+                                boundaryParticles.end());
+        if(newParticles.empty())
+        {
+            newParticles.swap(boundaryParticles);
+        }
+        else
+        {
             newParticles.insert(newParticles.end(), boundaryParticles.begin(), boundaryParticles.end());
+        }
     }
 
     void recordEmittedEnergy(const std::vector<MCParticle> &newParticles, double extraEnergy)
     {
-            if(!owner_.observer_)
+        if(!owner_.observer_)
+        {
+            return;
+        }
+        double emittedEnergy = extraEnergy;
+        double emittedPositiveEnergy = extraEnergy > 0.0 ? extraEnergy : 0.0;
+        double emittedNegativeEnergy = extraEnergy < 0.0 ? -extraEnergy : 0.0;
+        for(const MCParticle &particle : newParticles)
+        {
+            emittedEnergy += particle.weight;
+            if(particle.weight >= 0.0)
             {
-                return;
+                emittedPositiveEnergy += particle.weight;
             }
-            double emittedEnergy = extraEnergy;
-            double emittedPositiveEnergy = extraEnergy > 0.0 ? extraEnergy : 0.0;
-            double emittedNegativeEnergy = extraEnergy < 0.0 ? -extraEnergy : 0.0;
-            for(const MCParticle &particle : newParticles)
+            else
             {
-                emittedEnergy += particle.weight;
-                if(particle.weight >= 0.0)
-                {
-                    emittedPositiveEnergy += particle.weight;
-                }
-                else
-                {
-                    emittedNegativeEnergy -= particle.weight;
-                }
+                emittedNegativeEnergy -= particle.weight;
             }
-            owner_.observer_->addEmittedEnergy(emittedEnergy);
-            owner_.observer_->addEmittedEnergyComponents(
-                emittedPositiveEnergy, emittedNegativeEnergy);
+        }
+        owner_.observer_->addEmittedEnergy(emittedEnergy);
+        owner_.observer_->addEmittedEnergyComponents(
+            emittedPositiveEnergy, emittedNegativeEnergy);
     }
 
     std::vector<typename Owner::MCParticle> preStep(double fullDt)
     {
-            const double sourceDt = this->preparePreStepTables(fullDt);
-            const double transportDt = owner_.parameters_.postProcess.enabled
-                ? owner_.parameters_.postProcess.transportTime : fullDt;
-            auto startTransport = [this, transportDt](std::vector<MCParticle> &particles)
+        const double sourceDt = this->preparePreStepTables(fullDt);
+        const double transportDt = owner_.parameters_.postProcess.enabled
+            ? owner_.parameters_.postProcess.transportTime : fullDt;
+        auto startTransport = [this, transportDt](std::vector<MCParticle> &particles)
+        {
+            if(owner_.parameters_.postProcess.enabled)
             {
-                if(owner_.parameters_.postProcess.enabled)
+                for(MCParticle &particle : particles)
                 {
-                    for(MCParticle &particle : particles)
-                    {
-                        particle.timeLeft = transportDt * owner_.randomUnitOpen(particle);
-                    }
+                    particle.timeLeft = transportDt * this->randomUnitOpen(particle);
                 }
-            };
-            // Generation batching: the source loop hands each finished batch
-            // here; it gets its transport times and emitted energy like the
-            // last batch below and goes to the manager's sink.
-            struct FlushReset
-            {
-                Owner &owner;
-                ~FlushReset() { owner.sourceBatchFlush_ = nullptr; }
-            } flushReset{owner_};
-            if(owner_.generationBatchSink_)
-            {
-                owner_.sourceBatchFlush_ = [this, startTransport](std::vector<MCParticle> &batch)
-                {
-                    startTransport(batch);
-                    this->recordEmittedEnergy(batch, 0.0);
-                    owner_.generationBatchSink_(batch);
-                };
             }
-            std::vector<MCParticle> newParticles = owner_.generateParticles(sourceDt);
-            owner_.sourceBatchFlush_ = nullptr;
-            startTransport(newParticles);
-            this->appendBoundaryParticles(newParticles, fullDt, transportDt);
-            this->recordEmittedEnergy(newParticles, 0.0);
-            owner_.preStepInitialized_ = true;
-            return newParticles;
+        };
+        // Generation batching: the source loop hands each finished batch
+        // here; it gets its transport times and emitted energy like the
+        // last batch below and goes to the manager's sink.
+        struct FlushReset
+        {
+            Owner &owner;
+            ~FlushReset() { owner.sourceBatchFlush_ = nullptr; }
+        } flushReset{owner_};
+        if(owner_.generationBatchSink_)
+        {
+            owner_.sourceBatchFlush_ = [this, startTransport](std::vector<MCParticle> &batch)
+            {
+                startTransport(batch);
+                this->recordEmittedEnergy(batch, 0.0);
+                owner_.generationBatchSink_(batch);
+            };
+        }
+        std::vector<MCParticle> newParticles = owner_.sourceProcess_->generateParticles(sourceDt);
+        owner_.sourceBatchFlush_ = nullptr;
+        startTransport(newParticles);
+        this->appendBoundaryParticles(newParticles, fullDt, transportDt);
+        this->recordEmittedEnergy(newParticles, 0.0);
+        owner_.preStepInitialized_ = true;
+        return newParticles;
     }
 
-#ifdef STORM_WITH_GPU
-    std::vector<typename Owner::MCParticle>
-    preStepOnDevice(gpu::DeviceSourceContext &context)
+    std::vector<typename Owner::MCParticle> preStepWave(wave::WaveSourceContext &context)
     {
-            double sourceDt = 0.0;
-            {
-                STORM_PROFILE_REGION("storm/generation/tables");
-                sourceDt = this->preparePreStepTables(context.fullDt);
-            }
-            if(context.executor == nullptr && context.executorStorage != nullptr)
-            {
-                if(*context.executorStorage == nullptr)
-                {
-                    *context.executorStorage =
-                        std::make_unique<gpu::KokkosLocalTransportExecutor>(
-                            context.gpuMaxInnerSteps,
-                            context.gpuOverlapCommunication);
-                }
-                context.executor = context.executorStorage->get();
-            }
-            const double transportDt = owner_.parameters_.postProcess.enabled
-                ? owner_.parameters_.postProcess.transportTime : context.fullDt;
-            {
-                STORM_PROFILE_REGION("storm/generation/emit");
-                owner_.sourceProcess_->generateParticles(sourceDt, false);
-                context.gpuData = owner_.deviceExecutor_->DeviceData();
-                owner_.sourceProcess_->emitPlanToDevice(
-                    context, owner_.lastSourcePlan_);
-            }
-            std::vector<MCParticle> boundaryParticles;
-            {
-                STORM_PROFILE_REGION("storm/generation/boundary");
-                this->appendBoundaryParticles(
-                    boundaryParticles, context.fullDt, transportDt);
-            }
-            this->recordEmittedEnergy(
-                boundaryParticles, owner_.lastSourcePlan_.emittedEnergy);
-            owner_.preStepInitialized_ = true;
-            return boundaryParticles;
+        double sourceDt = 0.0;
+        {
+            const VOLT::Region profileRegion("storm/generation/tables");
+            sourceDt = this->preparePreStepTables(context.fullDt);
+        }
+        const double transportDt = owner_.parameters_.postProcess.enabled
+            ? owner_.parameters_.postProcess.transportTime : context.fullDt;
+        {
+            const VOLT::Region profileRegion("storm/generation/emit");
+            owner_.sourceProcess_->generateParticles(sourceDt, false);
+            context.waveData = owner_.waveTransport_->WaveData();
+            owner_.sourceProcess_->emitPlanToDevice(context, owner_.lastSourcePlan_);
+        }
+        std::vector<MCParticle> boundaryParticles;
+        {
+            const VOLT::Region profileRegion("storm/generation/boundary");
+            this->appendBoundaryParticles(boundaryParticles, context.fullDt, transportDt);
+        }
+        this->recordEmittedEnergy(boundaryParticles, owner_.lastSourcePlan_.emittedEnergy);
+        owner_.preStepInitialized_ = true;
+        return boundaryParticles;
     }
-#endif
 
 };
 

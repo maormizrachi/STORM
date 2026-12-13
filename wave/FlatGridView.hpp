@@ -1,5 +1,5 @@
-#ifndef STORM_GPU_FLAT_GRID_VIEW_HPP
-#define STORM_GPU_FLAT_GRID_VIEW_HPP
+#ifndef STORM_WAVE_FLAT_GRID_VIEW_HPP
+#define STORM_WAVE_FLAT_GRID_VIEW_HPP
 
 #include <cfloat>
 #include <cstddef>
@@ -8,16 +8,16 @@
 #include <limits>
 #include <type_traits>
 
-#if defined(STORM_CPU_VECTOR_INTERSECTION) && defined(__AVX2__) && !defined(STORM_WITH_GPU)
+#if defined(STORM_CPU_VECTOR_INTERSECTION) && defined(__AVX2__) && !defined(__CUDACC__) && !defined(__HIPCC__)
 #include <immintrin.h>
 #endif
 
-#include "KokkosTypes.hpp"
+#include "VOLT/Math.hpp"
 #include "../types.hpp"
 
 namespace STORM
 {
-namespace gpu
+namespace wave
 {
 
 template<typename PointT>
@@ -39,7 +39,7 @@ struct FlatGridView
 
 // Triangle-wave folding is the exact specular trajectory through any number
 // of transverse reflections. At a wall, choose the inward outgoing velocity.
-STORM_GPU_INLINE_FUNCTION
+VOLT_INLINE_FUNCTION
 void FoldSlabCoordinate(double &position, double &velocity,
                         const double lower, const double upper)
 {
@@ -48,11 +48,7 @@ void FoldSlabCoordinate(double &position, double &velocity,
     const double magnitude = unfolded < 0.0 ? -unfolded : unfolded;
     const double tolerance = 16.0 * std::numeric_limits<double>::epsilon() *
                              (magnitude > width ? magnitude : width);
-#ifdef STORM_WITH_GPU
-    double offset = Kokkos::fmod(position - lower, 2.0 * width);
-#else
-    double offset = std::fmod(position - lower, 2.0 * width);
-#endif
+    double offset = VOLT::Fmod(position - lower, 2.0 * width);
     if(offset < 0.0) offset += 2.0 * width;
     if(offset >= width)
     {
@@ -85,7 +81,7 @@ struct Intersection
 };
 
 template<typename ParticleT, typename PointT>
-STORM_GPU_INLINE_FUNCTION
+VOLT_INLINE_FUNCTION
 Intersection FindIntersection(const ParticleT &particle, const FlatGridView<PointT> &grid, const double speed)
 {
     Intersection result;
@@ -103,7 +99,7 @@ Intersection FindIntersection(const ParticleT &particle, const FlatGridView<Poin
     const std::size_t end = grid.cellFaceOffsets[cellIndex + 1];
 
     std::size_t directedFace = begin;
-#if defined(STORM_CPU_VECTOR_INTERSECTION) && defined(__AVX2__) && !defined(STORM_WITH_GPU)
+#if defined(STORM_CPU_VECTOR_INTERSECTION) && defined(__AVX2__) && !defined(__CUDACC__) && !defined(__HIPCC__)
     if constexpr(std::is_same<decltype(particle.velocity.x), double>::value &&
                  std::is_same<decltype(particle.location.x), double>::value &&
                  std::is_same<decltype(PointT::x), double>::value)
@@ -189,7 +185,7 @@ Intersection FindIntersection(const ParticleT &particle, const FlatGridView<Poin
     return result;
 }
 
-} // namespace gpu
+} // namespace wave
 } // namespace STORM
 
-#endif // STORM_GPU_FLAT_GRID_VIEW_HPP
+#endif // STORM_WAVE_FLAT_GRID_VIEW_HPP

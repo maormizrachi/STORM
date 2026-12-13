@@ -9,9 +9,10 @@
  *
  * Usage:
  *   mpirun -np N ./moving_slab [newPhotonsPerCell] [endTimeFraction]
- *       [ddmcInterfaceTargetWeightRatio]
+ *       [ddmcInterfaceTargetWeightRatio] [rebalanceInterval]
  */
 
+#include "VOLT/Host.hpp"
 #include <array>
 #include <chrono>
 #include <cmath>
@@ -339,7 +340,7 @@ static SimulationResult RunSimulation(
     std::vector<MovingSlabCell> &cells,
     std::vector<MovingSlabExtensives> &extensives,
     double vSlab, double L_slab, double xSym, double tO,
-    int rank, int nprocs)
+    int rebalanceInterval, int rank, int nprocs)
 {
     size_t Ncells = grid.GetPointNo();
     double dt = 1e-3 * 1e-9;
@@ -405,7 +406,7 @@ static SimulationResult RunSimulation(
             }
 
             bool forceRebalance = cycle < 4;
-            if(nprocs > 1 and (forceRebalance or (cycle % 5 == 0)))
+            if(nprocs > 1 and (forceRebalance or (cycle % rebalanceInterval == 0)))
             {
                 {
                     std::vector<size_t> cellIDs(Ncells);
@@ -503,6 +504,8 @@ int main(int argc, char *argv[])
     double const endTimeFraction = (argc >= 3) ? std::stod(argv[2]) : 1.0;
     double const interfaceTargetWeightRatio =
         (argc >= 4) ? std::stod(argv[3]) : 2.0;
+    // Cycles between load rebalances (the slab moves, so the work piles up on a few ranks in between)
+    int const rebalanceInterval = (argc >= 5) ? std::stoi(argv[4]) : 5;
     if(!(endTimeFraction > 0.0 && endTimeFraction <= 1.0))
     {
         if(rank == 0)
@@ -510,6 +513,14 @@ int main(int argc, char *argv[])
             std::cerr << "endTimeFraction must be in (0, 1]" << std::endl;
         }
         MPI_Abort(MPI_COMM_WORLD, 2);
+    }
+    if(rebalanceInterval < 1)
+    {
+        if(rank == 0)
+        {
+            std::cerr << "rebalanceInterval must be at least 1" << std::endl;
+        }
+        MPI_Abort(MPI_COMM_WORLD, 4);
     }
     if(!(interfaceTargetWeightRatio > 0.0))
     {
@@ -672,7 +683,7 @@ int main(int argc, char *argv[])
         }
 
         result = RunSimulation(grid, manager, cells, extensives,
-                               vSlab, L_slab, xSym, tO, rank, nprocs);
+                               vSlab, L_slab, xSym, tO, rebalanceInterval, rank, nprocs);
     }
 
     // --- Find observer cells at x closest to z_O ---
@@ -770,9 +781,7 @@ int main(int argc, char *argv[])
 #else
     RMAFactory::Finalize(RDMA_Type::AUTO_RDMA);
 #endif
-#ifdef STORM_WITH_GPU
-    STORM::gpu::KokkosRuntime::Finalize();
-#endif
+    VOLT::Finalize(); // the device before MPI (needed with HIP and OFI)
     MPI_Finalize();
     return 0;
 }

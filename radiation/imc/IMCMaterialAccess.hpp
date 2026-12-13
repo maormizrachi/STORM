@@ -13,6 +13,7 @@
 #include <units/units.hpp>
 #include "../../StormError.hpp"
 #include "../../elementary/PointOps.hpp"
+#include "../../utils/LorentzTransformation.hpp"
 
 namespace STORM::radiation_imc_detail {
 
@@ -425,14 +426,7 @@ double computeDopplerShift(const ParticleT &particle, const CellT &cell,
         {
             throw StormError("RadiationIMC received an invalid particle speed");
         }
-        const double inverseLightSpeedSquared = 1.0 / (lightSpeed * lightSpeed);
-        double v2 = ScalarProd(cell.velocity, cell.velocity);
-        if(v2 < 1e-30)
-        {
-            return 1.0;
-        }
-        double gamma = 1.0 / std::sqrt(1.0 - v2 * inverseLightSpeedSquared);
-        return gamma * (1.0 - ScalarProd(cell.velocity, particle.velocity) * inverseLightSpeedSquared);
+        return DopplerShift<PointT>(particle.velocity, cell.velocity, lightSpeed);
     }
     else
     {
@@ -452,32 +446,10 @@ void lorentzTransformToComoving(ParticleT &particle, const CellT &cell,
         {
             throw StormError("RadiationIMC received an invalid particle speed");
         }
-        const double inverseLightSpeedSquared = 1.0 / (lightSpeed * lightSpeed);
-        double const v2 = ScalarProd(cell.velocity, cell.velocity);
-        if(v2 < 1e-30)
-        {
-            return;
-        }
-        double const gamma = 1.0 / std::sqrt(
-            1.0 - v2 * inverseLightSpeedSquared);
-        double const dopplerShift = gamma *
-            (1.0 - ScalarProd(cell.velocity, particle.velocity) *
-             inverseLightSpeedSquared);
-        if(!(dopplerShift > 0.0) || !std::isfinite(dopplerShift))
+        if(not LorentzBoost<ParticleT, PointT>(particle, cell.velocity, lightSpeed))
         {
             throw StormError(
                 "RadiationIMC received an invalid lab-to-comoving Doppler factor");
-        }
-        particle.frequency *= dopplerShift;
-        particle.weight *= dopplerShift;
-        double const vDotP = ScalarProd(particle.velocity, cell.velocity);
-        particle.velocity = particle.velocity + cell.velocity *
-            ((gamma - 1.0) * vDotP / v2 - gamma);
-        double const newSpeed = std::sqrt(
-            ScalarProd(particle.velocity, particle.velocity));
-        if(newSpeed > 0.0)
-        {
-            particle.velocity *= lightSpeed / newSpeed;
         }
     }
     else
@@ -497,24 +469,10 @@ void lorentzTransformToLab(ParticleT &particle, const CellT &cell,
         {
             throw StormError("RadiationIMC received an invalid particle speed");
         }
-        const double inverseLightSpeedSquared = 1.0 / (lightSpeed * lightSpeed);
-        double v2 = ScalarProd(cell.velocity, cell.velocity);
-        if(v2 < 1e-30)
+        if(not LorentzBoost<ParticleT, PointT>(particle, Scale<PointT>(cell.velocity, -1.0), lightSpeed))
         {
-            return;
-        }
-        double gamma = 1.0 / std::sqrt(1.0 - inverseLightSpeedSquared * v2);
-        PointT negV = cell.velocity * (-1.0);
-        double dopplerShift = gamma * (1.0 - ScalarProd(negV, particle.velocity) * inverseLightSpeedSquared);
-        particle.frequency *= dopplerShift;
-        particle.weight *= dopplerShift;
-        double vDotP = ScalarProd(particle.velocity, negV);
-        particle.velocity = particle.velocity + negV * ((gamma - 1.0) * vDotP / v2 - gamma);
-        double newSpeed = std::sqrt(
-            ScalarProd(particle.velocity, particle.velocity));
-        if(newSpeed > 0.0)
-        {
-            particle.velocity = particle.velocity * (lightSpeed / newSpeed);
+            throw StormError(
+                "RadiationIMC received an invalid comoving-to-lab Doppler factor");
         }
     }
     else

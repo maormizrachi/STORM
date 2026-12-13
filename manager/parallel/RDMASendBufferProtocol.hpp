@@ -158,7 +158,6 @@ void RDMACommunicationEngine<T, Grid>::FlushSendBuffers(bool flushSmallBuffers)
             this->QueueReadySendBuffer(toRank);
             return;
         }
-        this->transfersCounter++;
         this->NoteSendBufferFlush(toRank, flushedParticles);
     };
 

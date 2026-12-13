@@ -11,18 +11,37 @@ file(GLOB _storm_example_info_files CONFIGURE_DEPENDS
 list(SORT _storm_example_info_files)
 
 # MadVoro is header-heavy, but examples using its Voronoi implementation also
-# need its exception translation units. STORM_MADVORO_DIR resolves either the
-# standalone dependency or a parent project's in-tree MadVoro checkout.
+# need its exception translation units and its geometry stages. STORM_MADVORO_DIR
+# resolves either the standalone dependency or a parent project's in-tree MadVoro
+# checkout.
 set(_storm_madvoro_root "")
 if(DEFINED STORM_MADVORO_DIR AND
    EXISTS "${STORM_MADVORO_DIR}/exception")
   set(_storm_madvoro_root "${STORM_MADVORO_DIR}")
 endif()
 
-set(_storm_madvoro_exception_sources "")
+set(_storm_madvoro_sources "")
 if(_storm_madvoro_root)
-  file(GLOB _storm_madvoro_exception_sources CONFIGURE_DEPENDS
+  file(GLOB _storm_madvoro_sources CONFIGURE_DEPENDS
     "${_storm_madvoro_root}/exception/*.cpp")
+  # The geometry's VOLT stages (geometry/*.cpp), compiled once with VOLT::volt (with a device, by
+  # Kokkos' compiler) and STORM's settings; they do not depend on MPI, so serial examples share them
+  file(GLOB _storm_madvoro_geometry_sources CONFIGURE_DEPENDS "${_storm_madvoro_root}/geometry/*.cpp")
+  if(_storm_madvoro_geometry_sources)
+    add_library(storm_madvoro_geometry OBJECT ${_storm_madvoro_geometry_sources})
+    target_link_libraries(storm_madvoro_geometry PRIVATE storm VOLT::volt)
+    list(APPEND _storm_madvoro_sources $<TARGET_OBJECTS:storm_madvoro_geometry>)
+  endif()
+endif()
+
+# Examples built without MPI in an MPI build undefine its macros. The wave library's structures depend on them, so
+# such an example links a wave library built the same way, ahead of storm (whose wave library it then never uses).
+set(_storm_without_mpi_flags -USTORM_WITH_MPI -UMADVORO_WITH_MPI -URICH_MPI -USPATIAL_DS_WITH_MPI -U__WITH_MPI)
+set(_storm_without_mpi_libraries storm)
+if(STORM_WITH_MPI)
+  storm_add_wave_library(storm_wave_serial)
+  target_compile_options(storm_wave_serial PRIVATE ${_storm_without_mpi_flags})
+  set(_storm_without_mpi_libraries storm_wave_serial storm)
 endif()
 
 foreach(_storm_info_file IN LISTS _storm_example_info_files)
@@ -117,7 +136,7 @@ foreach(_storm_info_file IN LISTS _storm_example_info_files)
 
   if(_storm_example_uses_madvoro)
     list(APPEND _storm_example_extra_sources
-      ${_storm_madvoro_exception_sources})
+      ${_storm_madvoro_sources})
   endif()
 
   if(TARGET "${_storm_example_name}")
@@ -129,7 +148,12 @@ foreach(_storm_info_file IN LISTS _storm_example_info_files)
   add_executable("${_storm_example_name}"
     ${_storm_example_sources}
     ${_storm_example_extra_sources})
-  target_link_libraries("${_storm_example_name}" PRIVATE storm)
+  if(NOT _storm_example_requires_mpi AND STORM_WITH_MPI)
+    target_link_libraries("${_storm_example_name}" PRIVATE ${_storm_without_mpi_libraries})
+    target_compile_options("${_storm_example_name}" PRIVATE ${_storm_without_mpi_flags})
+  else()
+    target_link_libraries("${_storm_example_name}" PRIVATE storm)
+  endif()
   target_include_directories("${_storm_example_name}" PRIVATE
     ${_storm_example_include_dirs})
   target_compile_definitions("${_storm_example_name}" PRIVATE
@@ -142,20 +166,13 @@ foreach(_storm_info_file IN LISTS _storm_example_info_files)
   if(_storm_dual_mode)
     add_executable("${_storm_example_name}_serial"
       ${_storm_example_sources} ${_storm_example_extra_sources})
-    target_link_libraries("${_storm_example_name}_serial" PRIVATE storm)
+    target_link_libraries("${_storm_example_name}_serial" PRIVATE ${_storm_without_mpi_libraries})
     target_include_directories("${_storm_example_name}_serial" PRIVATE ${_storm_example_include_dirs})
     target_compile_definitions("${_storm_example_name}_serial" PRIVATE
       "STORM_DATA_DIR=\"${_storm_example_dir}\"")
-    target_compile_options("${_storm_example_name}_serial" PRIVATE
-      -USTORM_WITH_MPI -UMADVORO_WITH_MPI -URICH_MPI -USPATIAL_DS_WITH_MPI -U__WITH_MPI)
+    target_compile_options("${_storm_example_name}_serial" PRIVATE ${_storm_without_mpi_flags})
     set_target_properties("${_storm_example_name}_serial" PROPERTIES
       RUNTIME_OUTPUT_DIRECTORY "${_storm_example_dir}")
-  endif()
-
-  if(NOT _storm_example_requires_mpi AND STORM_WITH_MPI)
-    target_compile_options("${_storm_example_name}" PRIVATE
-      -USTORM_WITH_MPI -UMADVORO_WITH_MPI -URICH_MPI
-      -USPATIAL_DS_WITH_MPI -U__WITH_MPI)
   endif()
 
   if(STORM_WITH_VTK)

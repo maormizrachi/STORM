@@ -16,10 +16,8 @@
 #include "PopulationControl.hpp"
 #include "../StormError.hpp"
 #include "../utils/CounterRNG.hpp"
-#ifdef STORM_WITH_GPU
-#include "../gpu/CombDeviceActivate.hpp"
-#include "../gpu/DevicePopulationContext.hpp"
-#endif
+#include "../wave/WaveComb.hpp"
+#include "../wave/WaveComb.hpp"
 
 namespace STORM {
 
@@ -32,14 +30,12 @@ public:
 
     std::vector<Particle<T>> activate(const std::vector<Particle<T>> &particles) override;
 
-#ifdef STORM_WITH_GPU
     bool SupportsDeviceActivation() const override
     {
         return true;
     }
 
-    void activateDevice(gpu::DevicePopulationContext &context) const override;
-#endif
+    void activateWave(wave::WavePopulationContext &context) const override;
 
 private:
     size_t Nmin;
@@ -181,22 +177,14 @@ inline void ValidateParticle(
 }
 
 template<typename MCParticle>
-inline void SortParticleIndices(
-    std::size_t *indices,
-    const std::size_t count,
-    const std::vector<const MCParticle *> &particles)
+inline double SumWeights(const std::vector<const MCParticle *> &bin)
 {
-    std::sort(
-        indices,
-        indices + count,
-        [&](const std::size_t left, const std::size_t right)
-        {
-#ifdef STORM_WITH_MPI
-            return comb::LessParticleKey(particles[left]->rank, particles[left]->id, particles[right]->rank, particles[right]->id);
-#else
-            return comb::LessParticleKey(0, particles[left]->id, 0, particles[right]->id);
-#endif
-        });
+    double weight = 0.0;
+    for(const MCParticle *particle : bin)
+    {
+        weight += particle->weight;
+    }
+    return weight;
 }
 
 template<typename MCParticle>
@@ -205,8 +193,8 @@ inline void AppendCombBin(
     double binWeight,
     size_t target,
     size_t cellIndex,
+    std::uint64_t rank,
     std::uint64_t activationEpoch,
-    rank_t rank,
     size_t groupIndex,
     std::vector<MCParticle> &result)
 {
@@ -224,10 +212,9 @@ inline void AppendCombBin(
         indices[i] = i;
     }
 
-    SortParticleIndices(indices.data(), count, bin);
     const std::uint64_t rngKey = comb::MakeBinRngKey(
         activationEpoch,
-        static_cast<std::uint64_t>(rank),
+        rank,
         cellIndex,
         groupIndex);
     comb::FisherYatesShuffle(indices.data(), count, rngKey);
@@ -266,6 +253,18 @@ inline void AppendCombBin(
         cellIndex,
         combOffset,
         emit);
+}
+
+inline std::uint64_t WorldRank()
+{
+    int rank = 0;
+#ifdef STORM_WITH_MPI
+    int mpiInitialized = 0;
+    MPI_Initialized(&mpiInitialized);
+    if(mpiInitialized)
+        MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+#endif
+    return static_cast<std::uint64_t>(rank);
 }
 
 inline double ReduceTotalWeight(
@@ -340,15 +339,13 @@ CombPopulationControl<T, Grid>::CombPopulationControl(
       Nmax(Nmax)
 {}
 
-#ifdef STORM_WITH_GPU
 template<typename T, typename Grid>
-void CombPopulationControl<T, Grid>::activateDevice(
-    gpu::DevicePopulationContext &context) const
+void CombPopulationControl<T, Grid>::activateWave(
+    wave::WavePopulationContext &context) const
 {
     context.parameters = this->Parameters();
-    gpu::ActivateCombOnDeviceCensus(context);
+    wave::ActivateCombOnWaveCensus(context);
 }
-#endif
 
 template<typename T, typename Grid>
 std::vector<Particle<T>> CombPopulationControl<T, Grid>::activate(
@@ -356,19 +353,8 @@ std::vector<Particle<T>> CombPopulationControl<T, Grid>::activate(
 {
     using MCParticle = Particle<T>;
 
-    #ifdef STORM_WITH_MPI
-        rank_t rank = 0;
-        int mpiInit = 0;
-        MPI_Initialized(&mpiInit);
-        if(mpiInit)
-        {
-            MPI_Comm_rank(MPI_COMM_WORLD, &rank);
-        }
-    #else
-        rank_t rank = 0;
-    #endif
-
     const std::uint64_t activationEpoch = this->activationEpoch_++;
+    const std::uint64_t rank = comb_host_detail::WorldRank();
     std::vector<MCParticle> result;
     size_t Ncells = this->grid.GetPointNo();
     size_t globalCellCount = comb_host_detail::ReduceGlobalCellCount(
@@ -382,7 +368,6 @@ std::vector<Particle<T>> CombPopulationControl<T, Grid>::activate(
     std::vector<double> weights(Ncells, 0);
     std::vector<std::vector<const MCParticle *>> particlesInCells(Ncells);
 
-    double totalWeight = 0.0;
     for(const MCParticle &particle : particles)
     {
         if(this->grid.IsPointOutsideBox(particle.location))
@@ -403,9 +388,13 @@ std::vector<Particle<T>> CombPopulationControl<T, Grid>::activate(
         {
             continue;
         }
-        weights[particle.cellIndex] += particle.weight;
-        totalWeight += particle.weight;
         particlesInCells[particle.cellIndex].push_back(&particle);
+    }
+    double totalWeight = 0.0;
+    for(size_t i = 0; i < Ncells; i++)
+    {
+        weights[i] = comb_host_detail::SumWeights(particlesInCells[i]);
+        totalWeight += weights[i];
     }
 
     totalWeight = comb_host_detail::ReduceTotalWeight(
@@ -442,8 +431,8 @@ std::vector<Particle<T>> CombPopulationControl<T, Grid>::activate(
             weights[i],
             target,
             i,
-            activationEpoch,
             rank,
+            activationEpoch,
             0,
             result);
     }
@@ -474,19 +463,8 @@ std::vector<Particle<T>> StratifiedCombPopulationControl<T, Grid>::activate(
 {
     using MCParticle = Particle<T>;
 
-    #ifdef STORM_WITH_MPI
-        rank_t rank = 0;
-        int mpiInit = 0;
-        MPI_Initialized(&mpiInit);
-        if(mpiInit)
-        {
-            MPI_Comm_rank(MPI_COMM_WORLD, &rank);
-        }
-    #else
-        rank_t rank = 0;
-    #endif
-
     const std::uint64_t activationEpoch = this->activationEpoch_++;
+    const std::uint64_t rank = comb_host_detail::WorldRank();
     std::vector<MCParticle> result;
     size_t const Ncells = this->grid.GetPointNo();
     size_t globalCellCount = comb_host_detail::ReduceGlobalCellCount(
@@ -524,10 +502,16 @@ std::vector<Particle<T>> StratifiedCombPopulationControl<T, Grid>::activate(
         {
             group = this->groupCount - 1;
         }
-        cellWeights[particle.cellIndex] += particle.weight;
-        binWeights[particle.cellIndex][group] += particle.weight;
-        totalWeight += particle.weight;
         particlesInBins[particle.cellIndex][group].push_back(&particle);
+    }
+    for(size_t i = 0; i < Ncells; i++)
+    {
+        for(size_t g = 0; g < this->groupCount; g++)
+        {
+            binWeights[i][g] = comb_host_detail::SumWeights(particlesInBins[i][g]);
+            cellWeights[i] += binWeights[i][g];
+        }
+        totalWeight += cellWeights[i];
     }
 
     totalWeight = comb_host_detail::ReduceTotalWeight(
@@ -589,8 +573,8 @@ std::vector<Particle<T>> StratifiedCombPopulationControl<T, Grid>::activate(
                 binWeights[i][g],
                 targetByGroup[g],
                 i,
-                activationEpoch,
                 rank,
+                activationEpoch,
                 g,
                 result);
         }

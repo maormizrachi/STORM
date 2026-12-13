@@ -9,6 +9,7 @@
 #include <iostream>
 #include <limits>
 #include <string>
+#include <boost/container/flat_map.hpp>
 #include <boost/container/flat_set.hpp>
 
 #include "../particle/Particle.hpp"
@@ -16,17 +17,13 @@
 #include "../population/PopulationControl.hpp"
 #include "../boundary/BoundaryCondition.hpp"
 #include "../utils/GhostMap.hpp"
-#include "../gpu/ProfileRegion.hpp"
-#ifdef STORM_WITH_GPU
-#include "../gpu/KokkosLocalTransportExecutor.hpp"
-#include "../gpu/DevicePopulationContext.hpp"
-#include "../gpu/DeviceSourceContext.hpp"
-#endif // STORM_WITH_GPU
+#include "../wave/WaveTransport.hpp"
+#include "../wave/WaveComb.hpp"
+#include "../wave/WaveSources.hpp"
 #include "communication/CommunicationEngine.hpp"
 #include "communication/SerialCommunicationEngine.hpp"
-#ifdef STORM_WITH_MPI
-#include "SilentRankDetector.hpp"
-#endif
+#include <type_traits>
+#include <utility>
 
 #ifdef MEMORY_DEBUG
 #include "misc/memory_debug.hpp"
@@ -51,11 +48,11 @@
 #include <mpi_utils/AmountManager.hpp>
 #endif
 #include "MonteCarloConfig.hpp"
-#include "MonteCarloTracker.hpp"
 #include "../elementary/PointOps.hpp"
 
 namespace STORM
 {
+
 
 using namespace STORM::fallback;
 
@@ -121,8 +118,6 @@ public:
         std::vector<MCParticle> remaining;
         size_t leavingCount = 0;
     };
-
-    using Tracker = MonteCarloTracker<MCParticle>;
 
     MonteCarloManager(const Grid &grid, const std::shared_ptr<Physics> &physics,
                           const std::shared_ptr<PopulationControl<T, Grid>> &populationControl,
@@ -198,10 +193,8 @@ public:
 
     std::size_t GetParticleCount() const
     {
-#ifdef STORM_WITH_GPU
-        if(not this->hostParticlesValid and this->deviceCensusValid and this->gpuTransportExecutor)
-            return this->gpuTransportExecutor->PendingCensusCount();
-#endif
+        if(not this->hostParticlesValid and this->deviceCensusValid and this->waveTransport)
+            return this->waveTransport->PendingCensusCount();
         return this->ownedParticles.size();
     }
 
@@ -215,17 +208,14 @@ public:
     {
         this->MaterializeDeviceCensus();
         this->particlesChanged = true;
+        // The host's particles are now the census: the next step stages them anew, so the transport's copy and
+        // pools only hold memory until then
+        if(this->deviceCensusValid)
+        {
+            this->deviceCensusValid = false;
+            this->waveTransport->Release();
+        }
         return this->ownedParticles;
-    }
-
-    inline const Tracker &getTracker(void)
-    {
-        return this->tracker;
-    }
-
-    inline void resetTracker(void)
-    {
-        this->tracker.Reset();
     }
 
 private:
@@ -246,11 +236,9 @@ private:
     std::shared_ptr<Physics> physics;
     std::shared_ptr<PopulationControl<T, Grid>> populationControl;
     std::shared_ptr<BoundaryCondition<T, Grid>> boundaryCondition;
-    Tracker tracker;
     mutable size_t myIDCounter;
     size_t currentStep;
     size_t allStepsCounter;
-    size_t transfersCounter;
     std::chrono::high_resolution_clock::time_point progressStartTime;
     double lastProgressPrintTime = 0.0;
     int64_t progressStartParticles = 0;
@@ -287,14 +275,6 @@ private:
     std::unique_ptr<CommunicationEngine<T>> engine;
 #ifdef STORM_WITH_MPI
     std::unique_ptr<AmountManager> amountManager;
-    std::unique_ptr<RankTelemetry> rankTelemetry;
-    double lastTelemetryTime = 0.0;
-    // Cumulative per-step accounting published through RankTelemetry.
-    CompletionCounter telemetryNetDecrements = 0; // sum of localDecrementAmount applied so far
-    std::uint64_t telemetrySentParticles = 0;
-    std::uint64_t telemetryReceivedParticles = 0;
-    std::vector<std::uint64_t> telemetrySentTo;        // particles handed to the send buffer, per destination
-    std::vector<std::uint64_t> telemetryReceivedFrom;  // particles detached from arrival queues, per source
 #endif
     CompletionCounter completionRemaining = 0;
     bool completionDone = false;
@@ -303,23 +283,18 @@ private:
     std::vector<unsigned char> activeRankListed;
     size_t hostTransportVisit = 0;
     size_t activeRankScanCursor = 0, activeRankScanRemaining = 0;
-#ifdef STORM_WITH_GPU
-    std::unique_ptr<gpu::KokkosLocalTransportExecutor> gpuTransportExecutor;
+    std::unique_ptr<wave::WaveTransport> waveTransport;
     double gpuPackSeconds = 0.0;
     double gpuDeviceSeconds = 0.0;
     double gpuCopyBackSeconds = 0.0;
-    double gpuProgressSeconds = 0.0;
     double gpuHostEventSeconds = 0.0;
     unsigned long long gpuLaunchCount = 0;
     unsigned long long gpuParticleCount = 0;
     unsigned long long gpuIngestCount = 0;
     unsigned long long gpuPhysicsStepCount = 0;
-    unsigned long long gpuHoldCount = 0;
     unsigned long long gpuElidedRemovalCount = 0;
     mutable std::size_t gpuDeferredD2HBytes = 0;
-    size_t gpuHoldSkips = 0;
     std::size_t gpuLastStepMaxActive = 0;
-#endif // STORM_WITH_GPU
 
     // Reused across transport rounds so the merge does not reallocate and
     // page-fault the whole local population on every iteration.
@@ -346,7 +321,7 @@ private:
     };
 
     // Pre-step state that only the STORM_DEBUG diagnostics read. Empty in
-    // release so the shared event handler keeps the same signature at no cost.
+    // release so the event handler keeps the same signature in both builds at no cost.
     struct TransportStepContext
     {
 #ifdef STORM_DEBUG
@@ -377,43 +352,40 @@ private:
 
     void MaterializeDeviceCensus(void) const
     {
-#ifdef STORM_WITH_GPU
-        if(this->hostParticlesValid or not this->deviceCensusValid or not this->gpuTransportExecutor)
+        if(this->hostParticlesValid or not this->deviceCensusValid or not this->waveTransport)
         {
             return;
         }
-        const std::size_t assigned = this->gpuTransportExecutor->AssignPendingCensusIdentities(this->rankWorld, static_cast<particle_id_t>(this->myIDCounter));
+        const std::size_t assigned = this->waveTransport->AssignPendingCensusIdentities(this->rankWorld, static_cast<particle_id_t>(this->myIDCounter));
         this->myIDCounter += assigned;
-        const std::size_t d2hBefore = this->gpuTransportExecutor->Metrics().d2hBytes;
-        gpu::CompletedBatch census = this->gpuTransportExecutor->SnapshotPendingCensus();
-        this->gpuDeferredD2HBytes += this->gpuTransportExecutor->Metrics().d2hBytes - d2hBefore;
+        const std::size_t d2hBefore = this->waveTransport->Metrics().d2hBytes;
+        wave::CompletedBatch census = this->waveTransport->SnapshotPendingCensus();
+        this->gpuDeferredD2HBytes += this->waveTransport->Metrics().d2hBytes - d2hBefore;
         this->ownedParticles.clear();
-        this->ownedParticles.reserve(census.census.size);
-        for(const gpu::CompletedTransport &transported : census.census)
+        this->ownedParticles.reserve(census.census.size());
+        for(std::size_t i = 0; i < census.census.size(); ++i)
         {
             MCParticle particle;
-            gpu::UnpackParticle(transported.particle, transported.cold, particle);
+            wave::UnpackParticle(census.census.packets[i], census.census.cold[i], particle);
             this->ownedParticles.push_back(std::move(particle));
         }
         this->hostParticlesValid = true;
-#endif
     }
 
-#ifdef STORM_WITH_GPU
-    bool TransportBatchOnDevice(std::vector<MCParticle> &localParticles, rank_t bufferRank, MonteCarloStepFinalData &stepData, bool &isEmpty);
+    bool TransportWaveBatch(std::vector<MCParticle> &localParticles, rank_t bufferRank, MonteCarloStepFinalData &stepData, bool &isEmpty);
 
-    void IngestHostParticlesForDevice(std::vector<MCParticle> &arrivals);
+    //! \brief The wave transport, made on first use
+    wave::WaveTransport &WaveTransport();
+
+    void IngestWaveParticles(std::vector<MCParticle> &arrivals);
 
     void CollectHostParticlesForDevice(std::vector<MCParticle> &arrivals);
 
     bool TransportResidentOnDevice(std::vector<MCParticle> &arrivals, MonteCarloStepFinalData &stepData, bool &isEmpty);
 
-    void ApplyDeviceCompletions(gpu::CompletedBatch &completed,
-                                MonteCarloStepFinalData &stepData,
-                                bool transportInFlight = false);
+    void ApplyWaveCompletions(wave::CompletedBatch &completed, MonteCarloStepFinalData &stepData);
 
     void DrainDeviceCensus(MonteCarloStepFinalData &stepData);
-#endif // STORM_WITH_GPU
 
     void PutSelfParticles(std::vector<MCParticle> &&particles);
 

@@ -122,7 +122,7 @@ public:
                 return;
             }
             this->checkThinnedGrid();
-            owner_.initializeComptonMatrixGenerator();
+            this->initializeComptonMatrixGenerator();
             const std::size_t Ncells = owner_.componentGrid().GetPointNo();
             owner_.comptonData_.assign(Ncells, ComptonCellData{});
             for(std::size_t i = 0; i < Ncells; ++i)
@@ -135,7 +135,7 @@ public:
                 const auto &tracers = owner_.traits_.tracers(cell);
                 const auto &tracerNames = owner_.traits_.tracerNames(cell);
                 data.cv = owner_.eos_->dT2cv(
-                    owner_.density(i), cell.temperature, tracers, tracerNames);
+                    owner_.lifecycleProcess_->density(i), cell.temperature, tracers, tracerNames);
                 if(!std::isfinite(data.cv) || data.cv <= 0.0)
                 {
                     StormError eo("RadiationIMC Compton precompute requires positive heat capacity");
@@ -184,7 +184,7 @@ public:
                     data.planckOpacity += absorptionOpacity * data.planckFraction[group];
                     data.oldRadiationEnergy[group] = std::max(
                         0.0,
-                        owner_.traits_.groupEnergyPerMass(cell, group) * owner_.density(i));
+                        owner_.traits_.groupEnergyPerMass(cell, group) * owner_.lifecycleProcess_->density(i));
                 }
                 owner_.planckOpacities_[i] = data.planckOpacity;
                 for(std::size_t group = 0; group < NumGroups; ++group)
@@ -194,9 +194,9 @@ public:
                             data.planckFraction[group] / data.planckOpacity
                         : 0.0;
                 }
-                data.planckCdf = owner_.buildSafeComptonCdf(data.planckFraction);
+                data.planckCdf = this->buildSafeComptonCdf(data.planckFraction);
                 data.baseSourceCdf =
-                    owner_.buildSafeComptonCdf(data.baseSourceFraction);
+                    this->buildSafeComptonCdf(data.baseSourceFraction);
                 data.groupCenters = owner_.comptonGroupCenters_;
                 data.groupWidths = owner_.comptonGroupWidths_;
 
@@ -204,9 +204,9 @@ public:
                     owner_.parameters_.comptonUseInduced
                         ? ComptonOccupationMode::RadiationField
                         : ComptonOccupationMode::Zero;
-                owner_.buildComptonMatricesForCell(
+                this->buildComptonMatricesForCell(
                     cell, i, occupationMode, data);
-                owner_.recomputeComptonContractions(data);
+                this->recomputeComptonContractions(data);
                 double gamma = 1.0;
                 if constexpr(radiation_imc_detail::has_member_velocity<CellT>::value)
                 {
@@ -234,12 +234,12 @@ public:
                     {
                         fallbackMode = ComptonOccupationMode::PlanckFunction;
                     }
-                    owner_.buildComptonMatricesForCell(
+                    this->buildComptonMatricesForCell(
                         cell, i, fallbackMode, data);
                     data.useNZero = fallbackMode == ComptonOccupationMode::Zero;
                     data.usePlanckInduced =
                         fallbackMode == ComptonOccupationMode::PlanckFunction;
-                    owner_.recomputeComptonContractions(data);
+                    this->recomputeComptonContractions(data);
                     denominator = 1.0 + data.beta * cdtEff * data.Gamma;
                 }
                 if(!std::isfinite(denominator) || denominator <= 0.0)
@@ -273,9 +273,9 @@ public:
                 {
                     this->limitThinnedContraction(data, sourceDt);
                 }
-                owner_.buildComptonEventData(data);
-                owner_.buildComptonSources(sourceDt, data);
-                owner_.computeComptonRiskForCell(sourceDt, data);
+                this->buildComptonEventData(data);
+                this->buildComptonSources(sourceDt, data);
+                this->computeComptonRiskForCell(sourceDt, data);
                 data.active = true;
             }
     }
@@ -316,7 +316,7 @@ public:
                     owner_.parameters_.comptonMatrixSamples,
                     true,
                     1);
-                core->SetTables(owner_.buildComptonTemperatures());
+                core->SetTables(this->buildComptonTemperatures());
                 owner_.comptonMatrixGen_ = std::make_unique<ComptonTableBackend<NumGroups>>(std::move(core));
             }
             owner_.comptonGroupsInitialized_ = true;
@@ -385,7 +385,7 @@ public:
             bool const usePlanckLTE =
                 occupationMode == ComptonOccupationMode::PlanckFunction;
             double const lteTemperature = usePlanckLTE
-                ? owner_.computeLteTemperature(cell, cellIndex) : cell.temperature;
+                ? this->computeLteTemperature(cell, cellIndex) : cell.temperature;
             GroupArray ltePlanckFractions{};
             if(usePlanckLTE)
             {
@@ -499,7 +499,7 @@ public:
             double lastGroupDownScatter = 0.0;
             owner_.comptonMatrixGen_->GetTauMatrix(
                 temperature,
-                std::max(0.0, owner_.density(cellIndex)),
+                std::max(0.0, owner_.lifecycleProcess_->density(cellIndex)),
                 1.0,
                 1.0,
                 data.tau,
@@ -568,7 +568,7 @@ public:
         const CellT &cell, std::size_t cellIndex) const
     {
 
-            double const rho = owner_.density(cellIndex);
+            double const rho = owner_.lifecycleProcess_->density(cellIndex);
             if(!(rho > 0.0) || !std::isfinite(rho))
             {
                 return cell.temperature;
@@ -580,7 +580,7 @@ public:
                 radiationSpecificEnergy = std::max(0.0, cell.Erad);
             }
             double const totalSpecificEnergy =
-                owner_.specificInternalEnergy(cellIndex) + radiationSpecificEnergy;
+                owner_.lifecycleProcess_->specificInternalEnergy(cellIndex) + radiationSpecificEnergy;
             if(!(totalSpecificEnergy > 0.0) || !std::isfinite(totalSpecificEnergy))
             {
                 return cell.temperature;
@@ -740,7 +740,7 @@ public:
                 // An in-group scattering only changes direction. For such a scattering, induced scattering into
                 // and out of a direction cancel exactly, so the rate has no (1 + n) factor.
                 data.comptonInGroupRate[source] = std::max(0.0, data.tau[source][source]);
-                data.targetCdf[source] = owner_.buildSafeComptonCdf(weights);
+                data.targetCdf[source] = this->buildSafeComptonCdf(weights);
                 data.implicitEventCdf[source] = data.targetCdf[source];
                 double baseOpacity = 0.0;
                 for(std::size_t target = 0; target < NumGroups; ++target)
@@ -937,8 +937,8 @@ public:
             {
                 return sourceGroup;
             }
-            return owner_.sampleComptonCdf(
-                data.targetCdf[sourceGroup], owner_.randomUnitOpen(particle));
+            return this->sampleComptonCdf(
+                data.targetCdf[sourceGroup], owner_.lifecycleProcess_->randomUnitOpen(particle));
     }
 
     void addComptonMaterialExchange(
@@ -949,7 +949,7 @@ public:
             {
                 return;
             }
-            owner_.tallyMaterialEnergy(cellIndex, energy);
+            owner_.lifecycleProcess_->tallyMaterialEnergy(cellIndex, energy);
     }
 
     // Packets per group of a cell's Compton emission (base source), with the
@@ -1108,7 +1108,7 @@ public:
                 throw StormError("RadiationIMC received an invalid Compton target group");
             }
             double frequency = owner_.comptonGroupCenters_[group];
-            owner_.clampFrequencyToBounds(frequency);
+            owner_.lifecycleProcess_->clampFrequencyToBounds(frequency);
             return frequency;
     }
 
@@ -1517,7 +1517,7 @@ public:
     {
 
             double frequency = particle.frequency * dopplerShift;
-            owner_.clampFrequencyToBounds(frequency);
+            owner_.lifecycleProcess_->clampFrequencyToBounds(frequency);
             return owner_.opacity_->findGroup(frequency, owner_.energyBoundaries_);
     }
 
@@ -1552,7 +1552,7 @@ public:
             // frequency outside the grid re-enters, photons kept, in transport.
             if(!this->thinnedEvents())
             {
-                owner_.clampFrequencyToBounds(particle.frequency);
+                owner_.lifecycleProcess_->clampFrequencyToBounds(particle.frequency);
             }
     }
 
@@ -1589,7 +1589,7 @@ public:
                 }
             }
             std::size_t const targetGroup = inGroup ? sourceGroup
-                : owner_.sampleComptonTarget(data, sourceGroup, particle);
+                : this->sampleComptonTarget(data, sourceGroup, particle);
             if((!inGroup && targetGroup == sourceGroup) || targetGroup >= NumGroups)
             {
                 throw StormError("RadiationIMC Compton CDF returned an invalid target group");
@@ -1606,7 +1606,7 @@ public:
                 {
                     throw StormError("RadiationIMC Compton backend returned an invalid angle CDF");
                 }
-                double const random = owner_.randomUnitOpen(particle);
+                double const random = owner_.lifecycleProcess_->randomUnitOpen(particle);
                 std::size_t iteratorBin = 0;
                 auto const iterator = std::upper_bound(
                     angleCdf.begin(), angleCdf.end(), random);
@@ -1628,7 +1628,7 @@ public:
                 double const sine = std::sqrt(
                     std::max(0.0, 1.0 - cosine * cosine));
                 double const pi = 3.141592653589793238462643383279502884;
-                double const phi = 2.0 * pi * owner_.randomUnitOpen(particle);
+                double const phi = 2.0 * pi * owner_.lifecycleProcess_->randomUnitOpen(particle);
                 double const speed = fastabs(oldVelocity);
                 PointT const oldDirection = speed > 0.0
                     ? oldVelocity / speed : PointT(0.0, 0.0, 1.0);
@@ -1655,7 +1655,7 @@ public:
             }
             else
             {
-                particle.velocity = owner_.sampleScatterVelocity(cell, particle);
+                particle.velocity = owner_.lifecycleProcess_->sampleScatterVelocity(cell, particle);
             }
 
             // An in-group scattering changes only the direction.
@@ -1674,7 +1674,7 @@ public:
                 compton_thinned::Diagnostics &diagnostics = owner_.comptonThinnedDiagnostics_;
                 ++diagnostics.events;
                 double const expectedWeight = oldWeight * data.comptonMh[sourceGroup];
-                if(owner_.randomUnitOpen(particle) >= data.thinnedJumpProbability[sourceGroup])
+                if(owner_.lifecycleProcess_->randomUnitOpen(particle) >= data.thinnedJumpProbability[sourceGroup])
                 {
                     return oldWeight - expectedWeight;
                 }
@@ -1715,7 +1715,7 @@ public:
             }
             double const newWeight = oldWeight * eventMultiplier;
             particle.weight = newWeight;
-            particle.frequency = owner_.frequencyForComptonGroup(targetGroup);
+            particle.frequency = this->frequencyForComptonGroup(targetGroup);
             return oldWeight - newWeight;
     }
 
@@ -2625,12 +2625,12 @@ public:
         }
         if(!owner_.parameters_.noHydroFeedback && !owner_.parameters_.postProcess.enabled)
         {
-            owner_.tallyMaterialEnergy(cellIndex, work);
+            owner_.lifecycleProcess_->tallyMaterialEnergy(cellIndex, work);
             if constexpr(radiation_imc_detail::has_member_momentum<ExtensivesT>::value)
             {
                 if(owner_.parameters_.withHydro && !owner_.parameters_.diffusionPressureGradient)
                 {
-                    owner_.tallyMomentum(cellIndex, particle.velocity * (work * owner_.inverseLightSpeedSquared()));
+                    owner_.lifecycleProcess_->tallyMomentum(cellIndex, particle.velocity * (work * owner_.inverseLightSpeedSquared()));
                 }
             }
         }
@@ -2851,7 +2851,7 @@ public:
                 {
                     // The gas pays the comoving energy X: lab (-gamma X, -gamma X v/c^2).
                     auto const [velocity, gamma] = this->comptonTransportFrame(cellIndex);
-                    owner_.applyMaterialExchange(
+                    owner_.lifecycleProcess_->applyMaterialExchange(
                         cellIndex, -gamma * ledger, velocity * (-gamma * ledger * owner_.inverseLightSpeedSquared()));
                     owner_.comptonGasSettlement_[cellIndex] = -ledger;
                     continue;
@@ -3152,7 +3152,7 @@ public:
                     if(group < NumGroups)
                     {
                         particle.weight *= plan[particle.cellIndex][group].packetScale;
-                        owner_.setInitialWeightFromWeight(particle);
+                        owner_.lifecycleProcess_->setInitialWeightFromWeight(particle);
                     }
                 }
                 iterator = particle.weight > 0.0 ? iterator + 1 : particles.erase(iterator);
@@ -3192,11 +3192,11 @@ public:
                     double const packetWeight = deficits[group] / static_cast<double>(packetCount);
                     for(std::size_t packetIndex = 0; packetIndex < packetCount; ++packetIndex)
                     {
-                        MCParticle particle = owner_.generateSingleParticle(cellIndex, owner_.cells_[cellIndex]);
-                        owner_.setPacketFromComovingState(
+                        MCParticle particle = owner_.sourceProcess_->generateSingleParticle(cellIndex, owner_.cells_[cellIndex]);
+                        this->setPacketFromComovingState(
                             particle, owner_.cells_[cellIndex], plan[cellIndex][group].spawnPhotonEnergy,
                             packetWeight);
-                        owner_.setInitialWeightFromWeight(particle);
+                        owner_.lifecycleProcess_->setInitialWeightFromWeight(particle);
                         particles.push_back(particle);
                         ++diagnostics.reconcileSpawns;
                     }
@@ -3263,7 +3263,7 @@ public:
                     closureMomentum = PointT{};
                 }
                 diagnostics.closureEnergy += std::abs(closureEnergy);
-                owner_.applyMaterialExchange(cellIndex, closureEnergy, closureMomentum);
+                owner_.lifecycleProcess_->applyMaterialExchange(cellIndex, closureEnergy, closureMomentum);
             }
         }
         else
@@ -3609,7 +3609,7 @@ public:
                     if(group < NumGroups)
                     {
                         particle.weight *= scale[particle.cellIndex][group];
-                        owner_.setInitialWeightFromWeight(particle);
+                        owner_.lifecycleProcess_->setInitialWeightFromWeight(particle);
                     }
                 }
                 if(!(particle.weight > 0.0))
@@ -3711,14 +3711,14 @@ public:
                     for(std::size_t packetIndex = 0;
                         packetIndex < packetCount; ++packetIndex)
                     {
-                        MCParticle particle = owner_.generateSingleParticle(
+                        MCParticle particle = owner_.sourceProcess_->generateSingleParticle(
                             cellIndex, owner_.cells_[cellIndex]);
-                        owner_.setPacketFromComovingState(
+                        this->setPacketFromComovingState(
                             particle,
                             owner_.cells_[cellIndex],
-                            owner_.frequencyForComptonGroup(group),
+                            this->frequencyForComptonGroup(group),
                             packetWeight);
-                        owner_.setInitialWeightFromWeight(particle);
+                        owner_.lifecycleProcess_->setInitialWeightFromWeight(particle);
                         particles.push_back(particle);
                     }
                 }

@@ -104,13 +104,13 @@ int main(int argc, char **argv)
             std::make_shared<STORM::CombPopulationControl<Vector3D, Grid>>(grid, census, 5.);
 #ifdef STORM_WITH_MPI
         STORM::MonteCarloManager<Vector3D, Grid, IMC> manager =
-            STORM::CreateMonteCarloManager<Vector3D, Grid>(grid, physics, pop, bc, STORM::ManagerType::P2P);
+            STORM::CreateMonteCarloManager<Vector3D, Grid>(grid, physics, pop, bc, STORM::ManagerType::RDMA);
 #else
         STORM::MonteCarloManager<Vector3D, Grid, IMC> manager(grid, physics, pop, bc);
 #endif
         // The initial radiation is a 0.01 keV Planck spectrum, not the
         // opacity-weighted spectrum used for thermal material emission.
-        manager.getParticles() = physics->generateInitialParticles(4);
+        manager.getParticles() = physics->sourceProcess_->generateInitialParticles(4);
         for(STORM::Particle<Vector3D> &packet : manager.getParticles())
         {
             packet.frequency = bc->BlackbodyEnergy(.01);

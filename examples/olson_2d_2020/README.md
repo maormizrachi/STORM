@@ -82,13 +82,11 @@ relative error is **0.0579%**. The original campaign reported a checker-path
 failure; these comparisons were rerun on the saved output after fixing that
 path, without rerunning the simulation.
 
-Inputs, metrics, and provenance are retained in
-[results/regression_20260910_192213](results/regression_20260910_192213).
-Regenerate the figure with:
+Regenerate the figure from a run's output directory with:
 
 ```bash
-python3 compare.py results/regression_20260910_192213 --check
-cp results/regression_20260910_192213/comparison.png olson_2d_2020.png
+python3 compare.py <output-dir> --check
+cp <output-dir>/comparison.png olson_2d_2020.png
 ```
 
 ## Example output

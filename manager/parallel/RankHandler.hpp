@@ -2,32 +2,30 @@
 #define MONTECARLO_RANK_HANDLER_HPP
 
 #include <cassert>
+#include <atomic>
 
 #ifdef STORM_WITH_MPI
 
-#include <vector>
-#include <memory>
-#include <iostream>
-#include <cstdint>
-#include <cstring>
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <cstdint>
+#include <iostream>
 #include <limits>
-#include <numeric>
+#include <memory>
 #include <stdexcept>
-#include <utility>
+#include <vector>
 #include <mpi.h>
 #include <mpi_utils/mpi_commands.hpp>
 #include <rma/DistributedMutex.hpp>
 #include "../../particle/Particle.hpp"
 #include "ReallocationAgent.hpp"
 #include <rma/RMAFactory.hpp>
+#include "../../StormError.hpp"
 #ifdef MEMORY_DEBUG
 #include "misc/memory_debug.hpp"
 #endif
 #include "../MonteCarloConfig.hpp"
-
-#define MPI_INDEX_T MPI_UINT32_T
 
 namespace STORM {
 
@@ -38,14 +36,35 @@ public:
     using index_t = uint32_t;
     using MCParticle = MonteCarloParticle<T>;
 
-    RankHandler(size_t buffsize, const MPI_Comm &comm_world, const MPI_Comm &private_comm, std::shared_ptr<ReallocationAgent> &reallocationAgent, RDMA_Type rdma_type = RDMA_Type::AUTO_RDMA,
-                size_t minimalBuffSize = 50);
-    
+    RankHandler(size_t buffsize, const MPI_Comm &comm_world, const MPI_Comm &private_comm,
+                 std::shared_ptr<ReallocationAgent> &reallocationAgent,
+                 RDMA_Type rdma_type = RDMA_Type::AUTO_RDMA,
+                 size_t minimalBuffSize = 50);
+
     ~RankHandler();
-    
+
     bool TransferParticles(const std::vector<MCParticle> &particles);
 
-    void RemoveParticles(const std::vector<size_t> &indicesInToHandle, size_t num);
+    bool TransferParticles(const MCParticle *particles, size_t particlesNum, uint32_t source_lkey = 0);
+
+    void BeginFixedStep();
+    void EndFixedStep();
+    size_t TransferParticlePrefix(const MCParticle *particles, size_t count, uint32_t source_lkey = 0);
+    size_t NextPeerCapacity() const { return nextPeerCapacity; }
+
+    size_t LocalSize(void) const;
+
+    bool LocalEmpty(void) const;
+
+    void DetachLocalParticles(std::vector<MCParticle> &result);
+
+    void AppendLocalParticles(const MCParticle *particles, size_t particlesNum);
+
+    template<typename Writer>
+    void AppendLocalParticles(size_t particlesNum, const Writer &writer);
+
+    template<typename Func>
+    void ForEachLocalParticle(const Func &func);
 
     void Reset(void);
 
@@ -58,18 +77,35 @@ public:
 
     size_t buffsize, peer_buffsize;
     MCParticle *particles;
-    index_t *av;
-    index_t *th;
 
 private:
-    int lengths_storage[2]; // [0] = av_length, [1] = th_length
+    static constexpr size_t HEAD_INDEX = 0;
+    static constexpr size_t TAIL_INDEX = 1;
+    static constexpr size_t BUFFER_ADDR_INDEX = 2;
+    static constexpr size_t BUFFER_RKEY_INDEX = 3;
+    static constexpr size_t BUFFER_COUNT_INDEX = 4;
+    static constexpr size_t BUFFER_GENERATION_INDEX = 5;
+    static constexpr size_t QUEUE_STORAGE_SIZE = 6;
+    uint64_t queue_storage[QUEUE_STORAGE_SIZE];
+    uint64_t buffer_generation;
+    bool fixedStepActive = false;
+    uint64_t producerTail = 0, cachedHead = 0;
+    size_t nextPeerCapacity = 0;
+
+    void SynchronizeLocalQueueForRead(void) const;
+    void SynchronizeLocalParticlesForRead(void) const;
+    void PublishLocalQueueCounter(void);
+    void PublishLocalBufferInfo(void);
+    void RefreshPeerBufferInfo(void);
+    void LinearizeLocalParticles(size_t localCount, size_t oldBuffSize);
+
 public:
-    volatile int &av_length;
-    volatile int &th_length;
+    volatile uint64_t &head;
+    volatile uint64_t &tail;
 
     std::shared_ptr<ReallocationAgent> &reallocationAgent;
-    
-    void Reallocate(double factor);
+
+    void Reallocate(double factor, size_t requiredBuffSize = 0);
 
     ReallocationMetadata LocalReallocate(double factor);
 
@@ -77,14 +113,19 @@ public:
 
     bool UsesAsyncReallocation(void) const;
 
+    bool SupportsPersistentSendSourceRegistration(void) const;
+
     bool SupportsShrinkingReallocation(void) const;
 
-    // todo: necessary?
+    typename RemoteMemoryAgent<MCParticle>::SourceRegistration RegisterSendSource(const MCParticle *particles, size_t particlesNum);
+
+    void DeregisterSendSource(uint64_t handle);
+
     inline void LockSelfBuffer(void)
     {
         if(this->size_internal > 1)
         {
-            this->localTHMutex->Lock();
+            this->localListMutex->Lock();
         }
     }
 
@@ -92,20 +133,7 @@ public:
     {
         if(this->size_internal > 1)
         {
-            this->localTHMutex->Unlock();
-        }
-    }
-
-    inline void MakeProgress(void)
-    {
-        if(this->size_internal > 1)
-        {
-            this->particles_agent->MakeProgress();
-            this->av_agent->MakeProgress();
-            this->th_agent->MakeProgress();
-            this->lengths_agent->MakeProgress();
-            this->localTHMutex->MakeProgress();
-            this->remoteTHMutex->MakeProgress();
+            this->localListMutex->Unlock();
         }
     }
 
@@ -114,37 +142,22 @@ public:
 
 private:
     std::unique_ptr<RemoteMemoryAgent<MCParticle>> particles_agent;
-    std::unique_ptr<RemoteMemoryAgent<index_t>> av_agent;
-    std::unique_ptr<RemoteMemoryAgent<index_t>> th_agent;
-    std::unique_ptr<RemoteMemoryAgent<int>> lengths_agent;
-    std::shared_ptr<DistributedMutex> localTHMutex;
-    std::shared_ptr<DistributedMutex> remoteTHMutex;
+    std::unique_ptr<RemoteMemoryAgent<uint64_t>> lengths_agent;
+    std::unique_ptr<MCParticle[]> local_particles_storage;
+    std::shared_ptr<DistributedMutex> localListMutex;
+    std::shared_ptr<DistributedMutex> remoteListMutex;
     RDMA_Type rdma_type;
     bool destroyed;
-    MPI_Group group_world, group_internal;
-    std::vector<index_t> transferAvailIndices;
-    std::vector<MCParticle> transferOrderedParticles;
-    uint32_t transferAvailIndicesLkey = 0;
-    uint64_t transferAvailIndicesRegHandle = 0;
-    const index_t *transferAvailIndicesRegPtr = nullptr;
-    uint32_t transferOrderedParticlesLkey = 0;
-    uint64_t transferOrderedParticlesRegHandle = 0;
-    const MCParticle *transferOrderedParticlesRegPtr = nullptr;
-
-    #ifdef ADVANCED_STORM_DEBUG
-    void ValidateArraysContents(void) const;
-
-    void ValidateRemoteArraysContents(void);
-    #endif // ADVANCED_STORM_DEBUG
 };
 
 template<typename T, typename Grid>
-RankHandler<T, Grid>::RankHandler(size_t buffsize, const MPI_Comm &comm_world, const MPI_Comm &private_comm, std::shared_ptr<ReallocationAgent> &reallocationAgent, RDMA_Type rdma_type,
-                                  size_t minimalBuffSize):
+RankHandler<T, Grid>::RankHandler(size_t buffsize, const MPI_Comm &comm_world, const MPI_Comm &private_comm,
+                                    std::shared_ptr<ReallocationAgent> &reallocationAgent,
+                                    RDMA_Type rdma_type, size_t minimalBuffSize):
     comm_world(comm_world), comm(private_comm), buffsize(buffsize),
-    lengths_storage{0, 0},
-    av_length(lengths_storage[0]), th_length(lengths_storage[1]),
-    rdma_type(rdma_type), destroyed(false), reallocationAgent(reallocationAgent),
+    particles(nullptr), queue_storage{}, buffer_generation(0),
+    head(queue_storage[HEAD_INDEX]), tail(queue_storage[TAIL_INDEX]),
+    reallocationAgent(reallocationAgent), rdma_type(rdma_type), destroyed(false),
     minimalBuffSize(minimalBuffSize)
 {
 
@@ -154,10 +167,10 @@ RankHandler<T, Grid>::RankHandler(size_t buffsize, const MPI_Comm &comm_world, c
     MPI_Comm_size(this->comm_world, &this->size_world);
     MPI_Comm_rank(this->comm, &this->rank_internal);
     MPI_Comm_size(this->comm, &this->size_internal);
-    
+
     assert(this->size_internal == 2 or this->size_internal == 1);
     assert(this->rank_internal == 0 or this->rank_internal == 1);
-    
+
     this->requestedFactor = 1;
 
     if(this->size_internal > 1)
@@ -165,57 +178,36 @@ RankHandler<T, Grid>::RankHandler(size_t buffsize, const MPI_Comm &comm_world, c
         this->other_rank = 1 - this->rank_internal;
 
         this->particles_agent = RMAFactory::CreateResizable<MCParticle>(this->rdma_type, this->buffsize, this->comm);
-        this->av_agent = RMAFactory::CreateResizable<index_t>(this->rdma_type, this->buffsize, this->comm);
-        this->th_agent = RMAFactory::CreateResizable<index_t>(this->rdma_type, this->buffsize, this->comm);
-        this->lengths_agent = RMAFactory::CreateOver<int>(this->rdma_type, this->lengths_storage, 2, this->comm);
+        this->lengths_agent = RMAFactory::CreateOver<uint64_t>(this->rdma_type, this->queue_storage,
+                                                               QUEUE_STORAGE_SIZE, this->comm);
 
         this->particles = this->particles_agent->GetLocalPointer();
-        this->av = this->av_agent->GetLocalPointer();
-        this->th = this->th_agent->GetLocalPointer();
-        
-        // initialize mutexes
+        this->PublishLocalBufferInfo();
+
         std::shared_ptr<DistributedMutex> rank0Mutex = std::make_shared<DistributedMutex>(comm, 0, this->rdma_type);
         std::shared_ptr<DistributedMutex> rank1Mutex = std::make_shared<DistributedMutex>(comm, 1, this->rdma_type);
-        this->localTHMutex = (this->rank_internal == 0)? rank0Mutex : rank1Mutex;
-        this->remoteTHMutex = (this->rank_internal == 0)? rank1Mutex : rank0Mutex;
+        this->localListMutex = (this->rank_internal == 0)? rank0Mutex : rank1Mutex;
+        this->remoteListMutex = (this->rank_internal == 0)? rank1Mutex : rank0Mutex;
         this->Reset();
         MPI_Barrier(this->comm);
     }
     else
     {
         this->other_rank = 0;
-        this->particles = new MCParticle[this->buffsize];
-        this->av = new index_t[this->buffsize];
-        this->th = new index_t[this->buffsize];
-        this->lengths_storage[0] = static_cast<int>(this->buffsize);
-        std::iota(this->av, this->av + this->buffsize, 0);
+        this->local_particles_storage =
+            std::make_unique<MCParticle[]>(std::max<size_t>(this->buffsize, 1));
+        this->particles = this->local_particles_storage.get();
+        this->Reset();
     }
 
     if(this->size_internal > 1)
     {
-        MPI_Sendrecv(&this->buffsize, 1, MPI_UNSIGNED_LONG_LONG, this->other_rank, 0, &this->peer_buffsize, 1, MPI_UNSIGNED_LONG_LONG, this->other_rank, 0, this->comm, MPI_STATUS_IGNORE);
-        MPI_Sendrecv(&this->rank_world, 1, MPI_INT, this->other_rank, 0, &this->peer_rank_world, 1, MPI_INT, this->other_rank, 0, this->comm, MPI_STATUS_IGNORE);
-
-        MPI_Comm_group(this->comm_world, &this->group_world);
-        MPI_Comm_group(this->comm, &this->group_internal);
-
-        // int ranks_in_group[2] = {this->rank_internal, this->other_rank};
-        // int ranks_in_world[2];
-        // MPI_Group_translate_ranks(this->group_internal, 2, ranks_in_group, this->group_world, ranks_in_world);
-        // if(ranks_in_world[0] != this->rank_world)
-        // {
-        //     // STORMError eo("RankHandler constructor: ranks translation failed");
-        //     // eo.addEntry("Real rank", ranks_in_world[0]);
-        //     // eo.addEntry("Expected rank", this->rank_world);
-        //     // eo.addEntry("Peer rank", this->peer_rank_world);
-        //     // throw eo;
-        //     std::cout << "RankHandler constructor: ranks translation failed" << std::endl;
-        //     std::cout << "Real rank " << ranks_in_world[0] << std::endl;
-        //     std::cout << "Real other rank " << ranks_in_world[1] << std::endl;
-        //     std::cout << "Expected rank " << this->rank_world << std::endl;
-        //     std::cout << "Peer rank " << this->peer_rank_world << std::endl;
-        // }
-        // assert(ranks_in_world[1] == this->peer_rank_world);
+        MPI_Sendrecv(&this->buffsize, 1, MPI_UNSIGNED_LONG_LONG, this->other_rank, 0,
+                     &this->peer_buffsize, 1, MPI_UNSIGNED_LONG_LONG, this->other_rank, 0,
+                     this->comm, MPI_STATUS_IGNORE);
+        MPI_Sendrecv(&this->rank_world, 1, MPI_INT, this->other_rank, 0,
+                     &this->peer_rank_world, 1, MPI_INT, this->other_rank, 0,
+                     this->comm, MPI_STATUS_IGNORE);
     }
     else
     {
@@ -229,53 +221,49 @@ RankHandler<T, Grid>::RankHandler(size_t buffsize, const MPI_Comm &comm_world, c
 template<typename T, typename Grid>
 void RankHandler<T, Grid>::Reset(void)
 {
-    this->av_length = static_cast<int>(this->buffsize);
-    this->th_length = 0;
-    std::fill(this->th, this->th + this->buffsize, std::numeric_limits<index_t>::max());
-    std::iota(this->av, this->av + this->buffsize, 0);
+    if(this->fixedStepActive)
+    {
+        throw std::runtime_error("RankHandler::Reset during fixed transport step");
+    }
+    this->head = 0;
+    this->tail = 0;
+    this->PublishLocalQueueCounter();
 }
 
 template<typename T, typename Grid>
 void RankHandler<T, Grid>::Destroy(void)
 {
+    if(this->fixedStepActive)
+    {
+        throw std::runtime_error("RankHandler::Destroy during fixed transport step");
+    }
     if(this->destroyed)
     {
         return;
     }
 
-    #ifdef STORM_WITH_MPI
     if(this->size_internal > 1)
     {
-        if(this->transferOrderedParticlesRegHandle)
-        {
-            this->particles_agent->DeregisterExternalSource(this->transferOrderedParticlesRegHandle);
-            this->transferOrderedParticlesRegHandle = 0;
-        }
-        if(this->transferAvailIndicesRegHandle)
-        {
-            this->th_agent->DeregisterExternalSource(this->transferAvailIndicesRegHandle);
-            this->transferAvailIndicesRegHandle = 0;
-        }
+        // A handler may be retired and its storage reused for a different
+        // peer after a rebalance. Complete every operation that can still
+        // name this peer's memory before either endpoint unregisters it.
+        // The barrier is on the old pair communicator, so both OFI/IBV MRs
+        // and MPI windows remain valid until both endpoints have quiesced.
+        this->particles_agent->QuiesceTarget(this->other_rank);
+        this->lengths_agent->QuiesceTarget(this->other_rank);
+        MPI_Barrier(this->comm);
         this->particles_agent->Free();
-        this->av_agent->Free();
-        this->th_agent->Free();
         this->lengths_agent->Free();
-        MPI_Group_free(&this->group_world);
-        MPI_Group_free(&this->group_internal);
-        DistributedMutex *mutex1 = (this->rank_internal == 0)? this->localTHMutex.get() : this->remoteTHMutex.get();
-        DistributedMutex *mutex2 = (this->rank_internal == 1)? this->localTHMutex.get() : this->remoteTHMutex.get();
+        DistributedMutex *mutex1 = (this->rank_internal == 0)? this->localListMutex.get() : this->remoteListMutex.get();
+        DistributedMutex *mutex2 = (this->rank_internal == 1)? this->localListMutex.get() : this->remoteListMutex.get();
         mutex1->Destroy();
         mutex2->Destroy();
     }
     else
     {
-    #endif // STORM_WITH_MPI
-        delete[] this->particles;
-        delete[] this->av;
-        delete[] this->th;
-    #ifdef STORM_WITH_MPI
+        this->local_particles_storage.reset();
+        this->particles = nullptr;
     }
-    #endif // STORM_WITH_MPI
     this->destroyed = true;
 }
 
@@ -291,457 +279,358 @@ RankHandler<T, Grid>::~RankHandler()
     }
 }
 
-#ifdef ADVANCED_STORM_DEBUG
 template<typename T, typename Grid>
-void RankHandler<T, Grid>::ValidateArraysContents(void) const
+void RankHandler<T, Grid>::SynchronizeLocalQueueForRead(void) const
 {
-    // if(this->localTHMutex != nullptr)
-    // {
-    //     this->localTHMutex->Lock();
-    // }
-        
-    boost::container::flat_map<index_t, size_t> avMap;
-    int av_length = this->av_length;
-    for(int i = 0; i < av_length; i++)
+    if(this->size_internal > 1 and this->lengths_agent)
     {
-        index_t avValue = this->av[i];
-        if(avValue >= this->buffsize)
-        {
-            STORMError eo("RankHandler::ValidateArraysContents: AV value is out of bounds");
-            eo.addEntry("AV value", avValue);
-            eo.addEntry("AV index", i);
-            eo.addEntry("AV length", av_length);
-            eo.addEntry("Buffer size", this->buffsize);
-            eo.addEntry("My Rank", this->rank_world);
-            eo.addEntry("Peer Rank", this->peer_rank_world);
-            throw eo;
-        }
-        if(avMap.find(avValue) != avMap.end())
-        {
-            STORMError eo("RankHandler::ValidateArraysContents: AV value is duplicated");
-            eo.addEntry("AV value", avValue);
-            eo.addEntry("AV index", i);
-            eo.addEntry("Previously In Index", avMap[avValue]);
-            eo.addEntry("AV length", av_length);
-            eo.addEntry("Buffer size", this->buffsize);
-            eo.addEntry("My Rank", this->rank_world);
-            eo.addEntry("Peer Rank", this->peer_rank_world);
-            throw eo;
-        }
-        avMap[avValue] = i;
+        this->lengths_agent->SyncLocal();
     }
-
-    boost::container::flat_map<index_t, size_t> thMap;
-    int th_length = this->th_length;
-    for(int i = 0; i < th_length; i++)
-    {
-        index_t thValue = this->th[i];
-        if(thValue >= this->buffsize)
-        {
-            STORMError eo("RankHandler::ValidateArraysContents: TH value is out of bounds");
-            eo.addEntry("TH value", thValue);
-            eo.addEntry("TH index", i);
-            eo.addEntry("TH length", th_length);
-            eo.addEntry("Buffer size", this->buffsize);
-            eo.addEntry("My Rank", this->rank_world);
-            eo.addEntry("Peer Rank", this->peer_rank_world);
-            throw eo;
-        }
-        if(thMap.find(thValue) != thMap.end())
-        {
-            STORMError eo("RankHandler::ValidateArraysContents: TH value is duplicated");
-            eo.addEntry("TH value", thValue);
-            eo.addEntry("TH index", i);
-            eo.addEntry("Previously In Index", thMap[thValue]);
-            eo.addEntry("TH length", th_length);
-            eo.addEntry("Buffer size", this->buffsize);
-            eo.addEntry("My Rank", this->rank_world);
-            eo.addEntry("Peer Rank", this->peer_rank_world);
-            throw eo;
-        }
-        if(avMap.find(thValue) != avMap.end())
-        {
-            STORMError eo("RankHandler::ValidateArraysContents: TH value is in AV");
-            eo.addEntry("Value", thValue);
-            eo.addEntry("TH index", i);
-            eo.addEntry("AV index", avMap[thValue]);
-            eo.addEntry("TH length", th_length);
-            eo.addEntry("AV length", av_length);
-            eo.addEntry("The Particle Index", this->th[i]);
-            eo.addEntry("The Particle", this->particles[this->th[i]]);
-            eo.addEntry("Buffer size", this->buffsize);
-            eo.addEntry("My Rank", this->rank_world);
-            eo.addEntry("Peer Rank", this->peer_rank_world);
-            throw eo;
-        }
-        thMap[thValue] = i;
-    }
-
-    // if(this->localTHMutex != nullptr)
-    // {
-    //     this->localTHMutex->Unlock();
-    // }
+    std::atomic_thread_fence(std::memory_order_acquire);
 }
 
 template<typename T, typename Grid>
-void RankHandler<T, Grid>::ValidateRemoteArraysContents(void)
+void RankHandler<T, Grid>::SynchronizeLocalParticlesForRead(void) const
 {
-    static std::vector<index_t> remoteAV;
-    static std::vector<index_t> remoteTH;
-
-    int lengths[2];
-    this->lengths_agent->Get(lengths, 2, this->other_rank, 0);
-    int av_length = lengths[0];
-    int th_length = lengths[1];
-
-    if(remoteAV.size() < static_cast<size_t>(av_length))
+    if(this->size_internal > 1 and this->particles_agent)
     {
-        remoteAV.resize(av_length);
+        this->particles_agent->SyncLocal();
     }
-    this->av_agent->Get(remoteAV.data(), av_length, this->other_rank, 0);
-
-    if(remoteTH.size() < static_cast<size_t>(th_length))
-    {
-        remoteTH.resize(th_length);
-    }
-    this->th_agent->Get(remoteTH.data(), th_length, this->other_rank, 0);
-
-    // get AV and TH
-    boost::container::flat_map<index_t, size_t> avMap;
-    for(int i = 0; i < av_length; i++)
-    {
-        index_t avValue = remoteAV[i];
-        if(avValue >= this->peer_buffsize)
-        {
-            STORMError eo("RankHandler::ValidateRemoteArraysContents: Remote AV value is out of bounds");
-            eo.addEntry("AV value", avValue);
-            eo.addEntry("AV index", i);
-            eo.addEntry("AV length", av_length);
-            eo.addEntry("Remote Buffer size", this->peer_buffsize);
-            eo.addEntry("My Rank", this->rank_world);
-            eo.addEntry("Peer Rank", this->peer_rank_world);
-            throw eo;
-        }
-        if(avMap.find(avValue) != avMap.end())
-        {
-            STORMError eo("RankHandler::ValidateRemoteArraysContents: Remote AV value is duplicated");
-            eo.addEntry("AV value", avValue);
-            eo.addEntry("AV index", i);
-            eo.addEntry("Previously In Index", avMap[avValue]);
-            eo.addEntry("AV length", av_length);
-            eo.addEntry("Remote Buffer size", this->peer_buffsize);
-            eo.addEntry("My Rank", this->rank_world);
-            eo.addEntry("Peer Rank", this->peer_rank_world);
-            throw eo;
-        }
-        avMap[avValue] = i;
-    }
-
-    boost::container::flat_map<index_t, size_t> thMap;
-    for(int i = 0; i < th_length; i++)
-    {
-        index_t thValue = remoteTH[i];
-        if(thValue >= this->peer_buffsize)
-        {
-            STORMError eo("RankHandler::ValidateRemoteArraysContents: Remote TH value is out of bounds");
-            eo.addEntry("TH value", thValue);
-            eo.addEntry("TH index", i);
-            eo.addEntry("TH length", th_length);
-            eo.addEntry("Remote Buffer size", this->peer_buffsize);
-            eo.addEntry("My Rank", this->rank_world);
-            eo.addEntry("Peer Rank", this->peer_rank_world);
-            throw eo;
-        }
-        if(thMap.find(thValue) != thMap.end())
-        {
-            STORMError eo("RankHandler::ValidateRemoteArraysContents: Remote TH value is duplicated");
-            eo.addEntry("TH value", thValue);
-            eo.addEntry("TH index", i);
-            eo.addEntry("Previously In Index", thMap[thValue]);
-            eo.addEntry("TH length", th_length);
-            eo.addEntry("Remote Buffer size", this->peer_buffsize);
-            eo.addEntry("My Rank", this->rank_world);
-            eo.addEntry("Peer Rank", this->peer_rank_world);
-            throw eo;
-        }
-        if(avMap.find(thValue) != avMap.end())
-        {
-            STORMError eo("RankHandler::ValidateRemoteArraysContents: Remote TH value is in AV");
-            eo.addEntry("Value", thValue);
-            eo.addEntry("TH index", i);
-            eo.addEntry("AV index", avMap[thValue]);
-            eo.addEntry("TH length", th_length);
-            eo.addEntry("AV length", av_length);
-            eo.addEntry("Remote Buffer size", this->peer_buffsize);
-            eo.addEntry("My Rank", this->rank_world);
-            eo.addEntry("Peer Rank", this->peer_rank_world);
-            throw eo;
-        }
-        thMap[thValue] = i;
-    }
+    std::atomic_thread_fence(std::memory_order_acquire);
 }
-#endif // ADVANCED_STORM_DEBUG
 
 template<typename T, typename Grid>
-void RankHandler<T, Grid>::RemoveParticles(const std::vector<size_t> &indicesInToHandle, size_t num)
+void RankHandler<T, Grid>::PublishLocalQueueCounter(void)
 {
-    static constexpr index_t inf = std::numeric_limits<index_t>::max();
+    std::atomic_thread_fence(std::memory_order_release);
+    if(this->size_internal > 1 and this->lengths_agent)
+    {
+        this->lengths_agent->SyncLocal();
+    }
+}
 
-    if(indicesInToHandle.empty())
+template<typename T, typename Grid>
+void RankHandler<T, Grid>::PublishLocalBufferInfo(void)
+{
+    if(this->size_internal <= 1 or not this->particles_agent or
+       not this->particles_agent->SupportsLocalResize())
     {
         return;
     }
-    if(this->size_internal > 1)
-    {
-        // lock self mutex
-        this->localTHMutex->Lock();
-    }
-    
-    // std::cout << "Rank " << this->rank_world << " removes particles " << indicesInToHandle << " from rank " << this->peer_rank_world << "'s buffer" << std::endl;
-    volatile int &th_length = this->th_length;
-    volatile int &av_length = this->av_length;
-    
-    #ifdef ADVANCED_STORM_DEBUG
-    try
-    {
-        this->ValidateArraysContents();
-    }
-    catch(STORMError &e)
-    {
-        e.addEntry("Where", std::string("RankHandler::RemoveParticles - beginning"));
-        e.addEntry("To Remove", num);
-        throw e;
-    }
-    #endif // ADVANCED_STORM_DEBUG
 
-    #ifdef STORM_DEBUG
-    boost::container::flat_map<size_t, size_t> indicesMap;
-    #endif // STORM_DEBUG
-    static thread_local std::vector<index_t> freedIndices;
-    freedIndices.clear();
-    freedIndices.reserve(num);
+    const RemoteBufferInfo info = this->particles_agent->GetLocalRemoteInfo();
+    this->queue_storage[BUFFER_ADDR_INDEX] = info.addr;
+    this->queue_storage[BUFFER_RKEY_INDEX] = info.rkey;
+    this->queue_storage[BUFFER_COUNT_INDEX] = static_cast<uint64_t>(info.count);
+    this->queue_storage[BUFFER_GENERATION_INDEX] = ++this->buffer_generation;
+    this->PublishLocalQueueCounter();
+}
 
-    for(int i = static_cast<int>(num) - 1; i >= 0; i--)
+template<typename T, typename Grid>
+void RankHandler<T, Grid>::RefreshPeerBufferInfo(void)
+{
+    if(this->size_internal <= 1 or not this->particles_agent->SupportsLocalResize())
     {
-        const size_t &toHandleIndex = indicesInToHandle[i];
-        assert(i == 0 or indicesInToHandle[i] > indicesInToHandle[i-1]); // should be in a descending order
-        // std::cout << "Rank " << this->rank_world << " removes particle " << toHandleIndex << " from handler of rank " << this->peer_rank_world << std::endl;
-        assert(toHandleIndex < th_length);
-        index_t particleIdx = this->th[toHandleIndex];
-        #ifdef STORM_DEBUG
-        if(indicesMap.find(particleIdx) != indicesMap.end())
-        {
-            STORMError eo("RankHandler::RemoveParticles: trying to remove the same particle twice");
-            eo.addEntry("Particle index", particleIdx);
-            eo.addEntry("TH 1", indicesMap[particleIdx]);
-            eo.addEntry("TH 2", toHandleIndex);
-            eo.addEntry("Rank", this->rank_world);
-            throw eo;
-        }
-        indicesMap.emplace(particleIdx, toHandleIndex);
-        #endif // STORM_DEBUG
-        assert(av_length < this->buffsize);
-        #ifdef STORM_DEBUG
-        auto it = std::find(this->av, this->av + av_length, particleIdx);
-        if(it != this->av + av_length)
-        {
-            STORMError eo("RankHandler::RemoveParticles: trying to remove an already available particle");
-            eo.addEntry("Particle index", particleIdx);
-            eo.addEntry("Already found in index", std::distance(this->av, it));
-            eo.addEntry("AV Length", av_length);
-            eo.addEntry("Rank", this->rank_world);
-            throw eo;
-        }
-        #endif // STORM_DEBUG
-        freedIndices.push_back(particleIdx);
-        this->th[toHandleIndex] = this->th[--th_length];
-        this->th[th_length] = inf;
-        assert(th_length >= 0);
+        return;
     }
 
-    std::sort(freedIndices.begin(), freedIndices.end());
-    if(static_cast<size_t>(av_length) + freedIndices.size() > this->buffsize)
+    uint64_t remoteMetadata[4] = {};
+    this->lengths_agent->Get(remoteMetadata, 4, this->other_rank, BUFFER_ADDR_INDEX);
+
+    RemoteBufferInfo info;
+    info.addr = remoteMetadata[0];
+    info.rkey = remoteMetadata[1];
+    info.count = static_cast<size_t>(remoteMetadata[2]);
+    // CXI (and other FI_MR_VIRT_ADDR-off providers) publish addr=0 and use
+    // byte offsets into the MR. A zero address is only illegal when the
+    // backend actually addresses by virtual address (IBV, verbs MSG).
+    const bool requireVirtualAddress = this->particles_agent->UsesVirtualAddresses();
+    if((requireVirtualAddress and info.addr == 0) or info.count == 0 or remoteMetadata[3] == 0)
     {
-        STORMError eo("RankHandler::RemoveParticles: insufficient AV capacity while appending freed slots");
+        STORMError eo("RankHandler::RefreshPeerBufferInfo: invalid remote buffer metadata");
         eo.addEntry("My Rank", this->rank_world);
         eo.addEntry("Peer Rank", this->peer_rank_world);
-        eo.addEntry("AV Length", av_length);
-        eo.addEntry("Freed Slots", freedIndices.size());
-        eo.addEntry("Buffer Size", this->buffsize);
+        eo.addEntry("Remote Address", static_cast<size_t>(info.addr));
+        eo.addEntry("Remote Key", static_cast<size_t>(info.rkey));
+        eo.addEntry("Remote Count", info.count);
+        eo.addEntry("Remote Generation", static_cast<size_t>(remoteMetadata[3]));
+        eo.addEntry("Requires Virtual Address", static_cast<size_t>(requireVirtualAddress ? 1 : 0));
         throw eo;
     }
-    for(index_t particleIdx : freedIndices)
+
+    this->particles_agent->UpdateRemoteInfo(this->other_rank, info);
+    this->peer_buffsize = info.count;
+}
+
+template<typename T, typename Grid>
+void RankHandler<T, Grid>::LinearizeLocalParticles(size_t localCount, size_t oldBuffSize)
+{
+    if(localCount == 0 or oldBuffSize == 0)
     {
-        this->av[av_length++] = particleIdx;
+        return;
     }
 
-    #ifdef ADVANCED_STORM_DEBUG
-    try
+    this->SynchronizeLocalParticlesForRead();
+    const size_t start = static_cast<size_t>(this->head % oldBuffSize);
+    if(start == 0)
     {
-        this->ValidateArraysContents();
+        return;
     }
-    catch(STORMError &e)
-    {
-        e.addEntry("Where", std::string("RankHandler::RemoveParticles - end"));
-        e.addEntry("To Remove", num);
-        throw e;
-    }
-    #endif // ADVANCED_STORM_DEBUG
 
-    if(this->size_internal > 1)
+    std::vector<MCParticle> activeParticles;
+    activeParticles.reserve(localCount);
+    for(size_t i = 0; i < localCount; i++)
     {
-        // release self mutex
-        this->localTHMutex->Unlock();
+        activeParticles.push_back(this->particles[(start + i) % oldBuffSize]);
+    }
+    for(size_t i = 0; i < localCount; i++)
+    {
+        this->particles[i] = activeParticles[i];
     }
 }
 
 template<typename T, typename Grid>
-void RankHandler<T, Grid>::Reallocate(double factor)
+size_t RankHandler<T, Grid>::LocalSize(void) const
 {
+    this->SynchronizeLocalQueueForRead();
+    uint64_t localHead = this->head;
+    uint64_t localTail = this->tail;
+    if(localTail < localHead or localTail - localHead > this->buffsize)
+    {
+        STORMError eo("RankHandler::LocalSize: invalid SPSC queue counters");
+        eo.addEntry("My Rank", this->rank_world);
+        eo.addEntry("Peer Rank", this->peer_rank_world);
+        eo.addEntry("Head", static_cast<size_t>(localHead));
+        eo.addEntry("Tail", static_cast<size_t>(localTail));
+        eo.addEntry("Buffer Size", this->buffsize);
+        throw eo;
+    }
+    return static_cast<size_t>(localTail - localHead);
+}
+
+template<typename T, typename Grid>
+bool RankHandler<T, Grid>::LocalEmpty(void) const
+{
+    return this->LocalSize() == 0;
+}
+
+template<typename T, typename Grid>
+template<typename Func>
+void RankHandler<T, Grid>::ForEachLocalParticle(const Func &func)
+{
+    size_t count = this->LocalSize();
+    size_t start = static_cast<size_t>(this->head % this->buffsize);
+    size_t first = std::min(count, this->buffsize - start);
+    for(size_t i = 0; i < first; i++)
+    {
+        func(this->particles[start + i], i);
+    }
+    for(size_t i = first; i < count; i++)
+    {
+        func(this->particles[i - first], i);
+    }
+}
+
+template<typename T, typename Grid>
+void RankHandler<T, Grid>::DetachLocalParticles(std::vector<MCParticle> &result)
+{
+    this->SynchronizeLocalQueueForRead();
+    uint64_t localHead = this->head;
+    uint64_t localTail = this->tail;
+    if(localTail < localHead or localTail - localHead > this->buffsize)
+    {
+        STORMError eo("RankHandler::DetachLocalParticles: invalid SPSC queue counters");
+        eo.addEntry("My Rank", this->rank_world);
+        eo.addEntry("Peer Rank", this->peer_rank_world);
+        eo.addEntry("Head", static_cast<size_t>(localHead));
+        eo.addEntry("Tail", static_cast<size_t>(localTail));
+        eo.addEntry("Buffer Size", this->buffsize);
+        throw eo;
+    }
+
+    size_t count = static_cast<size_t>(localTail - localHead);
+    result.clear();
+    if(count == 0)
+    {
+        return;
+    }
+
+    this->SynchronizeLocalParticlesForRead();
+    size_t start = static_cast<size_t>(localHead % this->buffsize);
+    size_t first = std::min(count, this->buffsize - start);
+    // Construct directly from the received packets instead of initializing
+    // every field and then immediately overwriting it with copy assignment.
+    result.reserve(count);
+    result.insert(result.end(), this->particles + start, this->particles + start + first);
+    if(first < count)
+    {
+        result.insert(result.end(), this->particles, this->particles + (count - first));
+    }
+    this->head = localTail;
+    this->PublishLocalQueueCounter();
+}
+
+template<typename T, typename Grid>
+template<typename Writer>
+void RankHandler<T, Grid>::AppendLocalParticles(size_t particlesNum, const Writer &writer)
+{
+    if(this->fixedStepActive)
+        throw std::runtime_error("RankHandler: local append would violate the fixed queue's single producer");
+    if(particlesNum == 0)
+    {
+        return;
+    }
+
+    size_t currentSize = this->LocalSize();
+    if(particlesNum > std::numeric_limits<size_t>::max() - currentSize)
+    {
+        STORMError eo("RankHandler::AppendLocalParticles: particle count overflow");
+        eo.addEntry("Current Particles", currentSize);
+        eo.addEntry("Particles To Append", particlesNum);
+        eo.addEntry("My Rank", this->rank_world);
+        eo.addEntry("Peer Rank", this->peer_rank_world);
+        throw eo;
+    }
+
+    size_t requiredSize = currentSize + particlesNum;
+    if(requiredSize > this->buffsize)
+    {
+        this->Reallocate(1.5, requiredSize);
+        currentSize = this->LocalSize();
+        assert(particlesNum <= this->buffsize - currentSize);
+    }
+
+    uint64_t localTail = this->tail;
+    size_t start = static_cast<size_t>(localTail % this->buffsize);
+    size_t first = std::min(particlesNum, this->buffsize - start);
+    for(size_t i = 0; i < first; i++)
+    {
+        writer(this->particles[start + i], i);
+    }
+    for(size_t i = first; i < particlesNum; i++)
+    {
+        writer(this->particles[i - first], i);
+    }
+    std::atomic_thread_fence(std::memory_order_release);
+    this->tail = localTail + particlesNum;
+    this->PublishLocalQueueCounter();
+}
+
+template<typename T, typename Grid>
+void RankHandler<T, Grid>::AppendLocalParticles(const MCParticle *particles, size_t particlesNum)
+{
+    this->AppendLocalParticles(particlesNum, [particles](MCParticle &destination, size_t index)
+    {
+        destination = particles[index];
+    });
+}
+
+template<typename T, typename Grid>
+void RankHandler<T, Grid>::Reallocate(double factor, size_t requiredBuffSize)
+{
+    if(this->fixedStepActive)
+        throw std::runtime_error("RankHandler::Reallocate during fixed transport step");
 #ifdef MEMORY_DEBUG
     memory_debug::check_system_memory("RankHandler::Reallocate");
 #endif
 
-    static constexpr index_t inf = std::numeric_limits<index_t>::max();
-    
-
-    double requestedFactorSelf;
-    MPI_Sendrecv(&this->requestedFactor, 1, MPI_DOUBLE, this->other_rank, 0, &requestedFactorSelf, 1, MPI_DOUBLE, this->other_rank, 0, this->comm, MPI_STATUS_IGNORE);
-    factor = std::max(factor, requestedFactorSelf);
-    
-    size_t newBuffSize = std::ceil(this->buffsize * factor);
-    size_t oldBuffSize = this->buffsize;
-
-    bool noParticles = (this->th_length == 0);
-    if(oldBuffSize > newBuffSize)
+    this->LockSelfBuffer();
+    struct LocalBufferUnlockGuard
     {
-        if(not noParticles)
+        RankHandler *handler;
+        bool active;
+        ~LocalBufferUnlockGuard()
         {
-            STORMError eo("Can not shrink memory when there are particles (there are " + std::to_string(this->th_length) + " particles)");
-            eo.addEntry("My Rank", this->rank_world);
-            eo.addEntry("Peer Rank", this->peer_rank_world);
-            eo.addEntry("TH Length", this->th_length);
-            throw eo;
+            if(active)
+            {
+                handler->UnlockSelfBuffer();
+            }
         }
+    } unlockGuard{this, this->size_internal > 1};
+
+    if(this->size_internal > 1)
+    {
+        double requestedFactorSelf;
+        MPI_Sendrecv(&this->requestedFactor, 1, MPI_DOUBLE, this->other_rank, 0,
+                     &requestedFactorSelf, 1, MPI_DOUBLE, this->other_rank, 0,
+                     this->comm, MPI_STATUS_IGNORE);
+        factor = std::max(factor, requestedFactorSelf);
     }
-    size_t peerNewBuffSize = std::ceil(this->peer_buffsize * factor);
+
+    size_t oldBuffSize = this->buffsize;
+    size_t newBuffSize = std::ceil(static_cast<double>(this->buffsize) * factor);
     newBuffSize = std::max<size_t>(newBuffSize, this->minimalBuffSize);
-    peerNewBuffSize = std::max<size_t>(peerNewBuffSize, this->minimalBuffSize);
+    newBuffSize = std::max(newBuffSize, requiredBuffSize);
+
+    size_t localCount = this->LocalSize();
+    bool noParticles = (localCount == 0);
+    if(newBuffSize < oldBuffSize and not noParticles)
+    {
+        STORMError eo("RankHandler: can not shrink memory when there are particles");
+        eo.addEntry("My Rank", this->rank_world);
+        eo.addEntry("Peer Rank", this->peer_rank_world);
+        eo.addEntry("Particles", localCount);
+        eo.addEntry("Old Buffer Size", oldBuffSize);
+        eo.addEntry("New Buffer Size", newBuffSize);
+        throw eo;
+    }
+
+    this->LinearizeLocalParticles(localCount, oldBuffSize);
 
     this->buffsize = newBuffSize;
 
     if(this->size_internal > 1)
     {
-        assert(this->size_internal == 2);
-
         int localNoParticles = noParticles ? 1 : 0;
         int peerNoParticles = 0;
-        MPI_Sendrecv(&localNoParticles, 1, MPI_INT, this->other_rank, 0, &peerNoParticles, 1, MPI_INT, this->other_rank, 0, this->comm, MPI_STATUS_IGNORE);
+        MPI_Sendrecv(&localNoParticles, 1, MPI_INT, this->other_rank, 0,
+                     &peerNoParticles, 1, MPI_INT, this->other_rank, 0,
+                     this->comm, MPI_STATUS_IGNORE);
         bool bothEmpty = (localNoParticles and peerNoParticles);
 
         if(bothEmpty)
         {
             this->particles_agent->Replace(this->buffsize);
-            this->av_agent->Replace(this->buffsize);
-            this->th_agent->Replace(this->buffsize);
         }
         else
         {
             this->particles_agent->Resize(this->buffsize);
-            this->av_agent->Resize(this->buffsize);
-            this->th_agent->Resize(this->buffsize);
         }
 
         this->particles = this->particles_agent->GetLocalPointer();
-        this->av = this->av_agent->GetLocalPointer();
-        this->th = this->th_agent->GetLocalPointer();
-
         if(noParticles)
         {
-            std::iota(this->av, this->av + this->buffsize, 0);
-            this->av_length = static_cast<int>(this->buffsize);
-            this->th_length = 0;
-            std::fill(this->th, this->th + this->buffsize, inf);
-        }
-        else if(this->buffsize >= oldBuffSize)
-        {
-            size_t difference = this->buffsize - oldBuffSize;
-            std::memmove(this->av + difference, this->av, oldBuffSize * sizeof(index_t));
-            std::iota(this->av, this->av + difference, static_cast<index_t>(oldBuffSize));
-
-            std::fill(this->th + oldBuffSize, this->th + this->buffsize, inf);
-
-            int difference_int = static_cast<int>(difference);
-            this->av_length += difference_int;
+            this->head = 0;
+            this->tail = 0;
         }
         else
         {
-            std::iota(this->av, this->av + this->buffsize, 0);
-            this->av_length = static_cast<int>(this->buffsize);
+            this->head = 0;
+            this->tail = static_cast<uint64_t>(localCount);
         }
-        MPI_Sendrecv(&this->buffsize, 1, MPI_UNSIGNED_LONG_LONG, this->other_rank, 0, &this->peer_buffsize, 1, MPI_UNSIGNED_LONG_LONG, this->other_rank, 0, this->comm, MPI_STATUS_IGNORE);
 
-        #ifdef ADVANCED_STORM_DEBUG
-            this->ValidateArraysContents();
-        #endif // ADVANCED_STORM_DEBUG
+        MPI_Sendrecv(&this->buffsize, 1, MPI_UNSIGNED_LONG_LONG, this->other_rank, 0,
+                     &this->peer_buffsize, 1, MPI_UNSIGNED_LONG_LONG, this->other_rank, 0,
+                     this->comm, MPI_STATUS_IGNORE);
+        this->PublishLocalBufferInfo();
     }
     else
     {
-        if(noParticles)
+        std::unique_ptr<MCParticle[]> newStorage =
+            std::make_unique<MCParticle[]>(std::max<size_t>(newBuffSize, 1));
+        for(size_t i = 0; i < localCount; i++)
         {
-            delete[] this->particles;
-            delete[] this->av;
-            delete[] this->th;
-
-            this->particles = new MCParticle[this->buffsize];
-            this->av = new index_t[this->buffsize];
-            this->th = new index_t[this->buffsize];
-
-            std::iota(this->av, this->av + this->buffsize, 0);
-            this->av_length = static_cast<int>(this->buffsize);
-            this->th_length = 0;
-            std::fill(this->th, this->th + this->buffsize, inf);
+            newStorage[i] = this->particles[i];
         }
-        else
-        {
-            MCParticle *new_particles = new MCParticle[this->buffsize];
-            index_t *new_av = new typename RankHandler::index_t[this->buffsize];
-            index_t *new_th = new typename RankHandler::index_t[this->buffsize];
+        this->local_particles_storage = std::move(newStorage);
+        this->particles = this->local_particles_storage.get();
 
-            if(this->buffsize >= oldBuffSize)
-            {
-                std::copy(this->particles, this->particles + oldBuffSize, new_particles);
-                std::memcpy(new_th, this->th, this->th_length * sizeof(index_t));
-                size_t difference = this->buffsize - oldBuffSize;
-                std::memcpy(new_av + difference, this->av, oldBuffSize * sizeof(index_t));
-                std::iota(new_av, new_av + difference, oldBuffSize);
-                int difference_int = difference;
-                this->av_length += difference_int;
-            }
-            else
-            {
-                std::copy(this->particles, this->particles + this->buffsize, new_particles);
-                std::memcpy(new_th, this->th, this->buffsize * sizeof(index_t));
-                std::iota(new_av, new_av + this->buffsize, 0);
-                this->av_length = static_cast<int>(this->buffsize);
-            }
-            std::fill(new_th + this->th_length, new_th + this->buffsize, inf);
-
-            delete[] this->particles;
-            delete[] this->av;
-            delete[] this->th;
-            this->particles = new_particles;
-            this->av = new_av;
-            this->th = new_th;
-        }
-
+        this->head = 0;
+        this->tail = static_cast<uint64_t>(localCount);
         this->peer_buffsize = this->buffsize;
-
-        #ifdef ADVANCED_STORM_DEBUG
-            this->ValidateArraysContents();
-        #endif // ADVANCED_STORM_DEBUG
     }
 
+    this->PublishLocalQueueCounter();
     this->requestedFactor = 1;
 }
 
@@ -753,20 +642,14 @@ bool RankHandler<T, Grid>::UsesAsyncReallocation(void) const
         return false;
     }
     return this->particles_agent->SupportsAsyncReallocation() and
-           this->av_agent->SupportsAsyncReallocation() and
-           this->th_agent->SupportsAsyncReallocation() and
            this->lengths_agent->SupportsAsyncReallocation();
-}
-
-template<typename T, typename Grid>
-bool RankHandler<T, Grid>::SupportsShrinkingReallocation(void) const
-{
-    return this->size_internal <= 1 or this->particles_agent->SupportsShrinkingReallocation();
 }
 
 template<typename T, typename Grid>
 ReallocationMetadata RankHandler<T, Grid>::LocalReallocate(double factor)
 {
+    if(this->fixedStepActive)
+        throw std::runtime_error("RankHandler::LocalReallocate during fixed transport step");
     if(not this->UsesAsyncReallocation())
     {
         throw std::runtime_error("RankHandler::LocalReallocate is only supported for native RDMA backends");
@@ -776,15 +659,11 @@ ReallocationMetadata RankHandler<T, Grid>::LocalReallocate(double factor)
     memory_debug::check_system_memory("RankHandler::LocalReallocate");
 #endif
 
-    static constexpr index_t inf = std::numeric_limits<index_t>::max();
-
-
     this->LockSelfBuffer();
     bool locked = true;
     try
     {
         factor = std::max(factor, 1.0);
-        size_t oldBuffSize = this->buffsize;
         size_t newBuffSize = std::ceil(static_cast<double>(this->buffsize) * factor);
         newBuffSize = std::max<size_t>(newBuffSize, this->minimalBuffSize);
         if(newBuffSize <= this->buffsize)
@@ -792,43 +671,27 @@ ReallocationMetadata RankHandler<T, Grid>::LocalReallocate(double factor)
             newBuffSize = this->buffsize + 1;
         }
 
-        bool noParticles = (this->th_length == 0);
+        size_t localCount = this->LocalSize();
+        this->LinearizeLocalParticles(localCount, this->buffsize);
+
         this->buffsize = newBuffSize;
-
         RemoteBufferInfo particlesInfo = this->particles_agent->LocalResize(this->buffsize);
-        RemoteBufferInfo avInfo = this->av_agent->LocalResize(this->buffsize);
-        RemoteBufferInfo thInfo = this->th_agent->LocalResize(this->buffsize);
         RemoteBufferInfo lengthsInfo = this->lengths_agent->GetLocalRemoteInfo();
-
         this->particles = this->particles_agent->GetLocalPointer();
-        this->av = this->av_agent->GetLocalPointer();
-        this->th = this->th_agent->GetLocalPointer();
-
-        if(noParticles)
-        {
-            std::iota(this->av, this->av + this->buffsize, 0);
-            this->av_length = static_cast<int>(this->buffsize);
-            this->th_length = 0;
-            std::fill(this->th, this->th + this->buffsize, inf);
-        }
-        else
-        {
-            size_t difference = this->buffsize - oldBuffSize;
-            std::memmove(this->av + difference, this->av, oldBuffSize * sizeof(index_t));
-            std::iota(this->av, this->av + difference, static_cast<index_t>(oldBuffSize));
-            std::fill(this->th + oldBuffSize, this->th + this->buffsize, inf);
-            this->av_length += static_cast<int>(difference);
-        }
-
-        #ifdef ADVANCED_STORM_DEBUG
-            this->ValidateArraysContents();
-        #endif // ADVANCED_STORM_DEBUG
+        this->head = 0;
+        this->tail = static_cast<uint64_t>(localCount);
+        this->PublishLocalBufferInfo();
+        this->PublishLocalQueueCounter();
 
         this->UnlockSelfBuffer();
         locked = false;
 
 
-        return {particlesInfo, avInfo, thInfo, lengthsInfo, this->buffsize};
+        ReallocationMetadata metadata;
+        metadata.particles = particlesInfo;
+        metadata.lengths = lengthsInfo;
+        metadata.new_buffsize = this->buffsize;
+        return metadata;
     }
     catch(...)
     {
@@ -843,269 +706,286 @@ ReallocationMetadata RankHandler<T, Grid>::LocalReallocate(double factor)
 template<typename T, typename Grid>
 void RankHandler<T, Grid>::UpdatePeerRemoteInfo(const ReallocationMetadata &metadata)
 {
+    if(this->fixedStepActive)
+        throw std::runtime_error("RankHandler: late resize metadata during fixed transport step");
     if(this->size_internal <= 1)
     {
         return;
     }
     this->particles_agent->UpdateRemoteInfo(this->other_rank, metadata.particles);
-    this->av_agent->UpdateRemoteInfo(this->other_rank, metadata.av);
-    this->th_agent->UpdateRemoteInfo(this->other_rank, metadata.th);
     this->lengths_agent->UpdateRemoteInfo(this->other_rank, metadata.lengths);
     this->peer_buffsize = metadata.new_buffsize;
 }
 
 template<typename T, typename Grid>
+bool RankHandler<T, Grid>::SupportsPersistentSendSourceRegistration(void) const
+{
+    return this->size_internal > 1 and
+           this->particles_agent->SupportsPersistentSourceRegistration();
+}
+
+template<typename T, typename Grid>
+bool RankHandler<T, Grid>::SupportsShrinkingReallocation(void) const
+{
+    return this->size_internal <= 1 or this->particles_agent->SupportsShrinkingReallocation();
+}
+
+template<typename T, typename Grid>
+typename RemoteMemoryAgent<typename RankHandler<T, Grid>::MCParticle>::SourceRegistration
+RankHandler<T, Grid>::RegisterSendSource(const MCParticle *particles, size_t particlesNum)
+{
+    if(particles == nullptr or particlesNum == 0)
+    {
+        return {};
+    }
+    return this->particles_agent->RegisterExternalSource(particles, particlesNum * sizeof(MCParticle));
+}
+
+template<typename T, typename Grid>
+void RankHandler<T, Grid>::DeregisterSendSource(uint64_t handle)
+{
+    this->particles_agent->DeregisterExternalSource(handle);
+}
+
+template<typename T, typename Grid>
+void RankHandler<T, Grid>::BeginFixedStep()
+{
+    if(this->fixedStepActive or this->size_internal != 2 or
+       this->reallocationAgent->IsPendingReallocation(this->peer_rank_world) or
+       not this->LocalEmpty())
+    {
+        throw std::runtime_error("RankHandler: invalid fixed-step entry");
+    }
+    this->RefreshPeerBufferInfo();
+    uint64_t counters[2] = {};
+    this->lengths_agent->Get(counters, 2, this->other_rank, HEAD_INDEX);
+    // No rank can send yet, so the entire snapshot is stable.
+    if(counters[0] != 0 or counters[1] != 0 or this->peer_buffsize == 0)
+    {
+        throw std::runtime_error("RankHandler: fixed step requires a reset peer queue");
+    }
+    this->producerTail = this->cachedHead = 0;
+    this->nextPeerCapacity = this->peer_buffsize;
+    this->fixedStepActive = true;
+}
+
+template<typename T, typename Grid>
+void RankHandler<T, Grid>::EndFixedStep()
+{
+    if(not this->fixedStepActive or not this->LocalEmpty())
+    {
+        throw std::runtime_error("RankHandler: fixed step ended with pending receives");
+    }
+    // Every prefix transfer completes payload and tail remotely before return.
+    this->fixedStepActive = false;
+}
+
+template<typename T, typename Grid>
+size_t RankHandler<T, Grid>::TransferParticlePrefix(const MCParticle *particles, size_t count,
+                                                    uint32_t source_lkey)
+{
+    if(not this->fixedStepActive)
+    {
+        throw std::runtime_error("RankHandler: prefix transfer outside fixed step");
+    }
+    if(count == 0) return 0;
+    if(particles == nullptr) throw std::runtime_error("RankHandler: null prefix source");
+    size_t available = this->peer_buffsize - static_cast<size_t>(this->producerTail - this->cachedHead);
+    if(count > available)
+    {
+        this->lengths_agent->Get(&this->cachedHead, 1, this->other_rank, HEAD_INDEX);
+        if(this->cachedHead > this->producerTail or
+           this->producerTail - this->cachedHead > this->peer_buffsize)
+            throw std::runtime_error("RankHandler: invalid fixed queue credits");
+        available = this->peer_buffsize - static_cast<size_t>(this->producerTail - this->cachedHead);
+        if(count > available)
+        {
+            // Bound the demand sample to twice the current capacity; the
+            // engine applies a configurable allocation ceiling next step.
+            const size_t extra = std::min(count - available, this->peer_buffsize);
+            if(extra <= std::numeric_limits<size_t>::max() - this->peer_buffsize)
+                this->nextPeerCapacity = std::max(this->nextPeerCapacity, this->peer_buffsize + extra);
+        }
+    }
+    const size_t sent = std::min(count, available);
+    if(sent == 0) return 0;
+#ifdef STORM_DEBUG
+    for(size_t i = 0; i < sent; ++i)
+        if(particles[i].nextRank != this->peer_rank_world)
+            throw std::runtime_error("RankHandler: fixed prefix has the wrong destination");
+#endif
+    if(sent > std::numeric_limits<uint64_t>::max() - this->producerTail)
+    {
+        throw std::runtime_error("RankHandler: fixed queue tail overflow");
+    }
+    const size_t start = static_cast<size_t>(this->producerTail % this->peer_buffsize);
+    const size_t first = std::min(sent, this->peer_buffsize - start);
+    this->particles_agent->Put(particles, first, this->other_rank, start, false, source_lkey);
+    if(first < sent)
+    {
+        this->particles_agent->Put(particles + first, sent - first, this->other_rank, 0, false, source_lkey);
+    }
+    // Retain the conservative publication protocol on all providers. The
+    // source registration and allocation remain owned until this returns.
+    this->particles_agent->QuiesceTarget(this->other_rank);
+    const uint64_t newTail = this->producerTail + sent;
+    this->lengths_agent->Put(&newTail, 1, this->other_rank, TAIL_INDEX, true);
+    this->producerTail = newTail;
+    return sent;
+}
+
+template<typename T, typename Grid>
 bool RankHandler<T, Grid>::TransferParticles(const std::vector<MCParticle> &particles)
 {
-    size_t Np = particles.size();
-    if(particles.empty())
+    return this->TransferParticles(particles.data(), particles.size(), 0);
+}
+
+template<typename T, typename Grid>
+bool RankHandler<T, Grid>::TransferParticles(const MCParticle *particles, size_t particlesNum, uint32_t source_lkey)
+{
+    if(this->fixedStepActive)
+    {
+        throw std::runtime_error("RankHandler: legacy transfer during fixed transport step");
+    }
+    size_t Np = particlesNum;
+    if(particles == nullptr or particlesNum == 0)
     {
         return true;
     }
 
     if(this->size_internal > 1)
     {
-        this->remoteTHMutex->Lock();
+        // After RequestReallocationAsync the peer may LocalResize and
+        // ibv_dereg_mr the old MR before we receive the new rkey. Any RDMA
+        // (Put, Get, or QuiesceTarget) with the stale rkey is
+        // IBV_WC_REM_ACCESS_ERR. The send-buffer flush path already skips
+        // pending ranks; this is the same guard for direct transfers.
+        if(this->UsesAsyncReallocation() and
+           this->reallocationAgent->IsPendingReallocation(this->peer_rank_world))
+        {
+            return false;
+        }
 
-        #ifdef ADVANCED_STORM_DEBUG
-            try
+        // The peer may resize/replace its receive queue asynchronously. Hold
+        // the peer-owned mutex for the complete remote queue transaction so a
+        // reallocation cannot invalidate the remote particle window between
+        // reading its counters and publishing the new tail. Drop the lock
+        // while asking the peer to reallocate; its callback acquires this
+        // same mutex on its local side.
+        this->remoteListMutex->Lock();
+        this->RefreshPeerBufferInfo();
+
+        uint64_t remoteHead = 0;
+        uint64_t remoteTail = 0;
+        auto getRemoteCounters = [&]()
+        {
+            // Tail is written only by this producer. Read it separately from head
+            // so the pair cannot be a torn 16-byte snapshot while the consumer
+            // advances head.
+            this->lengths_agent->Get(&remoteTail, 1, this->other_rank, TAIL_INDEX);
+            this->lengths_agent->Get(&remoteHead, 1, this->other_rank, HEAD_INDEX);
+            if(remoteTail < remoteHead or remoteTail - remoteHead > this->peer_buffsize)
             {
-                ValidateRemoteArraysContents();
-            }
-            catch(STORMError &eo)
-            {
-                eo.addEntry("Where", std::string("RankHandler<T, Grid>::TransferParticles - before transfer"));
+                STORMError eo("RankHandler::TransferParticles: remote queue counters are out of bounds");
+                eo.addEntry("Remote Head", static_cast<size_t>(remoteHead));
+                eo.addEntry("Remote Tail", static_cast<size_t>(remoteTail));
+                eo.addEntry("Peer Buffer Size", this->peer_buffsize);
+                eo.addEntry("My Rank", this->rank_world);
+                eo.addEntry("Peer Rank", this->peer_rank_world);
                 throw eo;
             }
-        #endif // ADVANCED_STORM_DEBUG
-
-        #ifdef ADVANCED_STORM_DEBUG
-        size_t reallocationsCounter = 0;
-        #endif // ADVANCED_STORM_DEBUG
-        int remoteLengths[2];
-        auto getAvailableLength = [&](void)
-        {
-            this->lengths_agent->Get(remoteLengths, 2, this->other_rank, 0);
-            int availLength = remoteLengths[0];
-            assert(availLength <= static_cast<int>(this->peer_buffsize));
-            if(availLength < static_cast<int>(Np))
-            {
-                #ifdef ADVANCED_STORM_DEBUG
-                reallocationsCounter++;
-                #endif // ADVANCED_STORM_DEBUG
-            }
-            assert(availLength >= 0);
-            return availLength;
         };
 
-        int availLength = getAvailableLength();
-        while(availLength < Np)
-        {
-            size_t peerUsed = this->peer_buffsize - static_cast<size_t>(availLength);
-            this->requestedFactor = static_cast<double>(peerUsed + Np) /
-                                    static_cast<double>(this->peer_buffsize) * 1.5;
+        getRemoteCounters();
 
-            // The peer may deregister and replace all four regions as soon
-            // as it handles this request. Complete every operation posted
-            // with the old address/key before releasing the resize mutex.
-            this->particles_agent->QuiesceTarget(this->other_rank);
-            this->av_agent->QuiesceTarget(this->other_rank);
-            this->th_agent->QuiesceTarget(this->other_rank);
-            this->lengths_agent->QuiesceTarget(this->other_rank);
+        size_t remoteCount = static_cast<size_t>(remoteTail - remoteHead);
+        while(Np > this->peer_buffsize - remoteCount)
+        {
+            if(Np > std::numeric_limits<size_t>::max() - remoteCount)
+            {
+                STORMError eo("RankHandler::TransferParticles: transfer size overflow");
+                eo.addEntry("Remote Count", remoteCount);
+                eo.addEntry("Particles", Np);
+                eo.addEntry("My Rank", this->rank_world);
+                eo.addEntry("Peer Rank", this->peer_rank_world);
+                throw eo;
+            }
+
+            size_t requiredSize = remoteCount + Np;
+            size_t denominator = std::max<size_t>(1, this->peer_buffsize);
+            const double requiredFactor = std::nextafter(
+                static_cast<double>(requiredSize) / static_cast<double>(denominator),
+                std::numeric_limits<double>::infinity());
+            this->requestedFactor = std::max(1.5, requiredFactor);
+
 
             if(this->UsesAsyncReallocation())
             {
-                this->remoteTHMutex->Unlock();
+                this->particles_agent->QuiesceTarget(this->other_rank);
+                this->lengths_agent->QuiesceTarget(this->other_rank);
+                this->remoteListMutex->Unlock();
                 this->reallocationAgent->RequestReallocationAsync(this->peer_rank_world, this->requestedFactor);
                 this->requestedFactor = 1;
                 return false;
             }
-            this->remoteTHMutex->Unlock();
-            this->reallocationAgent->RequestReallocation(this->peer_rank_world);
-            this->remoteTHMutex->Lock();
-            availLength = getAvailableLength();
-        }
-        assert(availLength >= Np);
 
-        std::vector<index_t> &availIndices = this->transferAvailIndices;
-        availIndices.resize(Np);
-        this->av_agent->Get(availIndices.data(), Np, this->other_rank, availLength - Np);
+            this->remoteListMutex->Unlock();
+            this->reallocationAgent->RequestReallocation(this->peer_rank_world);
+            this->remoteListMutex->Lock();
+            this->RefreshPeerBufferInfo();
+
+            getRemoteCounters();
+            remoteCount = static_cast<size_t>(remoteTail - remoteHead);
+        }
+
 
         #ifdef STORM_DEBUG
-        boost::container::flat_map<index_t, size_t> availIndicesMap;
         for(size_t i = 0; i < Np; i++)
         {
-            index_t availIndex = availIndices[i];
-            if(availIndicesMap.find(availIndex) != availIndicesMap.end())
+            const MCParticle &particle = particles[i];
+            if(particle.nextRank != this->peer_rank_world)
             {
-                STORMError eo("RankHandler<T, Grid>::TransferParticles: duplication in available Index");
-                eo.addEntry("Available Index", availIndex);
-                eo.addEntry("Already in Index", availIndicesMap[availIndex]);
-                eo.addEntry("Index", i);
-                eo.addEntry("Rank", this->rank_world);
-                eo.addEntry("Peer Rank", this->peer_rank_world);
-                throw eo;
-            }
-            availIndicesMap.emplace(availIndex, i);
-            assert(availIndex < this->peer_buffsize);
-            if(particles[i].nextRank != this->peer_rank_world)
-            {
-                STORMError eo("RankHandler<T, Grid>::TransferParticles: Particle will not be sent to the expected rank");
-                eo.addEntry("Particle", particles[i]);
+                STORMError eo("RankHandler::TransferParticles: particle will not be sent to the expected rank");
+                eo.addEntry("Particle", particle);
                 eo.addEntry("Origin", this->rank_world);
-                eo.addEntry("Expected Rank", particles[i].nextRank);
+                eo.addEntry("Expected Rank", particle.nextRank);
                 eo.addEntry("Next Rank", this->peer_rank_world);
                 throw eo;
             }
         }
         #endif // STORM_DEBUG
 
-        assert(this->other_rank != this->rank_internal);
-        static thread_local std::vector<std::pair<index_t, size_t>> orderedTargets;
-        std::vector<MCParticle> &orderedParticles = this->transferOrderedParticles;
-        static thread_local std::vector<index_t> orderedIndices;
-        using PutBatchEntry = typename RemoteMemoryAgent<MCParticle>::PutBatchEntry;
-        static thread_local std::vector<PutBatchEntry> batchEntries;
-
-        orderedTargets.resize(Np);
-        orderedParticles.clear();
-        orderedIndices.clear();
-        batchEntries.clear();
-        orderedParticles.reserve(Np);
-        orderedIndices.reserve(Np);
-
-        for(size_t i = 0; i < Np; i++)
+        if(Np > std::numeric_limits<uint64_t>::max() - remoteTail)
         {
-            orderedTargets[i] = std::make_pair(availIndices[i], i);
-        }
-        std::sort(orderedTargets.begin(), orderedTargets.end());
-
-        for(size_t i = 0; i < Np; i++)
-        {
-            orderedIndices.push_back(orderedTargets[i].first);
-            orderedParticles.push_back(particles[orderedTargets[i].second]);
-        }
-
-        size_t runStart = 0;
-        bool usedContiguousAllocation = false;
-        while(runStart < Np)
-        {
-            size_t runEnd = runStart + 1;
-            while(runEnd < Np and orderedIndices[runEnd] == orderedIndices[runEnd - 1] + 1)
-            {
-                runEnd++;
-            }
-
-            size_t runLength = runEnd - runStart;
-            batchEntries.push_back({runStart, orderedIndices[runStart], runLength});
-
-            if(runLength > 1)
-            {
-                usedContiguousAllocation = true;
-            }
-            else
-            {
-            }
-
-            runStart = runEnd;
-        }
-
-
-        if(orderedParticles.data() != this->transferOrderedParticlesRegPtr)
-        {
-            if(this->transferOrderedParticlesRegHandle)
-            {
-                this->particles_agent->DeregisterExternalSource(this->transferOrderedParticlesRegHandle);
-            }
-            auto reg = this->particles_agent->RegisterExternalSource(
-                orderedParticles.data(), orderedParticles.capacity() * sizeof(MCParticle));
-            this->transferOrderedParticlesLkey = reg.lkey;
-            this->transferOrderedParticlesRegHandle = reg.handle;
-            this->transferOrderedParticlesRegPtr = orderedParticles.data();
-        }
-
-        this->particles_agent->PutBatch(orderedParticles.data(), Np,
-                                        batchEntries.data(), batchEntries.size(),
-                                        this->other_rank, false, this->transferOrderedParticlesLkey);
-
-        (void)usedContiguousAllocation;
-
-
-        int toHandleLength = remoteLengths[1];
-        assert(toHandleLength >= 0);
-        assert(toHandleLength < static_cast<int>(this->peer_buffsize));
-
-        // MPI RMA uses separate MPI_Win objects, and OFI providers do not
-        // guarantee the IBV-style RC FIFO ordering that this publication path
-        // relies on. Flush payload writes before exposing queue metadata.
-        RDMA_Type resolved = (this->rdma_type == RDMA_Type::AUTO_RDMA)
-                                 ? RMAFactory::ResolveAutoRDMA()
-                                 : this->rdma_type;
-        bool is_mpi = (resolved == RDMA_Type::MPI_RMA);
-        bool is_ofi = (resolved == RDMA_Type::OFI_RDMA);
-
-        if(is_mpi or is_ofi)
-        {
-            this->particles_agent->Flush(this->other_rank);
-        }
-
-        if(availIndices.data() != this->transferAvailIndicesRegPtr)
-        {
-            if(this->transferAvailIndicesRegHandle)
-            {
-                this->th_agent->DeregisterExternalSource(this->transferAvailIndicesRegHandle);
-            }
-            auto reg = this->th_agent->RegisterExternalSource(
-                availIndices.data(), availIndices.capacity() * sizeof(index_t));
-            this->transferAvailIndicesLkey = reg.lkey;
-            this->transferAvailIndicesRegHandle = reg.handle;
-            this->transferAvailIndicesRegPtr = availIndices.data();
-        }
-        this->th_agent->Put(availIndices.data(), Np, this->other_rank, toHandleLength, true, this->transferAvailIndicesLkey);
-        int newLengths[2] = {availLength - static_cast<int>(Np),
-                             toHandleLength + static_cast<int>(Np)};
-        this->lengths_agent->Put(newLengths, 2, this->other_rank, 0, is_mpi or is_ofi);
-
-        #ifdef ADVANCED_STORM_DEBUG
-        try
-        {
-            ValidateRemoteArraysContents();
-        }
-        catch(STORMError &eo)
-        {
-            eo.addEntry("Where", std::string("RankHandler<T, Grid>::TransferParticles - after transfer"));
-            eo.addEntry("Transfer Amount", Np);
-            eo.addEntry("AV Indices", availIndices);
-            eo.addEntry("Expected TH length", newLengths[1]);
-            eo.addEntry("Expected AV length", newLengths[0]);
-            eo.addEntry("Reallocations Counter", reallocationsCounter);
+            STORMError eo("RankHandler::TransferParticles: tail counter overflow");
+            eo.addEntry("Remote Tail", static_cast<size_t>(remoteTail));
+            eo.addEntry("Particles", Np);
+            eo.addEntry("My Rank", this->rank_world);
+            eo.addEntry("Peer Rank", this->peer_rank_world);
             throw eo;
         }
-        #endif // ADVANCED_STORM_DEBUG
 
-        // release remote mutex
-        this->remoteTHMutex->Unlock();
+        size_t start = static_cast<size_t>(remoteTail % this->peer_buffsize);
+        size_t first = std::min(Np, this->peer_buffsize - start);
+        this->particles_agent->Put(particles, first, this->other_rank, start, false, source_lkey);
+        if(first < Np)
+        {
+            this->particles_agent->Put(particles + first, Np - first, this->other_rank, 0, false, source_lkey);
+        }
+
+        // This queue is SPSC: this rank is the sole producer of the peer's tail.
+        // QuiesceTarget confirms all particle writes are visible at the remote.
+        // The flushed Put publishes the new tail with a signaled write + drain-all,
+        // which guarantees tail visibility and progresses pending MPI traffic.
+        this->particles_agent->QuiesceTarget(this->other_rank);
+
+        uint64_t newTail = remoteTail + static_cast<uint64_t>(Np);
+        this->lengths_agent->Put(&newTail, 1, this->other_rank, TAIL_INDEX, true);
+        this->remoteListMutex->Unlock();
     }
     else
     {
-        for(size_t i = 0; i < Np; i++)
-        {
-            assert(this->av_length > 0);
-            size_t availIndex = this->av[--this->av_length];
-            this->particles[availIndex] = particles[i];
-            #ifdef STORM_DEBUG
-            if(particles[i].nextRank != this->rank_world)
-            {
-                STORMError eo("Particle will not be sent to the expected rank #2");
-                eo.addEntry("Particle", particles[i]);
-                eo.addEntry("Origin", particles[i].sentByRank);
-                eo.addEntry("Next Rank", particles[i].nextRank);
-                throw eo;
-            }
-            #endif // STORM_DEBUG
-            this->th[this->th_length++] = availIndex;
-            assert(this->th_length < static_cast<int>(this->buffsize));
-        }
+        this->AppendLocalParticles(particles, Np);
     }
     return true;
 }
@@ -1113,5 +993,4 @@ bool RankHandler<T, Grid>::TransferParticles(const std::vector<MCParticle> &part
 } // namespace STORM
 
 #endif // STORM_WITH_MPI
-
 #endif // MONTECARLO_RANK_HANDLER_HPP

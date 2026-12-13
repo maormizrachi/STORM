@@ -6,15 +6,13 @@
 
 #include "../particle/Particle.hpp"
 
-#ifdef STORM_WITH_GPU
 namespace STORM
 {
-namespace gpu
+namespace wave
 {
-struct DevicePopulationContext;
+struct WavePopulationContext;
 }
 }
-#endif
 
 namespace STORM {
 
@@ -34,14 +32,12 @@ public:
         return false;
     }
 
-#ifdef STORM_WITH_GPU
     virtual bool SupportsDeviceActivation() const
     {
         return false;
     }
 
-    virtual void activateDevice(gpu::DevicePopulationContext &context) const;
-#endif
+    virtual void activateWave(wave::WavePopulationContext &context) const;
 
 protected:
     const Grid &grid;
@@ -52,14 +48,12 @@ PopulationControl<T, Grid>::PopulationControl(const Grid &grid)
     : grid(grid)
 {}
 
-#ifdef STORM_WITH_GPU
 template<typename T, typename Grid>
-void PopulationControl<T, Grid>::activateDevice(gpu::DevicePopulationContext &context) const
+void PopulationControl<T, Grid>::activateWave(wave::WavePopulationContext &context) const
 {
     (void)context;
     throw std::logic_error("Population control does not support device activation");
 }
-#endif
 
 } // namespace STORM
 

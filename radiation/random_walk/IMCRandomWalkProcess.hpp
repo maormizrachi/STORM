@@ -95,7 +95,7 @@ public:
                 double sigmaT_gray = owner_.planckOpacities_[i] + scatOp;
                 owner_.rwCellTotalOpacity_[i] = sigmaT_gray;
 
-                double surfaceArea = owner_.computeCellSurfaceArea(i);
+                double surfaceArea = this->computeCellSurfaceArea(i);
                 double volume = owner_.componentGrid().GetVolume(i);
                 double meanChordLength = (surfaceArea > 0.0) ? 4.0 * volume / surfaceArea : 0.0;
 
@@ -176,9 +176,9 @@ public:
         std::size_t cellIndex = particle.cellIndex;
         CellT &cell = owner_.cells_[cellIndex];
 
-        if(owner_.SharedRandomWalkKernelEligible())
+        if(owner_.waveTransport_->WaveRandomWalkEligible())
         {
-            const gpu::GreyIMCViews<PointT> &views = owner_.GetHostTransportViews();
+            const wave::GreyIMCViews<PointT> &views = owner_.waveTransport_->GetHostTransportViews();
             transport::RandomWalkResult result = transport::TryAdvanceRandomWalk(particle, views);
             if(result.invalid)
             {
@@ -194,7 +194,7 @@ public:
             return true;
         }
 
-        double Ro = owner_.computeMinDistanceToFaces(cellIndex, particle.location);
+        double Ro = this->computeMinDistanceToFaces(cellIndex, particle.location);
 
         double sigmaT, sigma_a_eff, D_phys, gamma_rw;
         bool isPGRW = owner_.parameters_.withMultigroupOpacity;
@@ -233,7 +233,7 @@ public:
                     coFreq *= dopplerShift;
                 }
             }
-            owner_.clampFrequencyToBounds(coFreq);
+            owner_.lifecycleProcess_->clampFrequencyToBounds(coFreq);
             if(coFreq >= cutoffEnergy)
             {
                 doRW = false;
@@ -248,7 +248,7 @@ public:
         PointT oldVelocity = particle.velocity;
         double oldWeight = particle.weight;
         double f = owner_.factorFleck_[cellIndex];
-        double tauLeak = owner_.randomWalk_->sampleLeakTime(owner_.randomUnitOpen(particle));
+        double tauLeak = SampleRandomWalkLeakTime(owner_.randomWalk_->Tables(), owner_.lifecycleProcess_->randomUnitOpen(particle));
         double tLeak = tauLeak * Ro * Ro / D_phys;
 
         double tCensus = particle.timeLeft;
@@ -256,7 +256,7 @@ public:
         double tUpscatter = std::numeric_limits<double>::max();
         if(isPGRW and gamma_rw < 1.0 and sigma_a_eff > 0.0 and f > 0.0)
         {
-            double xiUp = owner_.randomUnitOpen(particle);
+            double xiUp = owner_.lifecycleProcess_->randomUnitOpen(particle);
             tUpscatter = -std::log(xiUp) / (owner_.lightSpeed() * (1.0 - f) * sigma_a_eff * (1.0 - gamma_rw));
         }
 
@@ -285,13 +285,13 @@ public:
         // from the packet's total lab-frame weight and direction change.
         if(rwAbsRate > 0.0)
         {
-            owner_.tallyRadiationEnergy(cellIndex, particle.weight * rwExp * (-1.0 / rwAbsRate));
+            owner_.lifecycleProcess_->tallyRadiationEnergy(cellIndex, particle.weight * rwExp * (-1.0 / rwAbsRate));
             if(owner_.parameters_.withEgTimeAvg && owner_.parameters_.withMultigroupOpacity)
             {
                 std::size_t g = owner_.opacity_->findGroup(particle.frequency, owner_.energyBoundaries_);
                 if(g < NumGroups)
                 {
-                    owner_.tallyGroupRadiationEnergy(cellIndex, g, particle.weight * rwExp * (-1.0 / rwAbsRate));
+                    owner_.lifecycleProcess_->tallyGroupRadiationEnergy(cellIndex, g, particle.weight * rwExp * (-1.0 / rwAbsRate));
                 }
             }
         }
@@ -304,13 +304,13 @@ public:
             functionality.change = ParticleStatus::REMOVE;
             if(!owner_.parameters_.noHydroFeedback)
             {
-                owner_.tallyMaterialEnergy(cellIndex, oldWeight);
+                owner_.lifecycleProcess_->tallyMaterialEnergy(cellIndex, oldWeight);
                 if constexpr(radiation_imc_detail::has_member_momentum<ExtensivesT>::value)
                 {
                     if(owner_.parameters_.withHydro && !owner_.parameters_.MMC &&
                        !owner_.parameters_.diffusionPressureGradient)
                     {
-                        owner_.tallyMomentum(cellIndex, oldWeight * oldVelocity * owner_.inverseLightSpeedSquared());
+                        owner_.lifecycleProcess_->tallyMomentum(cellIndex, oldWeight * oldVelocity * owner_.inverseLightSpeedSquared());
                     }
                 }
             }
@@ -318,9 +318,9 @@ public:
         }
 
         constexpr double RW_PI = 3.14159265358979323846;
-        double cosTheta = 2.0 * owner_.randomUnitOpen(particle) - 1.0;
+        double cosTheta = 2.0 * owner_.lifecycleProcess_->randomUnitOpen(particle) - 1.0;
         double sinTheta = std::sqrt(std::max(0.0, 1.0 - cosTheta * cosTheta));
-        double phi = 2.0 * RW_PI * owner_.randomUnitOpen(particle);
+        double phi = 2.0 * RW_PI * owner_.lifecycleProcess_->randomUnitOpen(particle);
         PointT posDir(sinTheta * std::cos(phi), sinTheta * std::sin(phi), cosTheta);
 
         double displacement;
@@ -331,7 +331,7 @@ public:
         else
         {
             double tauPos = D_phys * dt / (Ro * Ro);
-            displacement = Ro * owner_.randomWalk_->sampleRadius(tauPos, owner_.randomUnitOpen(particle));
+            displacement = Ro * SampleRandomWalkRadius(owner_.randomWalk_->Tables(), tauPos, owner_.lifecycleProcess_->randomUnitOpen(particle));
         }
 
         if(displacement > Ro * (1.0 + 1e-12))
@@ -360,7 +360,7 @@ public:
             }
         }
 
-        particle.velocity = owner_.sampleRandomVelocity(cell, particle);
+        particle.velocity = owner_.lifecycleProcess_->sampleRandomVelocity(cell, particle);
 
     #ifdef MONTECARLO_POLARIZATION
         if(owner_.polarizationEnabled())
@@ -409,14 +409,14 @@ public:
             if(cdfTotal > cdfAtCutoff)
             {
                 double lo = cdfAtCutoff / cdfTotal;
-                double xi = owner_.randomUnitOpen(particle);
+                double xi = owner_.lifecycleProcess_->randomUnitOpen(particle);
                 particle.frequency = owner_.opacity_->GetThermalEnergy(cell, lo + xi * (1.0 - lo), owner_.energyBoundaries_);
             }
             else
             {
                 particle.frequency = std::nextafter(owner_.energyBoundaries_[groupCutoff], std::numeric_limits<double>::max());
             }
-            owner_.clampFrequencyToBounds(particle.frequency);
+            owner_.lifecycleProcess_->clampFrequencyToBounds(particle.frequency);
         }
 
         if constexpr(radiation_imc_detail::has_member_velocity<CellT>::value)
@@ -427,7 +427,7 @@ public:
                 radiation_imc_detail::lorentzTransformToLab<PointT>(particle, cell, owner_.lightSpeed());
                 if(owner_.parameters_.withMultigroupOpacity)
                 {
-                    owner_.clampFrequencyToBounds(particle.frequency);
+                    owner_.lifecycleProcess_->clampFrequencyToBounds(particle.frequency);
                 }
     #ifdef MONTECARLO_POLARIZATION
                 if(owner_.polarizationEnabled())
@@ -440,13 +440,13 @@ public:
 
         if(!owner_.parameters_.noHydroFeedback)
         {
-            owner_.tallyMaterialEnergy(cellIndex, oldWeight - particle.weight);
+            owner_.lifecycleProcess_->tallyMaterialEnergy(cellIndex, oldWeight - particle.weight);
             if constexpr(radiation_imc_detail::has_member_momentum<ExtensivesT>::value)
             {
                 if(owner_.parameters_.withHydro && !owner_.parameters_.MMC &&
                    !owner_.parameters_.diffusionPressureGradient)
                 {
-                    owner_.tallyMomentum(cellIndex, (oldWeight * oldVelocity - particle.weight * particle.velocity) * owner_.inverseLightSpeedSquared());
+                    owner_.lifecycleProcess_->tallyMomentum(cellIndex, (oldWeight * oldVelocity - particle.weight * particle.velocity) * owner_.inverseLightSpeedSquared());
                 }
             }
         }

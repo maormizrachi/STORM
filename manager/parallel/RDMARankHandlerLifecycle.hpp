@@ -1,9 +1,6 @@
 #ifndef STORM_RDMA_RANK_HANDLER_LIFECYCLE_HPP
 #define STORM_RDMA_RANK_HANDLER_LIFECYCLE_HPP
 
-#define HANDLER_BREAKDOWN_LEN_TAG 999
-#define HANDLER_BREAKDOWN_DATA_TAG 1000
-
 template<typename T, typename Grid>
 void RDMACommunicationEngine<T, Grid>::ShrinkBuffers(void)
 {
@@ -48,7 +45,6 @@ void RDMACommunicationEngine<T, Grid>::ShrinkBuffers(void)
             }
         }
     }
-    const size_t localOriginalRequested = shrinkList.size();
     double shrinkPercent = this->config.shrinkPercent;
     shrinkPercent = std::max(0.0, std::min(1.0, shrinkPercent));
     if(not shrinkList.empty() and shrinkPercent < 1.0)
@@ -83,7 +79,6 @@ void RDMACommunicationEngine<T, Grid>::ShrinkBuffers(void)
     }
 
     std::vector<std::vector<rank_t>> shrinkConfirmations(this->sizeWorld);
-    size_t candidatesWithoutHandler = 0;
     for(rank_t r : shrinkCandidates)
     {
         if(r == this->rankWorld)
@@ -95,10 +90,6 @@ void RDMACommunicationEngine<T, Grid>::ShrinkBuffers(void)
            this->rankHandlers[r]->SupportsShrinkingReallocation())
         {
             shrinkConfirmations[r].push_back(this->rankWorld);
-        }
-        else
-        {
-            candidatesWithoutHandler++;
         }
     }
 
@@ -114,7 +105,6 @@ void RDMACommunicationEngine<T, Grid>::ShrinkBuffers(void)
 
     std::vector<rank_t> shrinkPartners;
     shrinkPartners.reserve(shrinkCandidates.size());
-    size_t missingPeerConfirmation = 0;
     for(rank_t r : shrinkCandidates)
     {
         if(r == this->rankWorld)
@@ -129,7 +119,6 @@ void RDMACommunicationEngine<T, Grid>::ShrinkBuffers(void)
 
         if(confirmedByPeer.find(r) == confirmedByPeer.end())
         {
-            missingPeerConfirmation++;
             continue;
         }
 
@@ -137,10 +126,6 @@ void RDMACommunicationEngine<T, Grid>::ShrinkBuffers(void)
     }
 
     std::sort(shrinkPartners.begin(), shrinkPartners.end());
-
-    (void)localOriginalRequested;
-    (void)candidatesWithoutHandler;
-    (void)missingPeerConfirmation;
 
     auto shrinkBuffer = [this](rank_t rank)
     {

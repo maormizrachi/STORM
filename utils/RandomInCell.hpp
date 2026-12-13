@@ -7,6 +7,7 @@
 #include <random>
 #include <vector>
 
+#include "../elementary/PointOps.hpp"
 #include "../radiation/source/SourceCore.hpp"
 #include "CounterRNG.hpp"
 

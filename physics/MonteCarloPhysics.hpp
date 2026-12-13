@@ -1,9 +1,7 @@
 #ifndef STORM_MONTE_CARLO_PHYSICS_HPP
 #define STORM_MONTE_CARLO_PHYSICS_HPP
 
-#ifdef STORM_WITH_GPU
 #include <cstdint>
-#endif
 #include <cstdint>
 #include <functional>
 #include <limits>
@@ -101,8 +99,7 @@ void MonteCarloPhysics<T, Grid>::updateGridData(void)
 {
     size_t Ncells = this->grid.GetPointNo();
     const std::size_t buildGeneration = this->grid.GetBuildGeneration();
-    if(buildGeneration == this->gridDataBuildGeneration_ &&
-       this->gridData.cellFaceOffsets.size() == Ncells + 1)
+    if(buildGeneration == this->gridDataBuildGeneration_ and this->gridData.cellFaceOffsets.size() == Ncells + 1)
     {
         return;
     }
@@ -143,21 +140,16 @@ void MonteCarloPhysics<T, Grid>::updateGridData(void)
             const T pointOnFace = this->grid.FaceCM(faceIdx);
             this->gridData.normals[directedFace] = normal;
             this->gridData.pointsOnFaces[directedFace] = pointOnFace;
-            this->gridData.facePlaneOffsets[directedFace] =
-                ScalarProd(pointOnFace, normal);
+            this->gridData.facePlaneOffsets[directedFace] = ScalarProd(pointOnFace, normal);
             this->gridData.nextCellIndices[directedFace] = static_cast<cell_index_t>(nextCell);
             const bool boundaryCrossing = this->grid.IsPointOutsideBox(nextCell);
             this->gridData.boundaryCrossings[directedFace] = boundaryCrossing;
 #ifdef STORM_WITH_TRACING_HISTORY
-            this->gridData.deviceBoundaryBehaviors[directedFace] =
-                static_cast<std::uint8_t>(DeviceBoundaryFaceBehavior::HostOnly);
+            this->gridData.deviceBoundaryBehaviors[directedFace] = static_cast<std::uint8_t>(DeviceBoundaryFaceBehavior::HostOnly);
 #else
-            this->gridData.deviceBoundaryBehaviors[directedFace] =
-                static_cast<std::uint8_t>(
-                    boundaryCrossing && this->boundary
-                        ? this->boundary->getDeviceBoundaryFaceBehavior(
-                              faceIdx, i, nextCell)
-                        : DeviceBoundaryFaceBehavior::HostOnly);
+            this->gridData.deviceBoundaryBehaviors[directedFace] = static_cast<std::uint8_t>(boundaryCrossing and this->boundary?
+                                                                                            this->boundary->getDeviceBoundaryFaceBehavior(faceIdx, i, nextCell)
+                                                                                            : DeviceBoundaryFaceBehavior::HostOnly);
 #endif
             ++directedFace;
         }
@@ -187,12 +179,11 @@ inline std::tuple<size_t, dt_t, cell_index_t> MonteCarloPhysics<T, Grid>::getInt
         const T &normal = this->gridData.normals[directedFace];
         const double normalVelocity = ScalarProd(normal, particle.velocity);
         if(normalVelocity >= -velocityTolerance)
+        {
             continue;
-        const coord_t time =
-            (this->gridData.facePlaneOffsets[directedFace] -
-             ScalarProd(particle.location, normal)) /
-            normalVelocity;
-        if(time > 0 && time < bestTime)
+        }
+        const coord_t time = (this->gridData.facePlaneOffsets[directedFace] - ScalarProd(particle.location, normal)) / normalVelocity;
+        if(time > 0 and time < bestTime)
         {
             bestTime = time;
             bestDirectedFace = directedFace;
@@ -215,9 +206,7 @@ inline std::tuple<size_t, dt_t, cell_index_t> MonteCarloPhysics<T, Grid>::getInt
     }
 
     const std::size_t face = this->gridData.faceIndices[bestDirectedFace];
-    return std::make_tuple(
-        face, static_cast<dt_t>(bestTime),
-        this->gridData.nextCellIndices[bestDirectedFace]);
+    return std::make_tuple(face, static_cast<dt_t>(bestTime), this->gridData.nextCellIndices[bestDirectedFace]);
 }
 
 } // namespace STORM

@@ -10,9 +10,12 @@
 #include <MadVoro/range/finders/utils/IndexedVector.hpp>
 #include <cassert>
 #include <iostream>
+#include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <boost/container/flat_map.hpp>
 #include <boost/container/flat_set.hpp>
+#include "VOLT/Host.hpp"
 
 #ifdef STORM_WITH_MPI
 #include <MeshDecomposer3D/environment/EnvironmentAgent.hpp>
@@ -234,96 +237,69 @@ void VoronoiMeshMovement<PointT, Grid>::UpdateNewCells(const Grid &grid, std::ve
 
         std::vector<std::vector<ParticleT>> directSend(worldSize);
 
+        // Where a particle ends up: kept here (its cell index updated), the rank owning the ghost cell its walk
+        // reached, or left for the global exchange
+        constexpr std::int64_t keepHere = -1;
+        constexpr std::int64_t exchange = -2;
+        // Walks from cell `start` across the faces the particle is outside of
+        const auto walk = [&](ParticleT &p, const size_t start) -> std::int64_t
+        {
+            size_t current = start;
+            for(size_t hop = 0; hop < mesh_movement_detail::FACE_WALK_MAX_HOPS; hop++)
+            {
+                auto [inside, neighbor] = grid.FindViolatedFaceNeighbor(p.location, current);
+                if(inside)
+                {
+                    p.cellIndex = current;
+                    return keepHere;
+                }
+                if(neighbor < N)
+                    current = neighbor;
+                else if(neighbor < ghostRank.size() && ghostRank[neighbor] >= 0)
+                    return ghostRank[neighbor];
+                else
+                    break;
+            }
+            return exchange;
+        };
+
         START_TIMER_PREEMPTIVE("Self Update");
         size_t writeIdx = 0;
         if(octTree.getSize() > 0)
         {
-            for(size_t i = 0; i < particles.size(); i++)
+            // Found on the host's threads (each particle on its own), then the leavers moved out serially
+            std::vector<std::int64_t> destination(particles.size());
+            VOLT::HostParallelFor("storm.transport.remap", particles.size(), [&](const size_t i)
             {
                 ParticleT &p = particles[i];
-                bool keep = false;
-
                 if(p.cellIndex < N)
                 {
                     PointT diff = p.location - grid.GetMeshPoint(p.cellIndex);
-                    double d2 = ScalarProd(diff, diff);
-                    if(d2 < halfMinNeighborDist2[p.cellIndex])
+                    if(ScalarProd(diff, diff) < halfMinNeighborDist2[p.cellIndex])
                     {
-                        keep = true;
+                        destination[i] = keepHere;
+                        return;
                     }
-                    else
-                    {
-                        size_t current = p.cellIndex;
-                        for(size_t hop = 0; hop < mesh_movement_detail::FACE_WALK_MAX_HOPS; hop++)
-                        {
-                            auto [inside, neighbor] = grid.FindViolatedFaceNeighbor(p.location, current);
-                            if(inside)
-                            {
-                                p.cellIndex = current;
-                                keep = true;
-                                break;
-                            }
-                            else if(neighbor < N)
-                            {
-                                current = neighbor;
-                            }
-                            else if(neighbor < ghostRank.size() && ghostRank[neighbor] >= 0)
-                            {
-                                directSend[ghostRank[neighbor]].push_back(std::move(p));
-                                goto nextParticle;
-                            }
-                            else
-                            {
-                                break;
-                            }
-                        }
-                    }
+                    destination[i] = walk(p, p.cellIndex);
+                    if(destination[i] != exchange)
+                        return;
                 }
-
-                if(!keep)
-                {
-                    size_t current = grid.GetContainingCell(p.location);
-                    if(current < N)
-                    {
-                        for(size_t hop = 0; hop < mesh_movement_detail::FACE_WALK_MAX_HOPS; hop++)
-                        {
-                            auto [inside, neighbor] = grid.FindViolatedFaceNeighbor(p.location, current);
-                            if(inside)
-                            {
-                                p.cellIndex = current;
-                                keep = true;
-                                break;
-                            }
-                            else if(neighbor < N)
-                            {
-                                current = neighbor;
-                            }
-                            else if(neighbor < ghostRank.size() && ghostRank[neighbor] >= 0)
-                            {
-                                directSend[ghostRank[neighbor]].push_back(std::move(p));
-                                goto nextParticle;
-                            }
-                            else
-                            {
-                                break;
-                            }
-                        }
-                    }
-                }
-
-                if(!keep)
-                {
-                    shouldExchangeParticles.push_back(std::move(p));
-                }
-                else
+                const size_t containing = grid.GetContainingCell(p.location);
+                destination[i] = containing < N ? walk(p, containing) : exchange;
+            }, true, VOLT::Sched::Dynamic);
+            for(size_t i = 0; i < particles.size(); i++)
+            {
+                ParticleT &p = particles[i];
+                if(destination[i] == keepHere)
                 {
                     if(writeIdx != i)
-                    {
                         particles[writeIdx] = std::move(p);
-                    }
                     writeIdx++;
                 }
-                nextParticle:;
+                else if(destination[i] == exchange)
+                    shouldExchangeParticles.push_back(std::move(p));
+                else
+                    directSend[destination[i]].push_back(std::move(p));
             }
         }
         else
@@ -333,11 +309,8 @@ void VoronoiMeshMovement<PointT, Grid>::UpdateNewCells(const Grid &grid, std::ve
         }
 
         { std::vector<double>().swap(halfMinNeighborDist2); }
-        { std::vector<rank_t>().swap(ghostRank); }
 
-        size_t keptCount = writeIdx;
-        particles.resize(keptCount);
-        particles.shrink_to_fit();
+        particles.resize(writeIdx);
 
         START_TIMER_PREEMPTIVE("Direct Ghost Exchange");
         {
@@ -349,40 +322,19 @@ void VoronoiMeshMovement<PointT, Grid>::UpdateNewCells(const Grid &grid, std::ve
             std::vector<std::vector<ParticleT>> directRecv = MPI_Exchange_all_to_all_sparse(directSend, MPI_COMM_WORLD);
             { std::vector<std::vector<ParticleT>>().swap(directSend); }
 
+            // A received particle that walks into another ghost cell goes to the global exchange
             for(std::vector<ParticleT> &recvFromRank : directRecv)
             {
                 for(ParticleT &p : recvFromRank)
                 {
-                    size_t current = grid.GetContainingCell(p.location);
-                    bool resolved = false;
-                    if(current < N)
-                    {
-                        for(size_t hop = 0; hop < mesh_movement_detail::FACE_WALK_MAX_HOPS; hop++)
-                        {
-                            auto [inside, neighbor] = grid.FindViolatedFaceNeighbor(p.location, current);
-                            if(inside)
-                            {
-                                p.cellIndex = current;
-                                particles.push_back(std::move(p));
-                                resolved = true;
-                                break;
-                            }
-                            else if(neighbor < N)
-                            {
-                                current = neighbor;
-                            }
-                            else
-                            {
-                                break;
-                            }
-                        }
-                    }
-                    if(!resolved)
-                    {
+                    const size_t containing = grid.GetContainingCell(p.location);
+                    if(containing < N and walk(p, containing) == keepHere)
+                        particles.push_back(std::move(p));
+                    else
                         shouldExchangeParticles.push_back(std::move(p));
-                    }
                 }
             }
+            { std::vector<rank_t>().swap(ghostRank); }
 
             size_t directRecvTotal = 0;
             for(const auto &v : directRecv)
@@ -411,7 +363,6 @@ void VoronoiMeshMovement<PointT, Grid>::UpdateNewCells(const Grid &grid, std::ve
         particles.insert(particles.end(),
             std::make_move_iterator(shouldExchangeParticles.begin()),
             std::make_move_iterator(shouldExchangeParticles.end()));
-        particles.shrink_to_fit();
 
     #endif // STORM_WITH_MPI
 
@@ -463,23 +414,18 @@ void VoronoiMeshMovement<PointT, Grid>::InternalMovements(const Grid &grid, std:
         cellIDtoIndex[cellIDs.at(i)] = i;
     }
 
-    for(ParticleT &particle : particles)
+    // Particles of cells that no longer exist here are rare: count those, so the threads share no counter in the loop
+    std::atomic<size_t> missing{0};
+    VOLT::HostParallelFor("storm.transport.remap", particles.size(), [&](const size_t i)
     {
-        size_t cellID = particle.cellID;
-
-        auto it = cellIDtoIndex.find(cellID);
+        ParticleT &particle = particles[i];
+        auto it = cellIDtoIndex.find(particle.cellID);
         if(it == cellIDtoIndex.cend())
-        {
-            continue;
-        }
-
-        count++;
-        size_t newCellIndex = (*it).second;
-        if(particle.cellIndex != newCellIndex)
-        {
-            particle.cellIndex = newCellIndex;
-        }
-    }
+            missing.fetch_add(1, std::memory_order_relaxed);
+        else
+            particle.cellIndex = it->second;
+    });
+    count = particles.size() - missing.load();
 
     MPI_Allreduce(MPI_IN_PLACE, &count, 1, MPI_UNSIGNED_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
     rank_t r = 0;
@@ -835,7 +781,6 @@ void VoronoiMeshMovement<PointT, Grid>::TransferParticlesWithTranslationMap(
     MPI_Reduce((rank == 0) ? MPI_IN_PLACE : &sentCounter, &sentCounter, 1, MPI_UNSIGNED_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
     MPI_Reduce((rank == 0) ? MPI_IN_PLACE : &receivedCounter, &receivedCounter, 1, MPI_UNSIGNED_LONG_LONG, MPI_SUM, 0, MPI_COMM_WORLD);
 
-    particles.shrink_to_fit();
     MPI_Barrier(MPI_COMM_WORLD);
 }
 

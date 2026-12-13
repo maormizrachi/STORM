@@ -222,7 +222,7 @@ MovingSideTemperature<T, Grid>::generateNewBoundaryParticles(double fullDt)
                             dirFace = normalize(dirFace);
 
                             p.velocity = units::clight * dirFace;
-                            LorentzTransformation(p, -1.0 * leftFaceVelocity_,
+                            LorentzTransformation(p, -1.0 * leftFaceVelocity_, units::clight,
                                 multigroup_ ? &this->energyBoundaries_ : nullptr);
                             p.initialWeight = p.weight;
                         } while(p.velocity.x < 0);

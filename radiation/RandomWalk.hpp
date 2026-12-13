@@ -6,6 +6,9 @@
 #include <cstddef>
 #include <vector>
 
+#include "VOLT/Macros.hpp"
+#include "VOLT/Math.hpp"
+
 namespace STORM {
 
 struct PGRWCellData
@@ -16,6 +19,91 @@ struct PGRWCellData
     double D = 0.0;
     double gamma = 1.0;
 };
+
+// The RandomWalk tables, as pointers usable on host and device
+struct RandomWalkTableView
+{
+    const double *tau = nullptr;
+    const double *survival = nullptr;
+    const double *radius = nullptr;
+    std::size_t tableSize = 0;
+    std::size_t radiusTableSize = 0;
+    double tauMin = 0.0;
+    double tauMax = 0.0;
+};
+
+// Diffusion time (in units of R^2/D) to leave a sphere of radius R, for the uniform draw xi
+VOLT_INLINE_FUNCTION
+double SampleRandomWalkLeakTime(const RandomWalkTableView &tables, const double xi)
+{
+    const double target = 1.0 - xi;
+    if(target >= tables.survival[0])
+    {
+        return tables.tau[0];
+    }
+    if(target <= tables.survival[tables.tableSize - 1])
+    {
+        return tables.tau[tables.tableSize - 1];
+    }
+
+    std::size_t lower = 1;
+    std::size_t upper = tables.tableSize - 1;
+    while(lower < upper)
+    {
+        const std::size_t middle = lower + (upper - lower) / 2;
+        if(tables.survival[middle] > target)
+        {
+            lower = middle + 1;
+        }
+        else
+        {
+            upper = middle;
+        }
+    }
+
+    const std::size_t index = lower;
+    const double survival0 = tables.survival[index - 1];
+    const double survival1 = tables.survival[index];
+    const double tau0 = tables.tau[index - 1];
+    const double tau1 = tables.tau[index];
+    const double fraction = (survival0 - target) / (survival0 - survival1);
+    return VOLT::Exp(VOLT::Log(tau0) + fraction * (VOLT::Log(tau1) - VOLT::Log(tau0)));
+}
+
+// Radius (in units of R) after diffusion time tau (in units of R^2/D), given the walk stayed inside the sphere, for the
+// uniform draw xi
+VOLT_INLINE_FUNCTION
+double SampleRandomWalkRadius(const RandomWalkTableView &tables, const double tau, const double xi)
+{
+    const double clampedTau = (tau < tables.tauMin)? tables.tauMin : ((tau > tables.tauMax)? tables.tauMax : tau);
+    const double logMin = VOLT::Log(tables.tauMin);
+    const double logMax = VOLT::Log(tables.tauMax);
+    const double tauPosition = (VOLT::Log(clampedTau) - logMin) / (logMax - logMin) * static_cast<double>(tables.tableSize - 1);
+    std::size_t tauIndex = static_cast<std::size_t>(tauPosition);
+    if(tauIndex > tables.tableSize - 2)
+    {
+        tauIndex = tables.tableSize - 2;
+    }
+    const double tauFraction = tauPosition - static_cast<double>(tauIndex);
+
+    const double clampedXi = xi < 0.0 ? 0.0 : (xi > 1.0 ? 1.0 : xi);
+    const double xiPosition = clampedXi * static_cast<double>(tables.radiusTableSize - 1);
+    std::size_t xiIndex = static_cast<std::size_t>(xiPosition);
+    if(xiIndex > tables.radiusTableSize - 2)
+    {
+        xiIndex = tables.radiusTableSize - 2;
+    }
+    const double xiFraction = xiPosition - static_cast<double>(xiIndex);
+
+    const double radius00 = tables.radius[tauIndex * tables.radiusTableSize + xiIndex];
+    const double radius01 = tables.radius[tauIndex * tables.radiusTableSize + xiIndex + 1];
+    const double radius10 = tables.radius[(tauIndex + 1) * tables.radiusTableSize + xiIndex];
+    const double radius11 = tables.radius[(tauIndex + 1) * tables.radiusTableSize + xiIndex + 1];
+    const double radius0 = radius00 + xiFraction * (radius01 - radius00);
+    const double radius1 = radius10 + xiFraction * (radius11 - radius10);
+    const double radius = radius0 + tauFraction * (radius1 - radius0);
+    return radius < 0.0 ? 0.0 : (radius > 1.0 ? 1.0 : radius);
+}
 
 class RandomWalk
 {
@@ -78,62 +166,17 @@ public:
         }
     }
 
-    double sampleLeakTime(double xi) const
+    RandomWalkTableView Tables() const
     {
-        double target = 1.0 - xi;
-        if(target >= survivalTable_.front())
-        {
-            return tauTable_.front();
-        }
-        if(target <= survivalTable_.back())
-        {
-            return tauTable_.back();
-        }
-
-        auto it = std::lower_bound(survivalTable_.begin(), survivalTable_.end(), target,
-                                   [](double a, double b) { return a > b; });
-        if(it == survivalTable_.begin())
-        {
-            return tauTable_.front();
-        }
-        if(it == survivalTable_.end())
-        {
-            return tauTable_.back();
-        }
-
-        std::size_t idx = static_cast<std::size_t>(it - survivalTable_.begin());
-        double S0 = survivalTable_[idx - 1];
-        double S1 = survivalTable_[idx];
-        double t0 = tauTable_[idx - 1];
-        double t1 = tauTable_[idx];
-        double frac = (S0 - target) / (S0 - S1);
-        double logT = std::log(t0) + frac * (std::log(t1) - std::log(t0));
-        return std::exp(logT);
-    }
-
-    double sampleRadius(double tau, double xi) const
-    {
-        double logTau = std::log(std::clamp(tau, tauMin_, tauMax_));
-        double logMin = std::log(tauMin_);
-        double logMax = std::log(tauMax_);
-        double tauPos = (logTau - logMin) / (logMax - logMin) * static_cast<double>(tableSize_ - 1);
-        std::size_t tauIdx = std::min(static_cast<std::size_t>(tauPos), tableSize_ - 2);
-        double tauFrac = tauPos - static_cast<double>(tauIdx);
-
-        double xiClamped = std::clamp(xi, 0.0, 1.0);
-        double xiPos = xiClamped * static_cast<double>(radiusTableSize_ - 1);
-        std::size_t xiIdx = std::min(static_cast<std::size_t>(xiPos), radiusTableSize_ - 2);
-        double xiFrac = xiPos - static_cast<double>(xiIdx);
-
-        double r00 = radiusTable_[tauIdx * radiusTableSize_ + xiIdx];
-        double r01 = radiusTable_[tauIdx * radiusTableSize_ + xiIdx + 1];
-        double r10 = radiusTable_[(tauIdx + 1) * radiusTableSize_ + xiIdx];
-        double r11 = radiusTable_[(tauIdx + 1) * radiusTableSize_ + xiIdx + 1];
-
-        double r0 = r00 + xiFrac * (r01 - r00);
-        double r1 = r10 + xiFrac * (r11 - r10);
-
-        return std::clamp(r0 + tauFrac * (r1 - r0), 0.0, 1.0);
+        RandomWalkTableView tables;
+        tables.tau = this->tauTable_.data();
+        tables.survival = this->survivalTable_.data();
+        tables.radius = this->radiusTable_.data();
+        tables.tableSize = this->tauTable_.size();
+        tables.radiusTableSize = radiusTableSize_;
+        tables.tauMin = tauMin_;
+        tables.tauMax = tauMax_;
+        return tables;
     }
 
     const std::vector<double> &GetTauTable() const

@@ -7,15 +7,12 @@
 
 #include "../../utils/CounterRNG.hpp"
 #include "../../types.hpp"
-#include "../transport/TransportPortability.hpp"
 #include "../ddmc/DDMCSampling.hpp"
+#include "../DirectionSampling.hpp"
+#include "../../utils/LorentzTransformation.hpp"
 
-#ifdef STORM_WITH_GPU
-#include "../../gpu/KokkosTypes.hpp"
-#define STORM_SOURCE_INLINE STORM_GPU_INLINE_FUNCTION
-#else
-#define STORM_SOURCE_INLINE inline
-#endif
+#include "VOLT/Macros.hpp"
+#include "VOLT/Math.hpp"
 
 namespace STORM
 {
@@ -43,6 +40,11 @@ struct Plan
     bool clampLabFrequency = false;
     std::size_t totalPhotons = 0;
     std::uint64_t rngStreamBase = 0;
+    // Base RNG key of each entry (AssignEntryRngKeys); a packet's key is
+    // PhotonRngKey(entryRngKey[e], its index within the entry).
+    std::vector<std::uint64_t> entryRngKey;
+    // Which emission this plan is, counted alike on every rank.
+    std::uint64_t emissionCall = 0;
     // Lab-frame energy of the emitted packets, summed after emission.
     double emittedEnergy = 0.0;
 
@@ -56,6 +58,8 @@ struct Plan
         clampLabFrequency = false;
         totalPhotons = 0;
         rngStreamBase = streamBase;
+        entryRngKey.clear();
+        emissionCall = 0;
         emittedEnergy = 0.0;
     }
 
@@ -81,7 +85,7 @@ struct Plan
 
 // Lab-frame four-momentum (energy, momentum) carried by one packet.
 template<typename PointT>
-STORM_SOURCE_INLINE void AddPacketFourMomentum(const double weight, const PointT &velocity, const double invClight2,
+VOLT_INLINE_FUNCTION void AddPacketFourMomentum(const double weight, const PointT &velocity, const double invClight2,
                                                 double &energy, PointT &momentum)
 {
     energy += weight;
@@ -126,7 +130,7 @@ struct EmittedScalars
     cell_id_t cellID = 0;
 };
 
-STORM_SOURCE_INLINE double CellEmissionEnergy(const double fleck, const double volume, const double temperature, const double planckOpacity,
+VOLT_INLINE_FUNCTION double CellEmissionEnergy(const double fleck, const double volume, const double temperature, const double planckOpacity,
                                                 const double dt, const double arad, const double clight)
 {
     const double t2 = temperature * temperature;
@@ -134,7 +138,7 @@ STORM_SOURCE_INLINE double CellEmissionEnergy(const double fleck, const double v
     return fleck * volume * arad * t4 * planckOpacity * dt * clight;
 }
 
-STORM_SOURCE_INLINE std::size_t PhotonCount(const double cellEnergy, const double globalEnergy, const std::size_t totalParticles,
+VOLT_INLINE_FUNCTION std::size_t PhotonCount(const double cellEnergy, const double globalEnergy, const std::size_t totalParticles,
                                             const std::size_t nMin, const std::size_t nMax)
 {
     if(not (cellEnergy > 0.0))
@@ -146,12 +150,27 @@ STORM_SOURCE_INLINE std::size_t PhotonCount(const double cellEnergy, const doubl
     return (lo > nMax)? nMax : lo;
 }
 
-STORM_SOURCE_INLINE std::uint64_t MakeSourceRngKey(const std::uint64_t seed, const std::uint64_t rank, const std::uint64_t stream)
+VOLT_INLINE_FUNCTION std::uint64_t MakeSourceRngKey(const std::uint64_t seed, const std::uint64_t rank, const std::uint64_t stream)
 {
     return CounterRNG::makeKey(seed, rank, stream);
 }
 
-STORM_SOURCE_INLINE void SwapDoubles(double &left, double &right)
+VOLT_INLINE_FUNCTION std::uint64_t PhotonRngKey(const std::uint64_t entryKey, const std::uint64_t indexInEntry)
+{
+    return CounterRNG::makeKey(entryKey, 0, indexInEntry);
+}
+
+// Keys every entry by the rank's particle seed, the emission and the entry
+inline void AssignEntryRngKeys(Plan &plan, const std::uint64_t seed)
+{
+    const std::size_t entryCount = plan.entryCount();
+    plan.entryRngKey.resize(entryCount);
+    const std::uint64_t callKey = CounterRNG::makeKey(seed, 0, plan.emissionCall);
+    for(std::size_t entry = 0; entry < entryCount; ++entry)
+        plan.entryRngKey[entry] = CounterRNG::makeKey(callKey, 0, entry);
+}
+
+VOLT_INLINE_FUNCTION void SwapDoubles(double &left, double &right)
 {
     const double tmp = left;
     left = right;
@@ -159,7 +178,7 @@ STORM_SOURCE_INLINE void SwapDoubles(double &left, double &right)
 }
 
 template<typename PointT>
-STORM_SOURCE_INLINE PointT SampleTetrahedronPosition(const PointT &center, const PointT &a, const PointT &b, const PointT &c, double s, double t, double u)
+VOLT_INLINE_FUNCTION PointT SampleTetrahedronPosition(const PointT &center, const PointT &a, const PointT &b, const PointT &c, double s, double t, double u)
 {
     if(s > t)
     {
@@ -180,7 +199,7 @@ STORM_SOURCE_INLINE PointT SampleTetrahedronPosition(const PointT &center, const
 }
 
 template<typename PointT>
-STORM_SOURCE_INLINE PointT SamplePositionFromTetTables(const SampleViews<PointT> &views, const std::size_t cellIndex, const std::uint64_t rngKey, std::uint64_t &rngCounter)
+VOLT_INLINE_FUNCTION PointT SamplePositionFromTetTables(const SampleViews<PointT> &views, const std::size_t cellIndex, const std::uint64_t rngKey, std::uint64_t &rngCounter)
 {
     const PointT &center = views.cellCenters[cellIndex];
     if(views.tetOffsets == nullptr or views.tetCumVolumes == nullptr or views.tetTris == nullptr or views.vertices == nullptr)
@@ -214,66 +233,13 @@ STORM_SOURCE_INLINE PointT SamplePositionFromTetTables(const SampleViews<PointT>
     return SampleTetrahedronPosition(center, a, b, c, s, t, u);
 }
 
-template<typename PointT>
-STORM_SOURCE_INLINE PointT SampleIsotropicDirection(const std::uint64_t rngKey, std::uint64_t &rngCounter, const double speedOfLight)
-{
-    const double random1 = CounterRNG::unitOpen(rngKey, rngCounter++);
-    const double random2 = CounterRNG::unitOpen(rngKey, rngCounter++);
-    const double mu = 1.0 - 2.0 * random1;
-    const double phi = 6.28318530717958647692 * random2;
-    const double radial = 1.0 - mu * mu;
-    const double sinTheta = transport::Sqrt(radial > 0.0 ? radial : 0.0);
-    return PointT(sinTheta * transport::Cos(phi) * speedOfLight, sinTheta * transport::Sin(phi) * speedOfLight, mu * speedOfLight);
-}
-
-STORM_SOURCE_INLINE
+VOLT_INLINE_FUNCTION
 double SampleFrequencyFromCdf(const double *boundaries, const double *cdf, const std::size_t groupCount, const std::size_t cellIndex, const double random)
 {
     return ddmc::SampleFrequencyFromCellCdf(boundaries, cdf, groupCount, cellIndex, random);
 }
 
-template<typename PointT>
-STORM_SOURCE_INLINE double DopplerShift(const PointT &particleVelocity, const PointT &cellVelocity, const double invClight2)
-{
-    const double v2 = cellVelocity.x * cellVelocity.x + cellVelocity.y * cellVelocity.y + cellVelocity.z * cellVelocity.z;
-    if(v2 < 1.0e-30)
-    {
-        return 1.0;
-    }
-    const double gamma = 1.0 / transport::Sqrt(1.0 - v2 * invClight2);
-    const double vDotN = cellVelocity.x * particleVelocity.x + cellVelocity.y * particleVelocity.y + cellVelocity.z * particleVelocity.z;
-    return gamma * (1.0 - vDotN * invClight2);
-}
-
-template<typename PointT>
-STORM_SOURCE_INLINE void LorentzBoostToLab(PointT &velocity, double &frequency, double &weight, const PointT &cellVelocity, const double invClight2, const double speedOfLight)
-{
-    const double v2 = cellVelocity.x * cellVelocity.x + cellVelocity.y * cellVelocity.y + cellVelocity.z * cellVelocity.z;
-    if(v2 < 1.0e-30)
-    {
-        return;
-    }
-    const double gamma = 1.0 / transport::Sqrt(1.0 - invClight2 * v2);
-    const PointT negV(-cellVelocity.x, -cellVelocity.y, -cellVelocity.z);
-    const double vDotP = velocity.x * negV.x + velocity.y * negV.y + velocity.z * negV.z;
-    const double dopplerShift = gamma * (1.0 - vDotP * invClight2);
-    frequency *= dopplerShift;
-    weight *= dopplerShift;
-    const double factor = (gamma - 1.0) * vDotP / v2 - gamma;
-    velocity.x += negV.x * factor;
-    velocity.y += negV.y * factor;
-    velocity.z += negV.z * factor;
-    const double newSpeed = transport::Sqrt(velocity.x * velocity.x + velocity.y * velocity.y + velocity.z * velocity.z);
-    if(newSpeed > 0.0)
-    {
-        const double scale = speedOfLight / newSpeed;
-        velocity.x *= scale;
-        velocity.y *= scale;
-        velocity.z *= scale;
-    }
-}
-
-STORM_SOURCE_INLINE std::size_t EntryFromPhotonSlot(const std::size_t *offsets, const std::size_t entryCount, const std::size_t slot)
+VOLT_INLINE_FUNCTION std::size_t EntryFromPhotonSlot(const std::size_t *offsets, const std::size_t entryCount, const std::size_t slot)
 {
     std::size_t lo = 0;
     std::size_t hi = entryCount;
@@ -296,7 +262,7 @@ STORM_SOURCE_INLINE std::size_t EntryFromPhotonSlot(const std::size_t *offsets, 
 // comoving energy energyPerPhoton and comoving frequency (fixedFrequency when
 // given, else sampled from the cell's thermal spectrum), all boosted to the lab.
 template<typename PointT>
-STORM_SOURCE_INLINE void EmitSourcePacket(const SampleViews<PointT> &views, const std::size_t cellIndex, const std::uint64_t rngKey,
+VOLT_INLINE_FUNCTION void EmitSourcePacket(const SampleViews<PointT> &views, const std::size_t cellIndex, const std::uint64_t rngKey,
                                            const double energyPerPhoton, const double *fixedFrequency, PointT &location, PointT &velocity,
                                            EmittedScalars &scalars)
 {
@@ -312,7 +278,7 @@ STORM_SOURCE_INLINE void EmitSourcePacket(const SampleViews<PointT> &views, cons
 
     if(views.applyLabFrame != 0 && views.cellVelocities != nullptr)
     {
-        LorentzBoostToLab(velocity, scalars.frequency, scalars.weight, views.cellVelocities[cellIndex], views.invClight2, views.speedOfLight);
+        LorentzBoost(velocity, scalars.frequency, scalars.weight, Scale(views.cellVelocities[cellIndex], -1.0), views.speedOfLight);
     }
 
     scalars.timeLeft = views.fullDt * CounterRNG::unitOpen(rngKey, scalars.rngCounter++);
@@ -331,8 +297,8 @@ STORM_SOURCE_INLINE void EmitSourcePacket(const SampleViews<PointT> &views, cons
         }
         if(views.applyLabFrame != 0 and views.cellVelocities != nullptr)
         {
-            const double doppler = DopplerShift(velocity, views.cellVelocities[cellIndex], views.invClight2);
-            if(doppler > 0.0 and transport::IsFinite(doppler))
+            const double doppler = DopplerShift(velocity, views.cellVelocities[cellIndex], views.speedOfLight);
+            if(doppler > 0.0 and VOLT::IsFinite(doppler))
             {
                 scalars.frequency = freqCo / doppler;
                 scalars.weight = energyPerPhoton / doppler;

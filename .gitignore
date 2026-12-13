@@ -39,3 +39,24 @@ examples/su_olson/su_olson
 examples/su_olson/su_olson_serial
 examples/olson_2d_2020/olson_2d_2020
 examples/olson_2d_2020/olson_2d_2020_serial
+
+# More example binaries (built in place by CMake)
+examples/branson_hohlraum/branson_hohlraum
+examples/*/*_serial
+examples/hillier_polarization/hillier_polarization
+
+# Example run output: spectra, observer tables, Python caches, parameter scans
+examples/*/*_spectrum.txt
+examples/hillier_polarization/hillier_observers_*.txt
+__pycache__/
+examples/su_olson/so_nx*/
+
+# Saved results: only the figures are kept in Git
+examples/*/results/**
+!examples/*/results/**/
+!examples/*/results/**/*.png
+
+# Stale build directories of examples that no longer have sources
+examples/voronoi_parallel_check/
+examples/voronoi_volume/
+examples/voronoi_volume_periodic/

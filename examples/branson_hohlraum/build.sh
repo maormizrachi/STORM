@@ -6,7 +6,7 @@ name=$(basename "$example_dir")
 build_dir=${BUILD_DIR:-"$repo/build/branson_hohlraum"}
 cmake -S "$repo/source/monte" -B "$build_dir" \
   -DSTORM_WITH_MPI=ON -DSTORM_BUILD_EXAMPLES=ON -DBUILD_TESTING=OFF \
-  -DSTORM_WITH_COMPTON=ON -DSTORM_NO_IBV=ON -DSTORM_NO_OFI=ON \
+  -DSTORM_WITH_COMPTON=ON -DSTORM_NO_IBV=ON \
   -DSTORM_DEPS_DIR="$repo/source/utils" \
   -DSTORM_MADCART_DIR="$repo/source/3D/tessellation/cartesian" \
   -DSTORM_MADVORO_DIR="$repo/source/3D/tessellation/voronoi" \

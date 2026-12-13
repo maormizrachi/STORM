@@ -43,7 +43,7 @@ class IMCTransportProcess final : public IMCComponentBase<Owner>
     using typename Base::ComptonCorrectionFailure;
     using Base::NumGroups;
 
-    // Host-side opacity policy for the shared portable event kernel.  Keeping
+    // Host-side opacity policy for the IMC event kernel (AdvanceIMC).  Keeping
     // this policy with the transport process avoids making RadiationIMC own
     // transport implementation details while preserving the device-safe
     // interface used by AdvanceIMC.
@@ -52,7 +52,7 @@ class IMCTransportProcess final : public IMCComponentBase<Owner>
         Owner *owner = nullptr;
 
         template<typename ParticleU, typename ViewsU>
-        STORM_TRANSPORT_INLINE
+        VOLT_INLINE_FUNCTION
         transport::IMCOpacityState Evaluate(
             const ParticleU &particle,
             const ViewsU &,
@@ -68,7 +68,7 @@ class IMCTransportProcess final : public IMCComponentBase<Owner>
             transport::IMCOpacityState result;
             CellT &cell = this->owner->cells_[cellIndex];
             double frequency = transportFrequency;
-            this->owner->clampFrequencyToBounds(frequency);
+            this->owner->lifecycleProcess_->clampFrequencyToBounds(frequency);
             result.group = this->owner->opacity_->findGroup(
                 frequency, this->owner->energyBoundaries_);
             result.absorption = this->owner->opacity_->CalcAbsorptionOpacity(
@@ -81,7 +81,7 @@ class IMCTransportProcess final : public IMCComponentBase<Owner>
         }
 
         template<typename ParticleU, typename ViewsU>
-        STORM_TRANSPORT_INLINE
+        VOLT_INLINE_FUNCTION
         void Scatter(ParticleU &particle,
                      const ViewsU &,
                      const std::size_t cellIndex,
@@ -97,13 +97,13 @@ class IMCTransportProcess final : public IMCComponentBase<Owner>
 #else
             CellT &cell = this->owner->cells_[cellIndex];
             particle.velocity =
-                this->owner->sampleScatterVelocity(cell, particle);
+                this->owner->lifecycleProcess_->sampleScatterVelocity(cell, particle);
             particle.frequency *= dopplerShift;
-            this->owner->clampFrequencyToBounds(particle.frequency);
+            this->owner->lifecycleProcess_->clampFrequencyToBounds(particle.frequency);
             if(effectiveScatter)
             {
                 const double reemitRandom =
-                    this->owner->randomUnitOpen(particle);
+                    this->owner->lifecycleProcess_->randomUnitOpen(particle);
                 particle.frequency = this->owner->opacity_->GetThermalEnergy(
                     cell, reemitRandom, this->owner->energyBoundaries_);
             }
@@ -111,7 +111,7 @@ class IMCTransportProcess final : public IMCComponentBase<Owner>
         }
 
         template<typename ParticleU, typename ViewsU>
-        STORM_TRANSPORT_INLINE
+        VOLT_INLINE_FUNCTION
         void TallyGroupRadiation(
             const ParticleU &particle,
             const ViewsU &,
@@ -128,10 +128,8 @@ class IMCTransportProcess final : public IMCComponentBase<Owner>
             if(this->owner->parameters_.withEgTimeAvg &&
                group < NumGroups)
             {
-                STORM_TRANSPORT_ACCUMULATE(
-                    this->owner->pendingGroupRadiationEnergy_[
-                        cellIndex * NumGroups + group],
-                    integratedEnergy);
+                VOLT::AtomicAdd(&(this->owner->pendingGroupRadiationEnergy_[
+                        cellIndex * NumGroups + group]), integratedEnergy);
             }
 #endif
         }
@@ -148,15 +146,15 @@ public:
 
         #ifndef STORM_IMC_DIFF
             applyPostProcessWeightSplit(particle, particlesToAdd);
-            return owner_.stepImpl(particle, particlesToAdd);
+            return this->stepImpl(particle, particlesToAdd);
         #else
             if(owner_.postProcessSplitMaxWeight_ > 0.0)
             {
                 throw StormError("The post-process weight window is not supported in the STORM_IMC_DIFF harness");
             }
-            if(!owner_.SharedFullIMCKernelEligible())
+            if(!owner_.waveTransport_->WaveIMCEligible())
             {
-                return owner_.stepImpl(particle, particlesToAdd);
+                return this->stepImpl(particle, particlesToAdd);
             }
 
             const std::size_t cellIndex = particle.cellIndex;
@@ -196,7 +194,7 @@ public:
             MCParticle sharedParticle = particle;
             std::vector<MCParticle> sharedAdd;
             const Functionality sharedResult =
-                owner_.stepImpl(sharedParticle, sharedAdd);
+                this->stepImpl(sharedParticle, sharedAdd);
             const CellTally sharedTally = snapshot();
 
             restore(before);
@@ -206,7 +204,7 @@ public:
             Functionality legacyResult;
             try
             {
-                legacyResult = owner_.stepImpl(legacyParticle, legacyAdd);
+                legacyResult = this->stepImpl(legacyParticle, legacyAdd);
             }
             catch(...)
             {
@@ -270,7 +268,6 @@ public:
             checkScalar("velocity.z", sharedParticle.velocity.z, legacyParticle.velocity.z);
             checkScalar("tally.material", sharedTally.material, legacyTally.material);
             checkScalar("tally.radiation", sharedTally.radiation, legacyTally.radiation);
-            checkScalar("tally.total", sharedTally.total, legacyTally.total);
             for(std::size_t group = 0; group < NumGroups; ++group)
             {
                 const std::string name = "tally.group[" + std::to_string(group) + "]";
@@ -340,17 +337,6 @@ public:
         {
             return;
         }
-        if(owner_.postProcessGroupWindow_.provenance && !owner_.postProcessProvenancePathChecked_)
-        {
-            // The provenance hooks sit on the host event code; the shared
-            // kernels would skip them and misclassify every packet.
-            if(owner_.SharedFullIMCKernelEligible() || owner_.GreyKernelEligible() ||
-               owner_.SharedDDMCKernelEligible() || owner_.SharedDDMCEventKernelEligible())
-            {
-                throw StormError("Packet provenance needs the host transport path; a shared transport kernel is active");
-            }
-            owner_.postProcessProvenancePathChecked_ = true;
-        }
         postprocess_split::Inputs<NumGroups> inputs;
         inputs.scalarWindow = owner_.postProcessSplitMaxWeight_;
         inputs.importance = &owner_.postProcessSplitImportance_;
@@ -361,7 +347,7 @@ public:
             particle, particlesToAdd, inputs,
             owner_.postProcessSplitCounters_, owner_.postProcessGroupSplitCounters_,
             [this](double frequency) { return owner_.postProcessLabGroup(frequency); },
-            [this](MCParticle &extra) { owner_.initializeParticleRNG(extra); });
+            [this](MCParticle &extra) { owner_.lifecycleProcess_->initializeParticleRNG(extra); });
     }
 
     typename Owner::Functionality stepImpl(MCParticle &particle, std::vector<MCParticle> &particlesToAdd)
@@ -374,7 +360,7 @@ public:
 
             if(particle.radiationState.hasPendingFlux() and cellIndex < owner_.componentGrid().GetPointNo())
             {
-                owner_.addDDMCFluxContribution(cellIndex, particle.radiationState.pendingFlux);
+                owner_.ddmcEngine_->addDDMCFluxContribution(cellIndex, particle.radiationState.pendingFlux);
                 particle.radiationState.clearPendingFlux();
             }
 
@@ -397,7 +383,7 @@ public:
                owner_.randomWalk_ && owner_.rwCellEligible_[cellIndex])
             {
                 double const timeBeforeRandomWalk = particle.timeLeft;
-                if(owner_.tryRandomWalkStep(particle, functionality))
+                if(owner_.randomWalkProcess_->tryRandomWalkStep(particle, functionality))
                 {
                     ++owner_.rwStepCount_;
                     owner_.notePostProcessStochasticEvent(particle);
@@ -412,28 +398,28 @@ public:
                 }
             }
 
-            if(owner_.SharedDDMCKernelEligible() or particle.radiationState.isDDMC() or
+            if(owner_.waveTransport_->WaveDDMCEligible() or particle.radiationState.isDDMC() or
                 (owner_.parameters_.withDDMC and cellIndex < owner_.ddmcCellData_.size() and owner_.ddmcCellData_[cellIndex].eligible))
             {
-                const bool sharedDDMC = owner_.SharedDDMCKernelEligible();
+                const bool sharedDDMC = owner_.waveTransport_->WaveDDMCEligible();
                 const bool sharedDDMCEvent =
-                    owner_.SharedDDMCEventKernelEligible();
+                    owner_.waveTransport_->WaveDDMCEventEligible();
                 ddmc::ColdState<PointT> cold;
                 cold.pendingFlux = particle.radiationState.pendingFlux;
                 if(sharedDDMCEvent)
                 {
-                    const ddmc::AdvanceResult<PointT> result = ddmc::AdvanceDDMC(particle, cold, owner_.GetHostTransportViews());
+                    const ddmc::AdvanceResult<PointT> result = ddmc::AdvanceDDMC(particle, cold, owner_.waveTransport_->GetHostTransportViews());
                     particle.radiationState.pendingFlux = cold.pendingFlux;
                     if(result.error != ddmc::AdvanceError::None)
                     {
                         if(result.error == ddmc::AdvanceError::HostFallback)
                         {
-                            if(owner_.tryDDMCStep(particle, functionality))
+                            if(owner_.ddmcEngine_->tryDDMCStep(particle, functionality))
                             {
                                 return functionality;
                             }
                         }
-                        StormError eo("RadiationIMC shared DDMC transport failed");
+                        StormError eo("RadiationIMC DDMC transport failed");
                         eo.addEntry("Cell index", particle.cellIndex);
                         eo.addEntry("DDMC error", static_cast<int>(result.error));
                         throw eo;
@@ -445,6 +431,10 @@ public:
                         if(owner_.parameters_.postProcess.enabled and owner_.observer_)
                         {
                             owner_.observer_->addAbsorbedEnergy(result.absorbedEnergy);
+                            if(result.compressionWork != 0.0)
+                            {
+                                owner_.observer_->addCompressionWork(result.compressionWork);
+                            }
                             if(result.event == ddmc::AdvanceEvent::Census)
                             {
                                 owner_.observer_->addTimedOutEnergy(particle.weight);
@@ -480,8 +470,8 @@ public:
                 }
                 if(sharedDDMC)
                 {
-                    gpu::TransportResult imcResult = transport::AdvanceIMC(particle, owner_.GetHostTransportViews());
-                    const ddmc::InterfaceResult interface = gpu::ApplyDDMCInterface(particle, cold, imcResult, owner_.GetHostTransportViews());
+                    wave::TransportResult imcResult = transport::AdvanceIMC(particle, owner_.waveTransport_->GetHostTransportViews());
+                    const ddmc::InterfaceResult interface = wave::ApplyDDMCInterface(particle, cold, imcResult, owner_.waveTransport_->GetHostTransportViews());
                     particle.radiationState.pendingFlux = cold.pendingFlux;
                     if(interface.taken and interface.event == ddmc::InterfaceEvent::Admitted and interface.extraSplitCount > 0)
                     {
@@ -504,33 +494,33 @@ public:
                             particlesToAdd.push_back(std::move(extra));
                         }
                     }
-                    if(imcResult.error == gpu::TransportError::HostFallback)
+                    if(imcResult.error == wave::TransportError::HostFallback)
                     {
-                        if(owner_.tryDDMCStep(particle, functionality))
+                        if(owner_.ddmcEngine_->tryDDMCStep(particle, functionality))
                         {
                             return functionality;
                         }
                     }
-                    if(imcResult.error != gpu::TransportError::None)
+                    if(imcResult.error != wave::TransportError::None)
                     {
-                        StormError eo("RadiationIMC shared DDMC/IMC transport failed");
+                        StormError eo("RadiationIMC DDMC/IMC transport failed");
                         eo.addEntry("Cell index", particle.cellIndex);
                         eo.addEntry("IMC transport error", static_cast<int>(imcResult.error));
                         throw eo;
                     }
                     return imcResult.step;
                 }
-                else if(owner_.tryDDMCStep(particle, functionality))
+                else if(!sharedDDMCEvent && owner_.ddmcEngine_->tryDDMCStep(particle, functionality))
                 {
                     owner_.notePostProcessStochasticEvent(particle);
                     return functionality;
                 }
             }
 
-            if(owner_.GreyKernelEligible())
+            if(owner_.waveTransport_->GreyKernelEligible())
             {
-                gpu::TransportResult result = transport::AdvanceIMC(particle, owner_.GetHostTransportViews());
-                if(result.error != gpu::TransportError::None)
+                wave::TransportResult result = transport::AdvanceIMC(particle, owner_.waveTransport_->GetHostTransportViews());
+                if(result.error != wave::TransportError::None)
                 {
                     StormError eo("RadiationIMC GPU-compatible grey transport failed");
                     eo.addEntry("Cell index", particle.cellIndex);
@@ -539,10 +529,10 @@ public:
                 }
                 return result.step;
             }
-            if(owner_.SharedFullIMCKernelEligible())
+            if(owner_.waveTransport_->WaveIMCEligible())
             {
                 const SpectralOpacityPolicy opacityPolicy{&owner_};
-                const transport::TransportResult result = transport::AdvanceIMC(particle, owner_.GetHostTransportViews(), opacityPolicy);
+                const transport::TransportResult result = transport::AdvanceIMC(particle, owner_.waveTransport_->GetHostTransportViews(), opacityPolicy);
                 if(result.error != transport::TransportError::None)
                 {
                     StormError eo("RadiationIMC shared full transport failed");
@@ -569,7 +559,7 @@ public:
             std::size_t group = std::numeric_limits<std::size_t>::max();
             if(owner_.parameters_.withMultigroupOpacity)
             {
-                owner_.clampFrequencyToBounds(shiftedFrequency);
+                owner_.lifecycleProcess_->clampFrequencyToBounds(shiftedFrequency);
                 group = owner_.opacity_->findGroup(shiftedFrequency, owner_.energyBoundaries_);
                 absorptionOpacity = owner_.parameters_.withCompton
                     ? owner_.comptonData_[cellIndex].absorptionOpacity[group]
@@ -604,7 +594,7 @@ public:
             }
             double eventOpacity = elasticScatteringOpacity + effectiveAbsorptionOpacity + comptonOpacity;
             double scatteringLength = (eventOpacity > 0.0) ? 1.0 / eventOpacity : std::numeric_limits<double>::infinity();
-            double _log1p = -std::log1p(owner_.randomUnitOpen(particle) - 1.0);
+            double _log1p = -std::log1p(owner_.lifecycleProcess_->randomUnitOpen(particle) - 1.0);
             double scatteringDistance = scatteringLength * _log1p / dopplerShift;
             double timeScattering = std::isfinite(scatteringDistance) ? scatteringDistance / fastabs(particle.velocity) : std::numeric_limits<double>::infinity();
 
@@ -670,18 +660,18 @@ public:
                 // Tally the lab-frame energy the packet actually loses; the
                 // comoving deposit e(1 - beta.n) falls out of the momentum
                 // work term in applyMaterialExchange.
-                owner_.tallyMaterialEnergy(cellIndex, -expFactor1 * particle.weight);
+                owner_.lifecycleProcess_->tallyMaterialEnergy(cellIndex, -expFactor1 * particle.weight);
                 if constexpr(radiation_imc_detail::has_member_momentum<ExtensivesT>::value)
                 {
                     if(owner_.parameters_.withHydro and not owner_.parameters_.diffusionPressureGradient)
                     {
-                        owner_.tallyMomentum(
+                        owner_.lifecycleProcess_->tallyMomentum(
                             cellIndex, -expFactor1 * particle.weight *
                             particle.velocity * owner_.inverseLightSpeedSquared());
                     }
                 }
             }
-            owner_.tallyRadiationEnergy(cellIndex, integratedForTally);
+            owner_.lifecycleProcess_->tallyRadiationEnergy(cellIndex, integratedForTally);
             if((owner_.parameters_.withEgTimeAvg or owner_.parameters_.withCompton) and owner_.parameters_.withMultigroupOpacity)
             {
                 if(owner_.parameters_.withCompton)
@@ -689,7 +679,7 @@ public:
                     // Comoving group and energy, as the Compton correction expects.
                     if(group < NumGroups)
                     {
-                        owner_.tallyGroupRadiationEnergy(cellIndex, group, integratedForTally * dopplerShift);
+                        owner_.lifecycleProcess_->tallyGroupRadiationEnergy(cellIndex, group, integratedForTally * dopplerShift);
                         if(thinnedCompton)
                         {
                             // Hazard-weighted (event rate c q D) integrals of w_c and
@@ -711,7 +701,7 @@ public:
                     std::size_t g = owner_.opacity_->findGroup(particle.frequency, owner_.energyBoundaries_);
                     if(g < NumGroups)
                     {
-                        owner_.tallyGroupRadiationEnergy(cellIndex, g, integratedForTally);
+                        owner_.lifecycleProcess_->tallyGroupRadiationEnergy(cellIndex, g, integratedForTally);
                     }
                 }
             }
@@ -733,12 +723,12 @@ public:
                 functionality.change = ParticleStatus::REMOVE;
                 if(not owner_.parameters_.noHydroFeedback and not owner_.parameters_.postProcess.enabled)
                 {
-                    owner_.tallyMaterialEnergy(cellIndex, particle.weight);
+                    owner_.lifecycleProcess_->tallyMaterialEnergy(cellIndex, particle.weight);
                     if constexpr(radiation_imc_detail::has_member_momentum<ExtensivesT>::value)
                     {
                         if(owner_.parameters_.withHydro and not owner_.parameters_.diffusionPressureGradient)
                         {
-                            owner_.tallyMomentum(
+                            owner_.lifecycleProcess_->tallyMomentum(
                                 cellIndex, particle.weight * particle.velocity *
                                 owner_.inverseLightSpeedSquared());
                         }
@@ -769,7 +759,7 @@ public:
             bool observerPushCrossesFace = false;
             if(min.first == OBSERVER)
             {
-                owner_.recordObserverCrossing(particle, observerCrossing.point);
+                owner_.observerProcess_->recordObserverCrossing(particle, observerCrossing.point);
                 PointT const direction = normalize(particle.velocity);
                 double const nudgeDistance = std::max(
                     4.0 * fastabs(owner_.componentGrid().GetMeshPoint(cellIndex) - observerCrossing.point),
@@ -803,11 +793,11 @@ public:
 
             if(min.first == INTERSECTION or observerPushCrossesFace)
             {
-                if(owner_.handlePostProcessExternalSourceBoundary(particle, cellIndex, faceIntersect, functionality))
+                if(owner_.observerProcess_->handlePostProcessExternalSourceBoundary(particle, cellIndex, faceIntersect, functionality))
                 {
                     return functionality;
                 }
-                if(not particle.radiationState.isDDMC() and owner_.tryIMCToDDMCInterface(particle, functionality, particlesToAdd, cellIndex, nextCellIndex, faceIntersect))
+                if(not particle.radiationState.isDDMC() and owner_.ddmcEngine_->tryIMCToDDMCInterface(particle, functionality, particlesToAdd, cellIndex, nextCellIndex, faceIntersect))
                 {
                     return functionality;
                 }
@@ -831,7 +821,7 @@ public:
                 std::size_t const provenanceGroupBefore = owner_.postProcessProvenanceEnabled()
                     ? owner_.postProcessLabGroup(particle.frequency) : 0;
                 double D_lab_to_co = dopplerShift;
-                double eventRandom = owner_.randomUnitOpen(particle) * eventOpacity;
+                double eventRandom = owner_.lifecycleProcess_->randomUnitOpen(particle) * eventOpacity;
                 bool isEffectiveScatter = false;
                 bool isComptonScatter = false;
                 bool comptonTransformedToLab = false;
@@ -862,7 +852,7 @@ public:
                     {
                         auto u01 = [&]()
                         {
-                            return owner_.randomUnitOpen(particle);
+                            return owner_.lifecycleProcess_->randomUnitOpen(particle);
                         };
                         // Scatters in the frame set above (lab, or the
                         // cell's comoving frame).
@@ -877,12 +867,12 @@ public:
                     else
         #endif
                     {
-                    particle.velocity = owner_.sampleScatterVelocity(cell, particle);
+                    particle.velocity = owner_.lifecycleProcess_->sampleScatterVelocity(cell, particle);
                     }
                 }
                 else if((eventRandom -= elasticScatteringOpacity) < effectiveAbsorptionOpacity)
                 {
-                    particle.velocity = owner_.sampleScatterVelocity(cell, particle);
+                    particle.velocity = owner_.lifecycleProcess_->sampleScatterVelocity(cell, particle);
                     isEffectiveScatter = true;
                 }
                 else
@@ -907,7 +897,7 @@ public:
                                 comptonParticle, cell, owner_.lightSpeed());
                             if(!thinnedCompton)
                             {
-                                owner_.clampFrequencyToBounds(comptonParticle.frequency);
+                                owner_.lifecycleProcess_->clampFrequencyToBounds(comptonParticle.frequency);
                             }
                         }
                     }
@@ -916,7 +906,7 @@ public:
                     // Mean/Exact: the comoving deposit it returns is not tallied,
                     // the material receives the lab-frame weight change below.
                     // Thinned: it returns the ledger mismatch x of the event.
-                    double const comptonEventResult = owner_.applyComptonScatterEvent(
+                    double const comptonEventResult = owner_.comptonProcess_->applyComptonScatterEvent(
                             cellIndex,
                             cell,
                             group,
@@ -932,7 +922,7 @@ public:
                                 comptonParticle, cell, owner_.lightSpeed());
                             if(!thinnedCompton)
                             {
-                                owner_.clampFrequencyToBounds(comptonParticle.frequency);
+                                owner_.lifecycleProcess_->clampFrequencyToBounds(comptonParticle.frequency);
                             }
                         }
                     }
@@ -964,7 +954,7 @@ public:
                     if(!owner_.parameters_.noHydroFeedback &&
                        !owner_.parameters_.postProcess.enabled)
                     {
-                        owner_.tallyMaterialEnergy(
+                        owner_.lifecycleProcess_->tallyMaterialEnergy(
                             cellIndex,
                             labParticleBeforeCompton.weight - particle.weight + ledgerLabEnergy);
                         if constexpr(radiation_imc_detail::has_member_momentum<ExtensivesT>::value)
@@ -972,7 +962,7 @@ public:
                             if(owner_.parameters_.withHydro &&
                                !owner_.parameters_.diffusionPressureGradient)
                             {
-                                owner_.tallyMomentum(
+                                owner_.lifecycleProcess_->tallyMomentum(
                                     cellIndex,
                                     (labParticleBeforeCompton.weight *
                                          labParticleBeforeCompton.velocity -
@@ -991,19 +981,19 @@ public:
                         particle.frequency *= dopplerShift;
                         if(!thinnedCompton)
                         {
-                            owner_.clampFrequencyToBounds(particle.frequency);
+                            owner_.lifecycleProcess_->clampFrequencyToBounds(particle.frequency);
                         }
                     }
                     if(isEffectiveScatter)
                     {
                         if(owner_.parameters_.withCompton)
                         {
-                            std::size_t const targetGroup = owner_.sampleComptonCdf(owner_.comptonData_[cellIndex].baseSourceCdf, owner_.randomUnitOpen(particle));
-                            particle.frequency = owner_.frequencyForComptonGroup(targetGroup);
+                            std::size_t const targetGroup = owner_.comptonProcess_->sampleComptonCdf(owner_.comptonData_[cellIndex].baseSourceCdf, owner_.lifecycleProcess_->randomUnitOpen(particle));
+                            particle.frequency = owner_.comptonProcess_->frequencyForComptonGroup(targetGroup);
                         }
                         else
                         {
-                            double reemitRandom = owner_.randomUnitOpen(particle);
+                            double reemitRandom = owner_.lifecycleProcess_->randomUnitOpen(particle);
                             particle.frequency = owner_.opacity_->GetThermalEnergy(
                                 cell, reemitRandom, owner_.energyBoundaries_);
                         }
@@ -1023,7 +1013,7 @@ public:
                             particle, cell, owner_.lightSpeed());
                         if(owner_.parameters_.withMultigroupOpacity && !thinnedCompton)
                         {
-                            owner_.clampFrequencyToBounds(particle.frequency);
+                            owner_.lifecycleProcess_->clampFrequencyToBounds(particle.frequency);
                         }
         #ifdef MONTECARLO_POLARIZATION
                         if(owner_.polarizationEnabled())
@@ -1037,13 +1027,13 @@ public:
                             // Elastic in the comoving frame, so the lab weight
                             // change is pure v.dp work; tally it with the
                             // momentum so the material gains no internal energy.
-                            owner_.tallyMaterialEnergy(cellIndex, weightBefore - particle.weight);
+                            owner_.lifecycleProcess_->tallyMaterialEnergy(cellIndex, weightBefore - particle.weight);
                         }
                         if constexpr(radiation_imc_detail::has_member_momentum<ExtensivesT>::value)
                         {
                             if(not owner_.parameters_.diffusionPressureGradient and not owner_.parameters_.noHydroFeedback)
                             {
-                                owner_.tallyMomentum(
+                                owner_.lifecycleProcess_->tallyMomentum(
                                     cellIndex,
                                     (weightBefore * oldVelocity -
                                      particle.weight * particle.velocity) *
@@ -1060,7 +1050,7 @@ public:
                        !owner_.parameters_.noHydroFeedback &&
                        !isComptonScatter)
                     {
-                        owner_.tallyMomentum(
+                        owner_.lifecycleProcess_->tallyMomentum(
                             cellIndex,
                             (weightBeforeScatter * oldVelocity -
                              particle.weight * particle.velocity) *
@@ -1137,7 +1127,7 @@ public:
     void postStepImpl(const std::vector<MCParticle> &particles, double fullDt, bool includeDeviceCensus)
     {
         const std::size_t Ncells = owner_.componentGrid().GetPointNo();
-        owner_.deviceExecutor_->addTallies(
+        owner_.waveTransport_->addTallies(
             owner_.pendingMaterialEnergy_,
             owner_.pendingRadiationEnergy_,
             owner_.pendingGroupRadiationEnergy_,
@@ -1150,8 +1140,8 @@ public:
             owner_.ddmcTransportLeakCount_,
             owner_.ddmcRemoteResidentLeakCount_,
             owner_.ddmcCensusCount_);
-        owner_.deviceExecutor_->addDDMCDiagnostics();
-        owner_.applyTransportTallies();
+        owner_.waveTransport_->addDDMCDiagnostics();
+        owner_.lifecycleProcess_->applyTransportTallies();
         double const tallyDt = owner_.parameters_.postProcess.enabled? owner_.parameters_.postProcess.transportTime : fullDt;
         for(std::size_t i = 0; i < Ncells; ++i)
         {
@@ -1190,12 +1180,12 @@ public:
 
             if(owner_.parameters_.withDDMC)
             {
-                owner_.applyDDMCMomentumFeedback(fullDt);
+                owner_.ddmcEngine_->applyDDMCMomentumFeedback(fullDt);
             }
 
             for(std::size_t i = 0; i < Ncells; ++i)
             {
-                owner_.throwIfNegativeInternalEnergy(i, "postStep");
+                owner_.lifecycleProcess_->throwIfNegativeInternalEnergy(i, "postStep");
                 if constexpr(radiation_imc_detail::has_member_velocity<CellT>::value && radiation_imc_detail::has_member_momentum<ExtensivesT>::value)
                 {
                     if(owner_.parameters_.withHydro)
@@ -1212,7 +1202,7 @@ public:
                         }
                     }
                 }
-                owner_.synchronizeMaterialCell(i);
+                owner_.lifecycleProcess_->synchronizeMaterialCell(i);
             }
         }
 
@@ -1225,7 +1215,7 @@ public:
         {
             std::vector<double> censusRadiationEnergy;
             std::vector<double> censusGroupRadiationEnergy;
-            if(not owner_.deviceExecutor_->copyCensusTallies(censusRadiationEnergy, censusGroupRadiationEnergy))
+            if(not owner_.waveTransport_->copyCensusTallies(censusRadiationEnergy, censusGroupRadiationEnergy))
             {
                 throw StormError("Device census post-step requested without device census tallies");
             }
@@ -1254,8 +1244,8 @@ public:
                 if(owner_.parameters_.withCompton)
                 {
                     // The Compton correction works with comoving group energies.
-                    double const dopplerShift = owner_.comptonComovingDoppler(particle);
-                    std::size_t const g = owner_.comptonComovingGroup(particle, dopplerShift);
+                    double const dopplerShift = owner_.comptonProcess_->comptonComovingDoppler(particle);
+                    std::size_t const g = owner_.comptonProcess_->comptonComovingGroup(particle, dopplerShift);
                     this->addCensusGroupEnergyToExtensive(particle.cellIndex, g, particle.weight * dopplerShift);
                 }
                 else
@@ -1270,15 +1260,15 @@ public:
         {
             // Thinned mode: settle the energy ledgers photon-neutrally first (plan 2c).
             owner_.comptonProcess_->settleThinnedLedgers(particles);
-            owner_.applyComptonEndOfStepCorrection(fullDt);
+            owner_.comptonProcess_->applyComptonEndOfStepCorrection(fullDt);
             std::vector<MCParticle> &mutableParticles = const_cast<std::vector<MCParticle> &>(particles);
-            owner_.reconcileComptonParticles(mutableParticles);
+            owner_.comptonProcess_->reconcileComptonParticles(mutableParticles);
             owner_.comptonProcess_->endThinnedStep(fullDt);
             if(not owner_.parameters_.noHydroFeedback)
             {
                 for(std::size_t i = 0; i < Ncells; ++i)
                 {
-                    owner_.synchronizeMaterialCell(i);
+                    owner_.lifecycleProcess_->synchronizeMaterialCell(i);
                 }
             }
         }

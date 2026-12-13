@@ -17,8 +17,6 @@ namespace STORM {
 struct ReallocationMetadata
 {
     RemoteBufferInfo particles;
-    RemoteBufferInfo av;
-    RemoteBufferInfo th;
     RemoteBufferInfo lengths;
     size_t new_buffsize = 0;
 };
@@ -60,7 +58,6 @@ private:
     rank_t rank;
     rank_t size;
     rank_t waitingFor;
-    size_t reallocationsWhileWaiting;
     std::vector<std::pair<rank_t, double>> incoming;
     ReallocationFunction reallocationFunction;
     LocalReallocationFunction localReallocationFunction;
