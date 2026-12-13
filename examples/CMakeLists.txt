@@ -24,9 +24,10 @@ set(_storm_madvoro_sources "")
 if(_storm_madvoro_root)
   file(GLOB _storm_madvoro_sources CONFIGURE_DEPENDS
     "${_storm_madvoro_root}/exception/*.cpp")
-  # The geometry's VOLT stages (geometry/Geometry.cpp), compiled once with VOLT::volt (with a device, by
+  # The geometry's VOLT stages (geometry/*.cpp), compiled once with VOLT::volt (with a device, by
   # Kokkos' compiler) and STORM's settings; they do not depend on MPI, so serial examples share them
-  add_library(storm_madvoro_geometry OBJECT "${_storm_madvoro_root}/geometry/Geometry.cpp")
+  file(GLOB _storm_madvoro_geometry_sources CONFIGURE_DEPENDS "${_storm_madvoro_root}/geometry/*.cpp")
+  add_library(storm_madvoro_geometry OBJECT ${_storm_madvoro_geometry_sources})
   target_link_libraries(storm_madvoro_geometry PRIVATE storm VOLT::volt)
   list(APPEND _storm_madvoro_sources $<TARGET_OBJECTS:storm_madvoro_geometry>)
 endif()
