@@ -230,9 +230,9 @@ void testSerializedRNGContinuation()
     source.rngCounter = 23;
 
     Serializer serializer;
-    const std::size_t dumped = source.dump(&serializer);
+    const std::size_t dumped = serializer.insert(source);
     TestParticle restored;
-    const std::size_t loaded = restored.load(&serializer, 0);
+    const std::size_t loaded = serializer.extract(restored, 0);
 
     require(dumped == loaded && loaded == serializer.size(),
             "particle serialization byte counts disagree");
