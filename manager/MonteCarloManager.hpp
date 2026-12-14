@@ -110,7 +110,7 @@ class MonteCarloManager
 {
     static_assert(std::is_base_of<MonteCarloPhysics<T, Grid>, Physics>::value, "Physics must derive from MonteCarloPhysics<T, Grid>");
 
-    using MCParticle = MonteCarloParticle<T>;
+    using MCParticle = Particle<T>;
 
 public:
     struct MonteCarloStepFinalData

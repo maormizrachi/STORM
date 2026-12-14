@@ -56,7 +56,6 @@ struct WaveParticleCold
     WaveVec3 pendingFlux{};
     cell_id_t bypassCellID = std::numeric_limits<cell_id_t>::max();
     // Weight-window split product and post-process compression clock
-    // (ParticleTransportData); the P2P wire carries the packet in this form.
     double compressionClock = 0.0;
     float splitFactor = 1.0f;
 #ifdef MONTECARLO_POLARIZATION
@@ -140,8 +139,9 @@ static_assert(std::is_trivially_copyable<WaveVec3>::value, "WaveVec3 must be tri
 static_assert(std::is_trivially_copyable<WaveParticle>::value, "WaveParticle must be trivially copyable");
 static_assert(std::is_trivially_copyable<WaveParticleCold>::value, "WaveParticleCold must be trivially copyable");
 
+//! \brief The GPU's two parts of a particle
 template<typename PointT>
-void PackParticle(const ParticleTransportData<PointT> &source, WaveParticle &particle, WaveParticleCold &cold)
+void PackParticle(const Particle<PointT> &source, WaveParticle &particle, WaveParticleCold &cold)
 {
     particle.location = WaveVec3(source.location.x, source.location.y, source.location.z);
     particle.velocity = WaveVec3(source.velocity.x, source.velocity.y, source.velocity.z);
@@ -156,6 +156,9 @@ void PackParticle(const ParticleTransportData<PointT> &source, WaveParticle &par
     particle.radiationFlags = source.radiationState.flags;
 
     cold.id = source.id;
+#ifdef STORM_WITH_MPI
+    cold.rank = source.rank;
+#endif
     cold.cellID = source.cellID;
     cold.sourceCellID = source.sourceCellID;
     cold.pendingFlux = WaveVec3(source.radiationState.pendingFlux.x, source.radiationState.pendingFlux.y, source.radiationState.pendingFlux.z);
@@ -174,10 +177,14 @@ void PackParticle(const ParticleTransportData<PointT> &source, WaveParticle &par
     cold.provenance1 = source.provenance1;
 }
 
+//! \brief A particle from the GPU's two parts; its other fields (routing, debug) stay as they are
 template<typename PointT>
-void UnpackParticle(const WaveParticle &particle, const WaveParticleCold &cold, ParticleTransportData<PointT> &destination)
+void UnpackParticle(const WaveParticle &particle, const WaveParticleCold &cold, Particle<PointT> &destination)
 {
     destination.id = cold.id;
+#ifdef STORM_WITH_MPI
+    destination.rank = cold.rank;
+#endif
     destination.cellID = cold.cellID;
     destination.sourceCellID = cold.sourceCellID;
     destination.location = PointT(particle.location.x, particle.location.y, particle.location.z);
@@ -205,34 +212,6 @@ void UnpackParticle(const WaveParticle &particle, const WaveParticleCold &cold, 
     destination.birthGroup = cold.birthGroup;
     destination.provenance0 = cold.provenance0;
     destination.provenance1 = cold.provenance1;
-}
-
-template<typename PointT>
-void PackParticle(
-    const Particle<PointT> &source,
-    WaveParticle &particle,
-    WaveParticleCold &cold)
-{
-    PackParticle(
-        static_cast<const ParticleTransportData<PointT> &>(source),
-        particle, cold);
-#ifdef STORM_WITH_MPI
-    cold.rank = source.rank;
-#endif
-}
-
-template<typename PointT>
-void UnpackParticle(
-    const WaveParticle &particle,
-    const WaveParticleCold &cold,
-    Particle<PointT> &destination)
-{
-    UnpackParticle(
-        particle, cold,
-        static_cast<ParticleTransportData<PointT> &>(destination));
-#ifdef STORM_WITH_MPI
-    destination.rank = cold.rank;
-#endif
 }
 
 } // namespace wave

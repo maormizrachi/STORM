@@ -41,36 +41,12 @@ struct ParticleHistory
 };
 #endif // STORM_WITH_TRACING_HISTORY
 
+/*! \brief A Monte Carlo packet: one flat struct. It is trivially copyable, so ranks exchange it, and STORM copies it,
+    as raw bytes; on GPUs the wave transport keeps the same state split in two (wave/WaveParticle.hpp). */
 template<typename T>
-struct ParticleRoutingState
+struct Particle
 {
-#ifdef STORM_WITH_MPI
-    rank_t rank = -1;
-#ifdef STORM_DEBUG
-    cell_index_t cellIndexInPrevRank = std::numeric_limits<cell_index_t>::max();
-    T previousLocation = T(std::numeric_limits<double>::max());
-    cell_index_t particleTHInLastRank = std::numeric_limits<cell_index_t>::max();
-    cell_index_t particleIndexInLastRank = std::numeric_limits<cell_index_t>::max();
-    std::uint8_t checkedHere = 1;
-    cell_index_t ghostIndex = std::numeric_limits<cell_index_t>::max();
-    T newCellValue = T(std::numeric_limits<double>::max());
-    rank_t nextRank = std::numeric_limits<rank_t>::max();
-    rank_t sentByRank = std::numeric_limits<rank_t>::max();
-    std::uint8_t removedFromRank = 0;
-    particle_step_t lastSeen = 0;
-    rank_t lastSeenRank = std::numeric_limits<rank_t>::max();
-    rank_t lastSeenRankBuf = std::numeric_limits<rank_t>::max();
-    cell_index_t lastSeenIndex = std::numeric_limits<cell_index_t>::max();
-#endif
-#endif
-    std::uint8_t sent = 0;
-};
-
-// Physics state only.  This is the payload to mirror in device memory; it has
-// no MPI bookkeeping and no Serializable vtable.
-template<typename T>
-struct ParticleTransportData
-{
+    // ---- Identity and physics ----
     particle_id_t id = std::numeric_limits<particle_id_t>::max();
     cell_id_t cellID = std::numeric_limits<cell_id_t>::max();
     cell_id_t sourceCellID = std::numeric_limits<cell_id_t>::max();
@@ -110,23 +86,29 @@ struct ParticleTransportData
     // over a float and keeps tiny per-step increments.
     double compressionClock = 0.0;
 
-    ParticleTransportData() = default;
-
-    ParticleTransportData(particle_id_t id_, const T &location_,
-                          const T &velocity_, dt_t timeLeft_)
-        : id(id_), location(location_), velocity(velocity_),
-          timeLeft(timeLeft_) {}
-};
-
+    // ---- Routing between ranks ----
 #ifdef STORM_WITH_MPI
-template<typename T>
-struct Particle : public Serializable, public ParticleTransportData<T>,
-                  public ParticleRoutingState<T>
-#else
-template<typename T>
-struct Particle : public ParticleTransportData<T>, public ParticleRoutingState<T>
+    rank_t rank = -1;
+#ifdef STORM_DEBUG
+    cell_index_t cellIndexInPrevRank = std::numeric_limits<cell_index_t>::max();
+    T previousLocation = T(std::numeric_limits<double>::max());
+    cell_index_t particleTHInLastRank = std::numeric_limits<cell_index_t>::max();
+    cell_index_t particleIndexInLastRank = std::numeric_limits<cell_index_t>::max();
+    std::uint8_t checkedHere = 1;
+    cell_index_t ghostIndex = std::numeric_limits<cell_index_t>::max();
+    T newCellValue = T(std::numeric_limits<double>::max());
+    rank_t nextRank = std::numeric_limits<rank_t>::max();
+    rank_t sentByRank = std::numeric_limits<rank_t>::max();
+    std::uint8_t removedFromRank = 0;
+    particle_step_t lastSeen = 0;
+    rank_t lastSeenRank = std::numeric_limits<rank_t>::max();
+    rank_t lastSeenRankBuf = std::numeric_limits<rank_t>::max();
+    cell_index_t lastSeenIndex = std::numeric_limits<cell_index_t>::max();
 #endif
-{
+#endif
+    std::uint8_t sent = 0;
+
+    // ---- Debug history ----
     #ifdef STORM_WITH_TRACING_HISTORY
         ParticleHistory<T> tracingHistory[STORM_WITH_TRACING_HISTORY] = {};
         std::uint64_t tracingHistoryIndex = 0;
@@ -178,23 +160,8 @@ struct Particle : public ParticleTransportData<T>, public ParticleRoutingState<T
     #endif // STORM_WITH_TRACING_HISTORY
 
     explicit Particle(particle_id_t id_ = std::numeric_limits<particle_id_t>::max(), const T &location_ = T(std::numeric_limits<double>::max()), const T &velocity_ = T(std::numeric_limits<double>::max()), dt_t timeLeft_ = dt_t(std::numeric_limits<double>::max())):
-        ParticleTransportData<T>(id_, location_, velocity_, timeLeft_)
-    {
-        #if defined(STORM_DEBUG) && defined(STORM_WITH_MPI)
-        this->checkedHere = true;
-        this->ghostIndex = std::numeric_limits<cell_index_t>::max();
-        this->newCellValue = T(std::numeric_limits<double>::max());
-        this->nextRank = std::numeric_limits<rank_t>::max();
-        this->removedFromRank = false;
-        this->sentByRank = std::numeric_limits<rank_t>::max();
-        #endif // STORM_DEBUG
-#ifdef MONTECARLO_POLARIZATION
-        this->stokesQ = 0.0;
-        this->stokesU = 0.0;
-        this->polarizationBasis = T();
-        this->polarizationInitialized = false;
-#endif
-    };
+        id(id_), location(location_), velocity(velocity_), timeLeft(timeLeft_)
+    {}
 
     friend inline std::ostream &operator<<(std::ostream &stream, const Particle &particle)
     {
@@ -235,10 +202,6 @@ struct Particle : public ParticleTransportData<T>, public ParticleRoutingState<T
         #endif
     }
 
-    #ifdef STORM_WITH_MPI
-        size_t dump(Serializer *serializer) const override;
-        size_t load(const Serializer *serializer, size_t byteOffset) override;
-    #endif // STORM_WITH_MPI
 };
 
 template<typename T>
@@ -254,142 +217,7 @@ Particle<T> cloneParticleWithNewIdentity(const Particle<T> &source)
     return clone;
 }
 
-#ifdef STORM_WITH_MPI
-template<typename T>
-size_t Particle<T>::dump(Serializer *serializer) const
-{
-    size_t bytes = 0;
-    bytes += serializer->insert(this->rank);
-    bytes += serializer->insert(this->id);
-    bytes += serializer->insert(this->cellID);
-    bytes += serializer->insert(this->sourceCellID);
-    bytes += serializer->insert(this->location);
-    bytes += serializer->insert(this->velocity);
-    bytes += serializer->insert(this->cellIndex);
-    bytes += serializer->insert(this->timeLeft);
-    bytes += serializer->insert(this->frequency);
-    bytes += serializer->insert(this->weight);
-    bytes += serializer->insert(this->initialWeight);
-    bytes += serializer->insert(this->rngKey);
-    bytes += serializer->insert(this->rngCounter);
-    bytes += serializer->insert(this->radiationState.flags);
-    bytes += serializer->insert(this->radiationState.pendingFlux);
-    bytes += serializer->insert(this->radiationState.bypassCellID);
-#ifdef MONTECARLO_POLARIZATION
-    bytes += serializer->insert(this->stokesQ);
-    bytes += serializer->insert(this->stokesU);
-    bytes += serializer->insert(this->polarizationBasis);
-    bytes += serializer->insert(this->polarizationInitialized);
-    bytes += serializer->insert(this->radiationState.pendingMeanScatterings);
-#endif
-    bytes += serializer->insert(this->steps);
-    bytes += serializer->insert(this->birthGroup);
-    bytes += serializer->insert(this->provenance0);
-    bytes += serializer->insert(this->provenance1);
-    bytes += serializer->insert(this->splitFactor);
-    bytes += serializer->insert(this->compressionClock);
-    bytes += serializer->insert(this->sent);
-    #ifdef STORM_DEBUG
-    bytes += serializer->insert(this->checkedHere);
-    bytes += serializer->insert(this->ghostIndex);
-    bytes += serializer->insert(this->newCellValue);
-    bytes += serializer->insert(this->nextRank);
-    bytes += serializer->insert(this->removedFromRank);
-    bytes += serializer->insert(this->sentByRank);
-    bytes += serializer->insert(this->lastSeen);
-    bytes += serializer->insert(this->lastSeenRank);
-    bytes += serializer->insert(this->lastSeenRankBuf);
-    bytes += serializer->insert(this->lastSeenIndex);
-    #endif // STORM_DEBUG
-    #ifdef STORM_WITH_TRACING_HISTORY
-    for(size_t h = 0; h < STORM_WITH_TRACING_HISTORY; h++)
-    {
-        bytes += serializer->insert(this->tracingHistory[h].cellIndex);
-        bytes += serializer->insert(this->tracingHistory[h].rank);
-        bytes += serializer->insert(this->tracingHistory[h].operation);
-        bytes += serializer->insert(this->tracingHistory[h].step);
-        bytes += serializer->insert(this->tracingHistory[h].reflected);
-        bytes += serializer->insert(this->tracingHistory[h].location);
-        bytes += serializer->insert(this->tracingHistory[h].velocity);
-        bytes += serializer->insert(this->tracingHistory[h].preReflectLocation);
-        bytes += serializer->insert(this->tracingHistory[h].preReflectVelocity);
-    }
-    bytes += serializer->insert(this->tracingHistoryIndex);
-    bytes += serializer->insert(this->tracingHistoryCount);
-    #endif // STORM_WITH_TRACING_HISTORY
-    return bytes;
-}
-
-template<typename T>
-size_t Particle<T>::load(const Serializer *serializer, size_t byteOffset)
-{
-    size_t bytes = 0;
-    bytes += serializer->extract(this->rank, byteOffset);
-    bytes += serializer->extract(this->id, byteOffset + bytes);
-    bytes += serializer->extract(this->cellID, byteOffset + bytes);
-    bytes += serializer->extract(this->sourceCellID, byteOffset + bytes);
-    bytes += serializer->extract(this->location, byteOffset + bytes);
-    bytes += serializer->extract(this->velocity, byteOffset + bytes);
-    bytes += serializer->extract(this->cellIndex, byteOffset + bytes);
-    bytes += serializer->extract(this->timeLeft, byteOffset + bytes);
-    bytes += serializer->extract(this->frequency, byteOffset + bytes);
-    bytes += serializer->extract(this->weight, byteOffset + bytes);
-    bytes += serializer->extract(this->initialWeight, byteOffset + bytes);
-    bytes += serializer->extract(this->rngKey, byteOffset + bytes);
-    bytes += serializer->extract(this->rngCounter, byteOffset + bytes);
-    bytes += serializer->extract(this->radiationState.flags, byteOffset + bytes);
-    bytes += serializer->extract(this->radiationState.pendingFlux, byteOffset + bytes);
-    bytes += serializer->extract(this->radiationState.bypassCellID, byteOffset + bytes);
-#ifdef MONTECARLO_POLARIZATION
-    bytes += serializer->extract(this->stokesQ, byteOffset + bytes);
-    bytes += serializer->extract(this->stokesU, byteOffset + bytes);
-    bytes += serializer->extract(this->polarizationBasis, byteOffset + bytes);
-    bytes += serializer->extract(this->polarizationInitialized, byteOffset + bytes);
-    bytes += serializer->extract(this->radiationState.pendingMeanScatterings, byteOffset + bytes);
-#endif
-    bytes += serializer->extract(this->steps, byteOffset + bytes);
-    bytes += serializer->extract(this->birthGroup, byteOffset + bytes);
-    bytes += serializer->extract(this->provenance0, byteOffset + bytes);
-    bytes += serializer->extract(this->provenance1, byteOffset + bytes);
-    bytes += serializer->extract(this->splitFactor, byteOffset + bytes);
-    bytes += serializer->extract(this->compressionClock, byteOffset + bytes);
-    bytes += serializer->extract(this->sent, byteOffset + bytes);
-    #ifdef STORM_DEBUG
-    bytes += serializer->extract(this->checkedHere, byteOffset + bytes);
-    bytes += serializer->extract(this->ghostIndex, byteOffset + bytes);
-    bytes += serializer->extract(this->newCellValue, byteOffset + bytes);
-    bytes += serializer->extract(this->nextRank, byteOffset + bytes);
-    bytes += serializer->extract(this->removedFromRank, byteOffset + bytes);
-    bytes += serializer->extract(this->sentByRank, byteOffset + bytes);
-    bytes += serializer->extract(this->lastSeen, byteOffset + bytes);
-    bytes += serializer->extract(this->lastSeenRank, byteOffset + bytes);
-    bytes += serializer->extract(this->lastSeenRankBuf, byteOffset + bytes);
-    bytes += serializer->extract(this->lastSeenIndex, byteOffset + bytes);
-    #endif // STORM_DEBUG
-    #ifdef STORM_WITH_TRACING_HISTORY
-    for(size_t h = 0; h < STORM_WITH_TRACING_HISTORY; h++)
-    {
-        bytes += serializer->extract(this->tracingHistory[h].cellIndex, byteOffset + bytes);
-        bytes += serializer->extract(this->tracingHistory[h].rank, byteOffset + bytes);
-        bytes += serializer->extract(this->tracingHistory[h].operation, byteOffset + bytes);
-        bytes += serializer->extract(this->tracingHistory[h].step, byteOffset + bytes);
-        bytes += serializer->extract(this->tracingHistory[h].reflected, byteOffset + bytes);
-        bytes += serializer->extract(this->tracingHistory[h].location, byteOffset + bytes);
-        bytes += serializer->extract(this->tracingHistory[h].velocity, byteOffset + bytes);
-        bytes += serializer->extract(this->tracingHistory[h].preReflectLocation, byteOffset + bytes);
-        bytes += serializer->extract(this->tracingHistory[h].preReflectVelocity, byteOffset + bytes);
-    }
-    bytes += serializer->extract(this->tracingHistoryIndex, byteOffset + bytes);
-    bytes += serializer->extract(this->tracingHistoryCount, byteOffset + bytes);
-    #endif // STORM_WITH_TRACING_HISTORY
-    return bytes;
-}
-#endif // STORM_WITH_MPI
 
 } // namespace STORM
-
-// Back-compat alias
-template<typename T>
-using MonteCarloParticle = STORM::Particle<T>;
 
 #endif // STORM_PARTICLE_HPP

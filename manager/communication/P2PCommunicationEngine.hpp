@@ -4,7 +4,6 @@
 #include <boost/container/flat_set.hpp>
 #include <mpi_utils/BuffersManager.hpp>
 #include "CommunicationEngine.hpp"
-#include "../../wave/WaveParticle.hpp"
 #include <type_traits>
 #include <stdexcept>
 
@@ -14,21 +13,7 @@ template<class T, class Grid>
 class P2PCommunicationEngine : public CommunicationEngine<T>
 {
     using MCParticle = Particle<T>;
-
-    // Exclude Serializable vtables and copy the transport payload in one block.
-    struct PackedParticle
-    {
-        wave::WaveParticle particle;
-        wave::WaveParticleCold cold;
-        std::uint8_t sent = 0;
-    };
-    static_assert(std::is_trivially_copyable_v<PackedParticle>);
-#if !defined(STORM_DEBUG) && !defined(STORM_WITH_TRACING_HISTORY)
-    static constexpr bool packedWire = std::is_same_v<typename T::coord_type, double>;
-#else
-    static constexpr bool packedWire = false;
-#endif
-    using WireParticle = std::conditional_t<packedWire, PackedParticle, MCParticle>;
+    static_assert(std::is_trivially_copyable_v<MCParticle>, "particles are sent as raw bytes");
 
 public:
     P2PCommunicationEngine(const Grid &grid, const MonteCarloConfig &config, MPI_Comm comm)
@@ -64,24 +49,13 @@ public:
 private:
     void MakeBuffers()
     {
-        buffers = std::make_unique<BuffersManager<WireParticle>>(
-            comm, [this](const WireParticle *particles, size_t count, rank_t source)
+        buffers = std::make_unique<BuffersManager<MCParticle>>(
+            comm, [this](const MCParticle *particles, size_t count, rank_t source)
             {
                 std::vector<MCParticle> &queue = incoming[source];
-                if constexpr(packedWire)
-                {
-                    const auto offset = queue.size();
-                    queue.resize(offset + count);
-                    for(std::size_t i = 0; i < count; ++i)
-                    {
-                        wave::UnpackParticle(particles[i].particle, particles[i].cold, queue[offset + i]);
-                        queue[offset + i].sent = particles[i].sent;
-                    }
-                }
-                else
-                    queue.insert(queue.end(), particles, particles + count);
+                queue.insert(queue.end(), particles, particles + count);
             },
-            8817, std::max<size_t>(1000, 2 * config.sendBufferMinSize) * sizeof(WireParticle), config.sendBufferMinSize * sizeof(WireParticle), dispatchCycles, size, neighbors);
+            8817, std::max<size_t>(1000, 2 * config.sendBufferMinSize) * sizeof(MCParticle), config.sendBufferMinSize * sizeof(MCParticle), dispatchCycles, size, neighbors);
     }
 
 public:
@@ -150,15 +124,7 @@ public:
         {
             throw std::runtime_error("P2PCommunicationEngine::Send called outside a transport step");
         }
-        if constexpr(packedWire)
-        {
-            PackedParticle packed;
-            wave::PackParticle(particle, packed.particle, packed.cold);
-            packed.sent = particle.sent;
-            buffers->Add(destination, packed);
-        }
-        else
-            buffers->Add(destination, particle);
+        buffers->Add(destination, particle);
     }
 
     void AppendLocal(std::vector<MCParticle> &&particles) override
@@ -226,7 +192,7 @@ private:
     rank_t size;
     std::vector<rank_t> neighbors;
     std::vector<std::vector<MCParticle>> incoming;
-    std::unique_ptr<BuffersManager<WireParticle>> buffers;
+    std::unique_ptr<BuffersManager<MCParticle>> buffers;
 };
 } // namespace STORM
 
