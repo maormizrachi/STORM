@@ -1,5 +1,6 @@
 #include "radiation/compton/MACEComptonBackend.hpp"
 #include "radiation/compton/ComptonDetailedBalance.hpp"
+#include "radiation/compton/ComptonMasterTable.hpp"
 
 #include "compton_table/compton_table.hpp"
 #include "utilities/units.hpp"
@@ -17,6 +18,7 @@
 #include <cstdlib>
 #include <cmath>
 #include <filesystem>
+#include <iomanip>
 #include <iostream>
 #include <limits>
 #include <stdexcept>
@@ -98,6 +100,83 @@ int mpiSize()
     }
 #endif
     return 1;
+}
+
+bool isReportRank()
+{
+#ifdef STORM_WITH_MPI
+    int initialized = 0;
+    MPI_Initialized(&initialized);
+    if(initialized)
+    {
+        int rank = 0;
+        MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+        return rank == 0;
+    }
+#endif
+    return true;
+}
+
+bool collectivePathExists(std::string const &path)
+{
+#ifdef STORM_WITH_MPI
+    int initialized = 0;
+    MPI_Initialized(&initialized);
+    if(initialized)
+    {
+        int rank = 0;
+        MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+        int exists = 0;
+        if(rank == 0)
+        {
+            exists = (!path.empty() && std::filesystem::exists(path)) ? 1 : 0;
+        }
+        MPI_Bcast(&exists, 1, MPI_INT, 0, MPI_COMM_WORLD);
+        return exists != 0;
+    }
+#endif
+    return !path.empty() && std::filesystem::exists(path);
+}
+
+CollapsedComptonTable fromMaceTable(compton::table::Table const &raw)
+{
+    std::size_t const NT = raw.spec.temperatures.size();
+    std::size_t const G = raw.spec.centers.size();
+    std::size_t const A = static_cast<std::size_t>(raw.spec.num_angle_bins);
+
+    CollapsedComptonTable out;
+    out.boundaries = raw.spec.boundaries;
+    out.centers = raw.spec.centers;
+    out.temperatures = raw.spec.temperatures;
+    out.numAngleBins = A;
+    out.sigma = raw.sigma;
+    out.total = raw.total;
+    out.dsigmaDT.assign(NT * G * G, 0.0);
+    out.dtotalDT.assign(NT * G, 0.0);
+
+    for(std::size_t i = 0; i < NT; ++i)
+    {
+        for(std::size_t g = 0; g < G; ++g)
+        {
+            double dtot = 0.0;
+            for(std::size_t a = 0; a < A; ++a)
+            {
+                dtot += raw.dtotal_dT[raw.total_index(i, g, a)];
+            }
+            out.dtotalDT[out.rowIndex(i, g)] = dtot;
+
+            for(std::size_t gp = 0; gp < G; ++gp)
+            {
+                double dsig = 0.0;
+                for(std::size_t a = 0; a < A; ++a)
+                {
+                    dsig += raw.dsigma_dT[raw.index(i, g, gp, a)];
+                }
+                out.dsigmaDT[out.pairIndex(i, g, gp)] = dsig;
+            }
+        }
+    }
+    return out;
 }
 
 compton::table::Table loadTable(const compton::table::TableSpec &spec, const std::string &cacheDir, bool &reportRank)
@@ -268,47 +347,114 @@ MACEComptonBackendCore::MACEComptonBackendCore(std::vector<double> centers,
     impl_(std::make_unique<Impl>())
 {
     Impl &impl = *this->impl_;
-    compton::table::TableSpec spec;
-    spec.boundaries = boundaries;
-    spec.centers = centers;
-    spec.temperatures = compton::table::default_temperatures();
-    spec.num_angle_bins = static_cast<int>(options.angleBins);
-    spec.solver = options.exactSolver ? compton::table::SolverKind::exact : compton::table::SolverKind::approximate;
+    impl.reportRank = isReportRank();
 
-#ifdef _OPENMP
-    int const savedThreads = omp_get_max_threads();
-    int const size = mpiSize();
-    if(options.threads > 0)
+    ComptonTableMode effectiveMode = options.mode;
+    if(char const *modeEnv = std::getenv("STORM_COMPTON_TABLE_MODE"))
     {
-        omp_set_num_threads(options.threads);
-    }
-    else if(size > 1)
-    {
-        omp_set_num_threads(1);
-    }
-#endif
-    std::string cacheDir = options.cacheDir;
-    if(cacheDir.empty())
-    {
-        if(char const *environment = std::getenv("STORM_COMPTON_TABLE_DIR"))
+        if(modeEnv[0] != '\0')
         {
-            cacheDir = environment;
+            effectiveMode = ParseComptonTableMode(modeEnv);
         }
     }
-    compton::table::Table table = loadTable(spec, cacheDir, impl.reportRank);
+
+    CollapsedComptonTable table;
+    bool loadedFromMaster = false;
+    if(effectiveMode == ComptonTableMode::Auto || effectiveMode == ComptonTableMode::Collapse)
+    {
+        std::string const masterPath =
+            options.masterTablePath.empty() ? DefaultComptonMasterTablePath() : options.masterTablePath;
+        std::string unavailableReason;
+        if(!ComptonMasterHDF5Supported())
+        {
+            unavailableReason = "STORM was built without HDF5 support for Compton master tables";
+        }
+        else if(!collectivePathExists(masterPath))
+        {
+            unavailableReason = "master HDF5 file not found at '" + masterPath + "'";
+        }
+        else
+        {
+            MasterComptonTable const master = ReadMasterComptonTableHDF5Collective(masterPath, impl.reportRank);
+            if(CanCollapseFromMaster(master, boundaries, centers, options.angleBins, options.exactSolver,
+                                     &unavailableReason))
+            {
+                table = CollapseMasterComptonTable(master, boundaries, centers, options.angleBins);
+                loadedFromMaster = true;
+                if(impl.reportRank)
+                {
+                    std::cout << "[mace] collapsed Compton table from " << masterPath << " (" << master.numGroups()
+                              << "g x " << master.numTemperatures() << "T x " << master.numAngleBins << "a -> "
+                              << table.numGroups() << "g x " << table.numTemperatures() << "T x "
+                              << table.numAngleBins << "a, "
+                              << (table.exactAligned ? "exact-aligned" : "unaligned-subcell") << ", "
+                              << std::fixed << std::setprecision(1) << (table.collapseSeconds * 1e3) << " ms)"
+                              << std::defaultfloat << std::endl;
+                }
+            }
+        }
+        if(!loadedFromMaster)
+        {
+            if(effectiveMode == ComptonTableMode::Collapse)
+            {
+                throw std::runtime_error("MACE Compton table collapse failed: " + unavailableReason);
+            }
+            if(impl.reportRank)
+            {
+                std::cout << "[mace] master Compton table cannot be used (" << unavailableReason
+                          << "); falling back to MACE build/cache" << std::endl;
+            }
+        }
+    }
+
+    if(!loadedFromMaster)
+    {
+        std::size_t const buildAngleBins = (options.angleBins > 0) ? options.angleBins : std::size_t{32};
+        compton::table::TableSpec spec;
+        spec.boundaries = boundaries;
+        spec.centers = centers;
+        spec.temperatures = compton::table::default_temperatures();
+        spec.num_angle_bins = static_cast<int>(buildAngleBins);
+        spec.solver =
+            options.exactSolver ? compton::table::SolverKind::exact : compton::table::SolverKind::approximate;
+
 #ifdef _OPENMP
-    omp_set_num_threads(savedThreads);
+        int const savedThreads = omp_get_max_threads();
+        int const size = mpiSize();
+        if(options.threads > 0)
+        {
+            omp_set_num_threads(options.threads);
+        }
+        else if(size > 1)
+        {
+            omp_set_num_threads(1);
+        }
 #endif
+        std::string cacheDir = options.cacheDir;
+        if(cacheDir.empty())
+        {
+            if(char const *environment = std::getenv("STORM_COMPTON_TABLE_DIR"))
+            {
+                cacheDir = environment;
+            }
+        }
+        compton::table::Table const rawTable = loadTable(spec, cacheDir, impl.reportRank);
+#ifdef _OPENMP
+        omp_set_num_threads(savedThreads);
+#endif
+        table = fromMaceTable(rawTable);
+    }
 
     impl.groups = centers.size();
-    impl.angles = options.angleBins;
+    impl.angles = table.numAngleBins;
     impl.centers = std::move(centers);
     impl.boundaries = std::move(boundaries);
-    impl.temperatures = table.spec.temperatures;
+    impl.temperatures = table.temperatures;
     std::size_t const G = impl.groups;
     std::size_t const A = impl.angles;
     std::size_t const NT = impl.temperatures.size();
-    if(NT < 2 || table.sigma.size() != NT * G * G * A)
+    if(NT < 2 || A < 1 || table.sigma.size() != NT * G * G * A || table.dsigmaDT.size() != NT * G * G ||
+       table.total.size() != NT * G * A || table.dtotalDT.size() != NT * G)
     {
         throw std::runtime_error("MACE Compton table has the wrong size for this grid");
     }
@@ -330,14 +476,13 @@ MACEComptonBackendCore::MACEComptonBackendCore(std::vector<double> centers,
             {
                 std::size_t const p = impl.pair(i, g, gp);
                 double total = 0.0;
-                double derivative = 0.0;
+                double const derivative = table.dsigmaDT[table.pairIndex(i, g, gp)];
                 double *cdf = impl.angleCdf.data() + p * (A + 1);
                 cdf[0] = 0.0;
                 for(std::size_t a = 0; a < A; ++a)
                 {
-                    std::size_t const index = table.index(i, g, gp, a);
+                    std::size_t const index = table.sigmaIndex(i, g, gp, a);
                     total += table.sigma[index];
-                    derivative += table.dsigma_dT[index];
                     cdf[a + 1] = total;
                 }
                 for(std::size_t b = 0; b <= A; ++b)
@@ -381,13 +526,12 @@ MACEComptonBackendCore::MACEComptonBackendCore(std::vector<double> centers,
         {
             std::size_t const r = impl.row(i, g);
             double total = 0.0;
-            double derivative = 0.0;
+            double const derivative = table.dtotalDT[table.rowIndex(i, g)];
             for(std::size_t a = 0; a < A; ++a)
             {
-                std::size_t const index = table.total_index(i, g, a);
+                std::size_t const index = table.totalIndex(i, g, a);
                 bins[a] = table.total[index];
                 total += table.total[index];
-                derivative += table.dtotal_dT[index];
             }
             impl.total[r] = total;
             if(total > 0.0)
@@ -431,7 +575,8 @@ MACEComptonBackendCore::MACEComptonBackendCore(std::vector<double> centers,
             for(std::size_t a = 0; a < A; ++a)
             {
                 // Without a positive remainder there are no direction-only events: keep the total's shape.
-                running += remainder > 0.0 && positive > 0.0 ? std::max(0.0, bins[a]) : table.total[table.total_index(i, g, a)];
+                running +=
+                    remainder > 0.0 && positive > 0.0 ? std::max(0.0, bins[a]) : table.total[table.totalIndex(i, g, a)];
                 cdf[a + 1] = running;
             }
             for(std::size_t b = 0; b <= A; ++b)
