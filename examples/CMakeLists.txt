@@ -5,6 +5,9 @@
 # directory containing REGRESSION_INFO and a main source file; every C/C++
 # source file in that directory is compiled into the resulting executable.
 
+set(STORM_EXAMPLE_OUTPUT_DIR "" CACHE PATH
+  "Optional directory for built example executables; defaults to each example's source directory")
+
 set(_storm_example_info_files "")
 file(GLOB _storm_example_info_files CONFIGURE_DEPENDS
   "${CMAKE_CURRENT_SOURCE_DIR}/*/REGRESSION_INFO")
@@ -158,8 +161,13 @@ foreach(_storm_info_file IN LISTS _storm_example_info_files)
     ${_storm_example_include_dirs})
   target_compile_definitions("${_storm_example_name}" PRIVATE
     "STORM_DATA_DIR=\"${_storm_example_dir}\"")
+  if(STORM_EXAMPLE_OUTPUT_DIR)
+    set(_storm_example_output_dir "${STORM_EXAMPLE_OUTPUT_DIR}")
+  else()
+    set(_storm_example_output_dir "${_storm_example_dir}")
+  endif()
   set_target_properties("${_storm_example_name}" PROPERTIES
-    RUNTIME_OUTPUT_DIRECTORY "${_storm_example_dir}")
+    RUNTIME_OUTPUT_DIRECTORY "${_storm_example_output_dir}")
 
   # Keep a stable serial target name in both MPI and standalone serial builds.
   # Both targets share the main source and reference-data directory.
@@ -172,7 +180,7 @@ foreach(_storm_info_file IN LISTS _storm_example_info_files)
       "STORM_DATA_DIR=\"${_storm_example_dir}\"")
     target_compile_options("${_storm_example_name}_serial" PRIVATE ${_storm_without_mpi_flags})
     set_target_properties("${_storm_example_name}_serial" PROPERTIES
-      RUNTIME_OUTPUT_DIRECTORY "${_storm_example_dir}")
+      RUNTIME_OUTPUT_DIRECTORY "${_storm_example_output_dir}")
   endif()
 
   if(STORM_WITH_VTK)

@@ -30,6 +30,6 @@ TEST_ID="hillier_polarization"
 TAGS="mpi"
 CATEGORY="physics"
 MPI_NP=16
-RUN_ARGS=["--chi0", "0.02", "--generations", "128", "--tag", "0020", "--sweep"]
+RUN_ARGS=["--chi0", "0.02", "--generations", "512", "--tag", "0020", "--sweep"]
 CHECK_FUNCTION="check_hillier_polarization_case"
 TIMEOUT=3600

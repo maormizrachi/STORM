@@ -2,8 +2,30 @@
 
 set -euo pipefail
 
+map_by_node=0
+while (( $# > 0 )); do
+  case "$1" in
+    --map-by-node)
+      map_by_node=1
+      shift
+      ;;
+    --)
+      shift
+      break
+      ;;
+    -*)
+      echo "Unknown option: $1" >&2
+      echo "Usage: $0 [--map-by-node] BUILD_DIRECTORY RANKS BINARY [ARGUMENT ...]" >&2
+      exit 2
+      ;;
+    *)
+      break
+      ;;
+  esac
+done
+
 if (( $# < 3 )); then
-  echo "Usage: $0 BUILD_DIRECTORY RANKS BINARY [ARGUMENT ...]" >&2
+  echo "Usage: $0 [--map-by-node] BUILD_DIRECTORY RANKS BINARY [ARGUMENT ...]" >&2
   exit 2
 fi
 
@@ -57,10 +79,30 @@ if [[ -n "${postflags_value}" ]]; then
   IFS=';' read -r -a postflags <<< "${postflags_value}"
 fi
 
+map_flags=()
+if (( map_by_node )); then
+  launcher_base="$(basename "${mpi_launcher}")"
+  launcher_version="$("${mpi_launcher}" --version 2>&1 || true)"
+  case "${launcher_base}:${launcher_version}" in
+    srun:*)
+      # srun honors SLURM's --distribution=cyclic directly
+      ;;
+    *:*Open\ MPI*|*:*OpenRTE*|*:*PRRTE*)
+      map_flags=(--map-by node)
+      ;;
+    *:*Intel*MPI*|*:*HYDRA*|*:*MPICH*)
+      if [[ "${SLURM_NNODES:-0}" =~ ^[1-9][0-9]*$ ]]; then
+        ppn=$(( (requested_ranks + SLURM_NNODES - 1) / SLURM_NNODES ))
+        map_flags=(-ppn "${ppn}")
+      fi
+      ;;
+  esac
+fi
+
 if [[ -n "${THUNDER_RUN_INFO:-}" ]]; then
   printf 'MPI launcher: %s\nMPI requested ranks: %s\n' \
     "${mpi_launcher}" "${requested_ranks}" >> "${THUNDER_RUN_INFO}"
 fi
 
-exec "${mpi_launcher}" "${rank_flag}" "${requested_ranks}" \
+exec "${mpi_launcher}" "${map_flags[@]}" "${rank_flag}" "${requested_ranks}" \
   "${preflags[@]}" "${binary}" "${postflags[@]}" "$@"

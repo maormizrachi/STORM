@@ -118,7 +118,7 @@ int main(int argc, char **argv)
             std::make_shared<STORM::CombPopulationControl<Vector3D, Grid>>(grid, 400, 5.);
 #ifdef STORM_WITH_MPI
         STORM::MonteCarloManager<Vector3D, Grid, IMC> manager =
-            STORM::CreateMonteCarloManager<Vector3D, Grid>(grid, physics, pop, bc, STORM::ManagerType::RDMA);
+            STORM::CreateMonteCarloManager<Vector3D, Grid>(grid, physics, pop, bc, STORM::ManagerType::Auto);
 #else
         STORM::MonteCarloManager<Vector3D, Grid, IMC> manager(grid, physics, pop, bc);
 #endif

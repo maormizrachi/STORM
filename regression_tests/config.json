@@ -20,7 +20,8 @@
       "-S",
       "{project_root}",
       "-B",
-      "{build_dir}"
+      "{build_dir}",
+      "-DSTORM_EXAMPLE_OUTPUT_DIR={build_dir}/examples"
     ],
     "configure_args": [
       "-DSTORM_BUILD_EXAMPLES=ON",
@@ -33,7 +34,7 @@
       "-j",
       "{nproc}"
     ],
-    "binary": "{test_dir}/{build_target}"
+    "binary": "{build_dir}/examples/{build_target}"
   },
   "run": {
     "mode": "slurm",

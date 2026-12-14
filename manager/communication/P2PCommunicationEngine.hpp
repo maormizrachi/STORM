@@ -45,7 +45,7 @@ public:
         neighbors = grid.GetDuplicatedProcs();
         for(std::vector<MCParticle> &queue : incoming)
         {
-            queue.clear();
+            std::vector<MCParticle>().swap(queue);
         }
         MakeBuffers();
     }
@@ -101,6 +101,13 @@ public:
     void EndTransport() override
     {
         buffers.reset();
+        for(std::vector<MCParticle> &queue : incoming)
+        {
+            if(queue.empty())
+            {
+                std::vector<MCParticle>().swap(queue);
+            }
+        }
     }
 
     void Flush(bool) override

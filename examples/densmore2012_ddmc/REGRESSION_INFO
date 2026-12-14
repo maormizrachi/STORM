@@ -3,7 +3,6 @@ TEST_ID="densmore2012_ddmc"
 TAGS="mpi"
 CATEGORY="physics"
 BUILD_TARGET="densmore2012"
-BINARY="{project_root}/examples/densmore2012/densmore2012"
 MPI_NP=4
 RUN_ARGS=["--ddmc"]
 CHECK_FUNCTION="check_densmore2012_ddmc_case"
