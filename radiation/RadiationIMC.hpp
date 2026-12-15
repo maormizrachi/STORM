@@ -789,19 +789,28 @@ public:
     // Post-process weight window (importance splitting). A packet that starts
     // a step in local cell c with |weight| > maxWeight / importance[c]
     // becomes n = ceil(|weight| importance[c] / maxWeight) equal packets (at
-    // most maxCopies), each with its own random stream; the total weight is
-    // unchanged. importance is indexed by local cell with values in [0, 1];
-    // maxWeight <= 0 or an empty vector disables splitting.
+    // most maxCopies per split, and with cumulative lineage splitFactor at
+    // most min(2^24, maxSplitFactor)), each with its own random stream; the
+    // total weight is unchanged. importance is indexed by local cell with
+    // values in [0, 1]; maxWeight <= 0 or an empty vector disables splitting.
     // At most copyBudget copies are made on this rank until the next call;
     // a split that does not fit is reduced or refused (counted). Resets the
     // split counters.
     inline void setPostProcessWeightSplit(double maxWeight, std::vector<double> importance, std::size_t maxCopies,
-                                          std::size_t copyBudget)
+                                          std::size_t copyBudget,
+                                          double maxSplitFactor = postprocess_split::kMaxSplitFactor)
     {
+        if(!(maxSplitFactor >= 1.0) || !std::isfinite(maxSplitFactor))
+        {
+            StormError eo("Weight-window maxSplitFactor must be finite and >= 1");
+            eo.addEntry("Max split factor", maxSplitFactor);
+            throw eo;
+        }
         this->postProcessSplitMaxWeight_ = (std::isfinite(maxWeight) && maxWeight > 0.0) ? maxWeight : 0.0;
         this->postProcessSplitImportance_ = std::move(importance);
         this->postProcessSplitMaxCopies_ = std::max<std::size_t>(1, maxCopies);
         this->postProcessSplitCopyBudget_ = copyBudget;
+        this->postProcessSplitMaxFactor_ = std::floor(std::min(postprocess_split::kMaxSplitFactor, maxSplitFactor));
         this->postProcessSplitCounters_ = postprocess_split::ScalarCounters{};
         // A plain scalar window: no per-group windows, no provenance (a
         // reused object cannot carry MG settings into another pass).
@@ -901,6 +910,18 @@ public:
     inline std::size_t getDDMCCompressionMovingStepCount(void) const { return this->ddmcCompressionMovingStepCount_; }
     inline double getDDMCCompressionWorkGain(void) const { return this->ddmcCompressionWorkGain_; }
     inline double getDDMCCompressionWorkLoss(void) const { return this->ddmcCompressionWorkLoss_; }
+    inline std::size_t getPostProcessImcClockExpiredSteps(void) const { return this->postProcessImcClockExpiredSteps_; }
+    // True once a post-process packet has exhausted its frozen-flow
+    // dynamical-time budget (postProcess.compressionMaxDynamicalTimes):
+    // moving-gas Lorentz boosts on IMC scatters, source-face re-emissions and
+    // DDMC-interface reflections stop compounding its weight and frequency.
+    inline bool compressionClockExpired(MCParticle const &particle) const
+    {
+        double const maxClock = this->parameters_.postProcess.compressionMaxDynamicalTimes;
+        return this->parameters_.postProcess.enabled &&
+               std::isfinite(maxClock) &&
+               !(particle.compressionClock < maxClock);
+    }
     // Compression time a packet may still receive in a cell whose clock
     // advances at `rate` (postProcess.compressionMaxDynamicalTimes); infinite
     // without a limit.
@@ -941,6 +962,38 @@ public:
     inline bool hasPostProcessVolumeEmission(void) const
     {
         return this->postProcessVolumeEmission_;
+    }
+    inline void setPostProcessForceFleckZero(bool enable)
+    {
+        this->postProcessForceFleckZero_ = enable;
+        if(enable && !this->randomWalk_)
+        {
+            this->randomWalk_ = std::make_unique<RandomWalk>();
+        }
+    }
+    inline bool hasPostProcessForceFleckZero(void) const
+    {
+        return this->postProcessForceFleckZero_;
+    }
+    inline void setWithEgTimeAvg(bool enable)
+    {
+        this->parameters_.withEgTimeAvg = enable;
+    }
+    inline void setPostProcessTransportTime(double transportTime)
+    {
+        this->parameters_.postProcess.transportTime = transportTime;
+    }
+    inline void setPostProcessPolarizationEnabled(bool enable)
+    {
+        this->parameters_.postProcess.polarization.enabled = enable;
+    }
+    inline void setDDMCMinCellOpticalDepth(double tau)
+    {
+        this->parameters_.ddmcMinCellOpticalDepth = tau;
+    }
+    inline void setDDMCExternalSourceMinFaceOpticalDepth(double tau)
+    {
+        this->parameters_.ddmcExternalSourceMinFaceOpticalDepth = tau;
     }
     // Volume-emission bookkeeping from the last generateParticles call.
     inline double getLastVolumeEmissionEnergy(void) const { return this->lastVolumeEmissionEnergy_; }
@@ -1043,6 +1096,7 @@ private:
     bool postProcessExternalSourceGroupSpectra_ = false;
     std::vector<PostProcessExternalSource> postProcessExternalSources_;
     bool postProcessVolumeEmission_ = false;
+    bool postProcessForceFleckZero_ = false;
     // Burn-in (base) allocation gives every emitting cell exactly
     // newPhotonsPerCell packets instead of an energy-proportional count.
     bool postProcessVolumeEmissionExactBase_ = false;
@@ -1061,6 +1115,7 @@ private:
     std::size_t postProcessSplitMaxCopies_ = 1;
     postprocess_split::ScalarCounters postProcessSplitCounters_{};
     std::size_t postProcessSplitCopyBudget_ = 0;
+    double postProcessSplitMaxFactor_ = postprocess_split::kMaxSplitFactor;
     PostProcessGroupWindow postProcessGroupWindow_{};
     PostProcessGroupSplitCounters postProcessGroupSplitCounters_{};
     // Local cells whose packets this generation are the exploration fallback
@@ -1083,6 +1138,8 @@ private:
     std::size_t lastVolumeEmissionCells_ = 0;
     std::size_t lastVolumeEmissionSelectedCells_ = 0;
     std::vector<std::size_t> postProcessExternalSourceLocalCellIndices_;
+    std::vector<double> postProcessCompressionClockRate_;
+    std::size_t postProcessImcClockExpiredSteps_ = 0;
     std::unordered_map<std::size_t, std::size_t> postProcessExternalSourceFaceIndex_;
     std::unordered_set<std::size_t> postProcessExternalSourceInteriorCellIDs_;
 

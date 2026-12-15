@@ -473,6 +473,12 @@ private:
         result.pendingRadiationEnergy = owner_.pendingRadiationEnergy_.data();
         result.pendingMomentum = owner_.pendingMomentum_.data();
         result.ddmc = ddmcSnapshot_.View();
+        if(result.ddmc.compressionClockRate == nullptr && !owner_.postProcessCompressionClockRate_.empty())
+        {
+            result.ddmc.compressionClockRate = owner_.postProcessCompressionClockRate_.data();
+            result.ddmc.cellCount = owner_.postProcessCompressionClockRate_.size();
+        }
+        result.ddmc.compressionMaxDynamicalTimes = owner_.parameters_.postProcess.compressionMaxDynamicalTimes;
         result.ddmc.cellTetOffsets = gridData.tetOffsets.data();
         result.ddmc.cellTetCumVolumes = gridData.tetCumVolumes.data();
         result.ddmc.cellTetTris = gridData.tetTris.data();

@@ -139,12 +139,14 @@ struct Inputs
     std::vector<double> const *importance = nullptr;   // per local cell
     std::size_t maxCopies = 1;
     std::size_t copyBudget = 0;                        // copies per installation
+    double maxSplitFactor = kMaxSplitFactor;           // cumulative lineage cap (<= 2^24)
     GroupWindow<NumGroups> const *groupWindow = nullptr;
 };
 
 // One split check at the start of a step. A packet heavier than its window
 // W / I(c) becomes ceil(|w| I / W) equal packets (at most maxCopies, within
-// the copy budget, the lineage splitFactor at most kMaxSplitFactor): weight and initial weight divided, splitFactor multiplied,
+// the copy budget, the lineage splitFactor at most min(kMaxSplitFactor,
+// maxSplitFactor)): weight and initial weight divided, splitFactor multiplied,
 // the extra copies appended to particlesToAdd with fresh RNG streams from
 // initRng (the original keeps its stream). DDMC residents and packets with a
 // pending DDMC flux never split. labGroup(frequency) gives the lab-frame
@@ -258,12 +260,11 @@ std::size_t apply(ParticleT &particle,
     }
     else
     {
-        ++counters.capped;
         capped = true;
     }
     // splitFactor is a float: the lineage product stays an exact integer, at
-    // most 2^24. A packet whose lineage reaches it splits into fewer copies
-    // (none at the limit) and keeps the rest of its weight.
+    // most min(2^24, maxSplitFactor). A packet whose lineage reaches it splits
+    // into fewer copies (none at the limit) and keeps the rest of its weight.
     double const splitFactor = static_cast<double>(particle.splitFactor);
     if(!(splitFactor >= 1.0) || !(splitFactor <= kMaxSplitFactor))
     {
@@ -273,7 +274,14 @@ std::size_t apply(ParticleT &particle,
         eo.addEntry("Cell index", cell);
         throw eo;
     }
-    double const factorRoom = std::floor(kMaxSplitFactor / splitFactor);
+    if(!(in.maxSplitFactor >= 1.0) || !std::isfinite(in.maxSplitFactor))
+    {
+        StormError eo("Weight-window maxSplitFactor must be finite and >= 1");
+        eo.addEntry("Max split factor", in.maxSplitFactor);
+        throw eo;
+    }
+    double const effectiveMaxSplitFactor = std::floor(std::min(kMaxSplitFactor, in.maxSplitFactor));
+    double const factorRoom = std::floor(effectiveMaxSplitFactor / splitFactor);
     if(static_cast<double>(copies) > factorRoom)
     {
         copies = static_cast<std::size_t>(factorRoom);
@@ -314,6 +322,10 @@ std::size_t apply(ParticleT &particle,
     }
     ++counters.events;
     counters.copies += copies - 1;
+    if(capped)
+    {
+        ++counters.capped;
+    }
     if(byGroup)
     {
         ++groupCounters.events[group];

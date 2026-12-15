@@ -3,6 +3,7 @@
 
 #include "../imc/IMCComponentBase.hpp"
 #include "../../particle/PacketProvenance.hpp"
+#include "PlanckFrequencySampler.hpp"
 #ifdef STORM_WITH_MPI
 #include <mpi_utils/mpi_collectives.hpp>
 #endif
@@ -264,37 +265,12 @@ public:
 
     typename Owner::GroupArray buildPostProcessExternalSourcePlanckPdf(const CellT &cell) const
     {
-        GroupArray pdf{};
         double const kT = units::k_boltz * postProcessExternalSourceSpectrumTemperature(cell);
         if(not (kT > 0.0) or not std::isfinite(kT))
         {
             throw StormError("External source Planck spectrum requires positive finite temperature");
         }
-        double total = 0.0;
-        for(std::size_t group = 0; group < NumGroups; ++group)
-        {
-            double const left = owner_.energyBoundaries_[group];
-            double const right = owner_.energyBoundaries_[group + 1];
-            double const mass = (left < right)? planck_integral::planck_integral(left / kT, right / kT) : 0.0;
-            pdf[group] = (mass > 0.0 and std::isfinite(mass))? mass : 0.0;
-            total += pdf[group];
-        }
-        if(total > 0.0 and std::isfinite(total))
-        {
-            for(double &value : pdf)
-            {
-                value /= total;
-            }
-            return pdf;
-        }
-        double const peakEnergy = 2.8214393721220789 * kT;
-        std::size_t fallbackGroup = 0;
-        while(fallbackGroup + 1 < NumGroups and peakEnergy >= owner_.energyBoundaries_[fallbackGroup + 1])
-        {
-            ++fallbackGroup;
-        }
-        pdf[fallbackGroup] = 1.0;
-        return pdf;
+        return planck_sampling::computeGroupPlanckPdf<NumGroups>(owner_.energyBoundaries_, kT);
     }
 
     double samplePostProcessExternalSourcePlanckFrequencyInGroup(const CellT &cell, std::size_t group)
@@ -303,48 +279,51 @@ public:
         double const left = owner_.energyBoundaries_[group];
         double const right = owner_.energyBoundaries_[group + 1];
         double const kT = units::k_boltz * postProcessExternalSourceSpectrumTemperature(cell);
-        double const groupMass = planck_integral::planck_integral(left / kT, right / kT);
-        if(not (groupMass > 0.0) or not std::isfinite(groupMass))
+        if(not (kT > 0.0) or not std::isfinite(kT))
+        {
+            throw StormError("External source Planck spectrum requires positive finite temperature");
+        }
+        double const u = owner_.lifecycleProcess_->randomUnitOpen();
+        bool valid = false;
+        double const x = planck_sampling::sampleDimensionlessPlanckInRange(left / kT, right / kT, u, valid);
+        if(not valid)
         {
             return 0.5 * (left + right);
         }
-        double const target = owner_.lifecycleProcess_->randomUnitOpen() * groupMass;
-        double lo = left;
-        double hi = right;
-        for(int iteration = 0; iteration < 56; ++iteration)
-        {
-            double const mid = 0.5 * (lo + hi);
-            double const mass = planck_integral::planck_integral(left / kT, mid / kT);
-            if(mass < target)
-            {
-                lo = mid;
-            }
-            else
-            {
-                hi = mid;
-            }
-        }
-        double frequency = 0.5 * (lo + hi);
+        double frequency = kT * x;
         owner_.lifecycleProcess_->clampFrequencyToBounds(frequency);
         return frequency;
     }
 
     double samplePostProcessExternalSourcePlanckFrequency(const CellT &cell)
     {
-        GroupArray const pdf = this->buildPostProcessExternalSourcePlanckPdf(cell);
-        double const target = owner_.lifecycleProcess_->randomUnitOpen();
-        double cumulative = 0.0;
-        std::size_t selectedGroup = NumGroups - 1;
-        for(std::size_t group = 0; group < NumGroups; ++group)
+        double const kT = units::k_boltz * postProcessExternalSourceSpectrumTemperature(cell);
+        if(not (kT > 0.0) or not std::isfinite(kT))
         {
-            cumulative += pdf[group];
-            if(target <= cumulative)
-            {
-                selectedGroup = group;
-                break;
-            }
+            throw StormError("External source Planck spectrum requires positive finite temperature");
         }
-        return this->samplePostProcessExternalSourcePlanckFrequencyInGroup(cell, selectedGroup);
+        double const left = owner_.energyBoundaries_[0];
+        double const right = owner_.energyBoundaries_[NumGroups];
+        double const u = owner_.lifecycleProcess_->randomUnitOpen();
+        bool valid = false;
+        double const x = planck_sampling::sampleDimensionlessPlanckInRange(left / kT, right / kT, u, valid);
+        if(valid)
+        {
+            double frequency = kT * x;
+            owner_.lifecycleProcess_->clampFrequencyToBounds(frequency);
+            return frequency;
+        }
+        // Extreme-temperature fallback where planck_integral underflows across
+        // the entire frequency grid: pick the midpoint of the peak group.
+        double const peakEnergy = 2.8214393721220789 * kT;
+        std::size_t fallbackGroup = 0;
+        while(fallbackGroup + 1 < NumGroups and peakEnergy >= owner_.energyBoundaries_[fallbackGroup + 1])
+        {
+            ++fallbackGroup;
+        }
+        double frequency = 0.5 * (owner_.energyBoundaries_[fallbackGroup] + owner_.energyBoundaries_[fallbackGroup + 1]);
+        owner_.lifecycleProcess_->clampFrequencyToBounds(frequency);
+        return frequency;
     }
 
     typename Owner::MCParticle generatePostProcessExternalSourceParticle(std::size_t cellIndex, const CellT &cell, const PostProcessExternalSource &source)
@@ -406,11 +385,16 @@ public:
         std::uint64_t const rngKeyBefore = particle.rngKey;
         std::uint64_t const rngCounterBefore = particle.rngCounter;
         MCParticle materialParticle = particle;
+        bool useFaceComovingFrame = false;
         if constexpr(radiation_imc_detail::has_member_velocity<CellT>::value)
         {
-            if((owner_.parameters_.withHydro and !owner_.parameters_.MMC and
-                !owner_.parameters_.staticScatterers) or
-                (owner_.parameters_.postProcess.enabled and owner_.parameters_.postProcess.useCellVelocities))
+            useFaceComovingFrame =
+                (owner_.parameters_.withHydro and !owner_.parameters_.MMC and
+                 !owner_.parameters_.staticScatterers) or
+                (owner_.parameters_.postProcess.enabled and
+                 owner_.parameters_.postProcess.useCellVelocities and
+                 !owner_.compressionClockExpired(particle));
+            if(useFaceComovingFrame)
             {
                 radiation_imc_detail::lorentzTransformToComoving<PointT>(
                     materialParticle, owner_.cells_[cellIndex],
@@ -436,9 +420,7 @@ public:
     #endif
         if constexpr(radiation_imc_detail::has_member_velocity<CellT>::value)
         {
-            if((owner_.parameters_.withHydro and !owner_.parameters_.MMC and
-                !owner_.parameters_.staticScatterers) or
-                (owner_.parameters_.postProcess.enabled and owner_.parameters_.postProcess.useCellVelocities))
+            if(useFaceComovingFrame)
             {
                 radiation_imc_detail::lorentzTransformToLab<PointT>(
                     materialParticle, owner_.cells_[cellIndex],

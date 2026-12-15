@@ -185,7 +185,9 @@ VOLT_INLINE_FUNCTION TransportResult AdvanceIMC(ParticleT &particle, ColdT &cold
     }
 
     double dopplerShift = 1.0;
-    if(views.comovingTransport)
+    const bool useComoving = views.comovingTransport &&
+        !ddmc::CompressionClockExpired(particle, cold, views);
+    if(useComoving)
     {
         if(views.cellVelocities == nullptr)
         {
@@ -338,7 +340,7 @@ VOLT_INLINE_FUNCTION TransportResult AdvanceIMC(ParticleT &particle, ColdT &cold
         const double eventRandom = CounterRNG::unitOpen(particle.rngKey, particle.rngCounter++) * eventOpacity;
         const bool effectiveScatter = eventRandom >= scatteringOpacity;
         opacity.Scatter(particle, views, cellIndex, opacityState, effectiveScatter, dopplerShift);
-        if(views.comovingTransport)
+        if(useComoving)
         {
             const double weightBeforeTransform = particle.weight;
             particle.weight *= dopplerShift;

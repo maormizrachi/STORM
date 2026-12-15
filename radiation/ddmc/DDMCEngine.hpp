@@ -121,6 +121,91 @@ public:
         }
     }
 
+    // Populates owner_.postProcessCompressionClockRate_ for all local cells so
+    // the frozen-flow dynamical-time clock runs identically with or without
+    // DDMC. When DDMC is enabled, reuses the exact rates already computed by
+    // precomputeDDMCData().
+    void precomputePostProcessCompressionClockRates()
+    {
+        std::size_t const Ncells = owner_.componentGrid().GetPointNo();
+        if(!owner_.parameters_.postProcess.enabled || !owner_.parameters_.postProcess.useCellVelocities)
+        {
+            owner_.postProcessCompressionClockRate_.clear();
+            return;
+        }
+        owner_.postProcessCompressionClockRate_.assign(Ncells, 0.0);
+        if(owner_.parameters_.withDDMC && owner_.ddmcCellData_.size() == Ncells)
+        {
+            for(std::size_t i = 0; i < Ncells; ++i)
+            {
+                owner_.postProcessCompressionClockRate_[i] = owner_.ddmcCellData_[i].compressionClockRate;
+            }
+            return;
+        }
+        if constexpr(radiation_imc_detail::has_member_velocity<CellT>::value)
+        {
+            std::size_t const pointCount = std::max(
+                owner_.componentGrid().GetTotalPointNumber(),
+                owner_.componentGrid().getMeshPoints().size());
+            std::vector<PointT> pointVelocity(pointCount, PointT{});
+            for(std::size_t i = 0; i < Ncells; ++i)
+            {
+                pointVelocity[i] = owner_.cells_[i].velocity;
+            }
+        #ifdef STORM_WITH_MPI
+            STORM::MPI_exchange_data(owner_.componentGrid(), pointVelocity, true);
+        #endif
+            auto const &clockCenter = owner_.parameters_.postProcess.compressionCenter;
+            PointT const compressionCenter(clockCenter[0], clockCenter[1], clockCenter[2]);
+            for(std::size_t i = 0; i < Ncells; ++i)
+            {
+                double const volume = owner_.componentGrid().GetVolume(i);
+                if(!(volume > 0.0))
+                {
+                    continue;
+                }
+                PointT const center = owner_.componentGrid().GetMeshPoint(i);
+                double divergence = 0.0;
+                for(std::size_t faceIndex : owner_.componentGrid().GetCellFaces(i))
+                {
+                    std::pair<std::size_t, std::size_t> const &neighbors =
+                        owner_.componentGrid().GetFaceNeighbors(faceIndex);
+                    std::size_t const next = neighbors.first == i
+                        ? neighbors.second : neighbors.first;
+                    if(owner_.componentGrid().IsPointOutsideBox(next))
+                    {
+                        continue;
+                    }
+                    PointT normal = owner_.componentGrid().Normal(faceIndex);
+                    double const normalMagnitude = fastabs(normal);
+                    if(!(normalMagnitude > 0.0))
+                    {
+                        continue;
+                    }
+                    normal = normal / normalMagnitude;
+                    PointT const targetCenter = owner_.componentGrid().GetMeshPoint(next);
+                    if(ScalarProd(normal, targetCenter - center) < 0.0)
+                    {
+                        normal = -normal;
+                    }
+                    bool const sourceFace = owner_.postProcessExternalSourceMode_ &&
+                        owner_.postProcessExternalSourceFaceIndex_.count(faceIndex) > 0;
+                    double const normalVelocity = sourceFace
+                        ? ScalarProd(owner_.cells_[i].velocity, normal)
+                        : 0.5 * ScalarProd(owner_.cells_[i].velocity + pointVelocity[next], normal);
+                    divergence += normalVelocity * owner_.componentGrid().GetArea(faceIndex);
+                }
+                double const velocityDivergence = divergence / volume;
+                double const clockRadius = std::max(
+                    static_cast<double>(fastabs(center - compressionCenter)), std::cbrt(volume));
+                double const flowRate =
+                    static_cast<double>(fastabs(owner_.cells_[i].velocity)) / clockRadius;
+                owner_.postProcessCompressionClockRate_[i] =
+                    std::max(std::abs(velocityDivergence), flowRate);
+            }
+        }
+    }
+
     void precomputeDDMCData()
     {
         const std::size_t Ncells = owner_.componentGrid().GetPointNo();
@@ -2297,23 +2382,33 @@ public:
             e1 = e1 / std::max(fastabs(e1), std::numeric_limits<double>::min());
             PointT e2 = CrossProduct(normal, e1);
             e2 = e2 / std::max(fastabs(e2), std::numeric_limits<double>::min());
-            faceComoving.velocity = owner_.lightSpeed() *
-                (-reflectedMu * normal +
-                    sinTheta * std::cos(phi) * e1 +
-                    sinTheta * std::sin(phi) * e2);
-            if constexpr(radiation_imc_detail::has_member_velocity<CellT>::value)
+            PointT const reflectedDir =
+                -reflectedMu * normal +
+                sinTheta * std::cos(phi) * e1 +
+                sinTheta * std::sin(phi) * e2;
+            if(owner_.compressionClockExpired(particle))
             {
-                if(useVelocityFrames)
-                {
-                    CellT faceCell = owner_.cells_[sourceCellIndex];
-                    faceCell.velocity = faceVelocity;
-                    radiation_imc_detail::lorentzTransformToLab<PointT>(
-                        faceComoving, faceCell, owner_.lightSpeed());
-                }
+                // Frozen-flow dynamical-time budget exhausted: reflect in the
+                // lab frame so repeated interface bounces cannot compound weight.
+                particle.velocity = owner_.lightSpeed() * reflectedDir;
             }
-            particle.velocity = faceComoving.velocity;
-            particle.frequency = faceComoving.frequency;
-            particle.weight = faceComoving.weight;
+            else
+            {
+                faceComoving.velocity = owner_.lightSpeed() * reflectedDir;
+                if constexpr(radiation_imc_detail::has_member_velocity<CellT>::value)
+                {
+                    if(useVelocityFrames)
+                    {
+                        CellT faceCell = owner_.cells_[sourceCellIndex];
+                        faceCell.velocity = faceVelocity;
+                        radiation_imc_detail::lorentzTransformToLab<PointT>(
+                            faceComoving, faceCell, owner_.lightSpeed());
+                    }
+                }
+                particle.velocity = faceComoving.velocity;
+                particle.frequency = faceComoving.frequency;
+                particle.weight = faceComoving.weight;
+            }
     #ifdef MONTECARLO_POLARIZATION
             if(owner_.polarizationEnabled())
             {

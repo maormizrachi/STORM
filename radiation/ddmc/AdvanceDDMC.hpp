@@ -772,6 +772,15 @@ double CompressionAllowance(const ParticleT &particle, const ColdT &cold, const 
 
 template<typename ParticleT, typename ColdT, typename ViewsT>
 VOLT_INLINE_FUNCTION
+bool CompressionClockExpired(const ParticleT &particle, const ColdT &cold, const ViewsT &views)
+{
+    const double maxClock = views.ddmc.compressionMaxDynamicalTimes;
+    return views.postProcessEnabled != 0 && VOLT::IsFinite(maxClock) &&
+           !(ReadCompressionClock(particle, cold) < maxClock);
+}
+
+template<typename ParticleT, typename ColdT, typename ViewsT>
+VOLT_INLINE_FUNCTION
 void AdvanceCompressionClock(ParticleT &particle, ColdT &cold, const ViewsT &views, const double rate, const double dt)
 {
     if(views.postProcessEnabled == 0 || !(rate > 0.0) || !(dt > 0.0))
@@ -1005,18 +1014,25 @@ InterfaceResult TryIMCToDDMCInterface(
             Scale(normal, -reflectedMu),
             Add(Scale(e1, sinTheta * VOLT::Cos(phi)),
                 Scale(e2, sinTheta * VOLT::Sin(phi))));
-        faceComoving.velocity =
-            Scale(reflectedDirection, views.speedOfLight);
-        if(useVelocityFrames)
+        if(CompressionClockExpired(particle, cold, views))
         {
-            PointT inverseFaceVelocity =
-                Scale(ddmc.interfaceFaceVelocities[directedFace], -1.0);
-            LorentzBoost(
-                faceComoving, inverseFaceVelocity, views.speedOfLight);
+            particle.velocity = Scale(reflectedDirection, views.speedOfLight);
         }
-        particle.velocity = faceComoving.velocity;
-        particle.frequency = faceComoving.frequency;
-        particle.weight = faceComoving.weight;
+        else
+        {
+            faceComoving.velocity =
+                Scale(reflectedDirection, views.speedOfLight);
+            if(useVelocityFrames)
+            {
+                PointT inverseFaceVelocity =
+                    Scale(ddmc.interfaceFaceVelocities[directedFace], -1.0);
+                LorentzBoost(
+                    faceComoving, inverseFaceVelocity, views.speedOfLight);
+            }
+            particle.velocity = faceComoving.velocity;
+            particle.frequency = faceComoving.frequency;
+            particle.weight = faceComoving.weight;
+        }
         const PointT &faceCenter =
             ddmc.interfaceFaceCenters[directedFace];
         const PointT &sourceCenter =

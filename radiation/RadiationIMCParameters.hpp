@@ -219,13 +219,14 @@ struct RadiationIMCParameters
         double sourceDt = 0.0;
         double transportTime = 0.0;
         bool useCellVelocities = true;
-        // Frozen-flow limit on the DDMC comoving-frame compression shift. Each
-        // packet's clock advances by rate dt on every DDMC and IMC step, with
-        // rate = max(|div v|, |v| / max(r, cell size)) of its cell and r the
-        // distance from compressionCenter; once the clock reaches
+        // Frozen-flow limit on moving-gas compression / Doppler shifts. Each
+        // packet's clock advances by rate dt on every DDMC, IMC and random-walk
+        // step, with rate = max(|div v|, |v| / max(r, cell size)) of its cell
+        // and r the distance from compressionCenter; once the clock reaches
         // compressionMaxDynamicalTimes, DDMC no longer shifts the packet's
-        // frequency and weight. Infinity keeps the unlimited shift, 0 turns it
-        // off.
+        // frequency and weight and IMC/face-bounce moving-gas Lorentz boosts
+        // stop compounding its energy. Infinity keeps unlimited shifts, 0 turns
+        // them off.
         double compressionMaxDynamicalTimes = std::numeric_limits<double>::infinity();
         std::array<double, 3> compressionCenter{0.0, 0.0, 0.0};
 

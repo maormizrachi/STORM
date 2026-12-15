@@ -370,6 +370,10 @@ if(BUILD_TESTING)
   target_link_libraries(storm_postprocess_weight_split_test PRIVATE storm)
   add_test(NAME storm_postprocess_weight_split_test COMMAND storm_postprocess_weight_split_test)
 
+  add_executable(storm_planck_frequency_sampler_test tests/planck_frequency_sampler_test.cpp)
+  target_link_libraries(storm_planck_frequency_sampler_test PRIVATE storm)
+  add_test(NAME storm_planck_frequency_sampler_test COMMAND storm_planck_frequency_sampler_test)
+
   add_executable(storm_ddmc_interface_test tests/ddmc_interface_test.cpp)
   target_link_libraries(storm_ddmc_interface_test PRIVATE storm)
   add_test(NAME storm_ddmc_interface_test COMMAND storm_ddmc_interface_test)

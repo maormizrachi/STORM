@@ -141,6 +141,96 @@ void testInvalidFactor()
     require(threw, "a split factor below 1 is a data error");
 }
 
+void testCustomMaxSplitFactor(bool groupActive)
+{
+    Setup setup(1.0, groupActive);
+    setup.inputs.maxCopies = 1000;
+    setup.inputs.maxSplitFactor = 1000.0;
+
+    // Repeated Fermi-pumping cascade: every round doubles each packet's weight
+    // and applies the weight window. Cumulative lineage cap must keep total
+    // descendants <= maxSplitFactor, conserve weight, and preserve sum(1/k) = 1.
+    std::vector<TestParticle> active(1);
+    active[0].weight = active[0].initialWeight = 2.0;
+    ScalarCounters counters;
+    for(int round = 0; round < 20; ++round)
+    {
+        double weightBefore = 0.0;
+        for(auto &p : active)
+        {
+            p.weight *= 2.0;
+            weightBefore += p.weight;
+        }
+        std::vector<TestParticle> next;
+        next.reserve(active.size());
+        for(auto &p : active)
+        {
+            std::vector<TestParticle> added;
+            split(p, setup, counters, added);
+            next.push_back(p);
+            for(auto &copy : added)
+            {
+                next.push_back(copy);
+            }
+        }
+        active = std::move(next);
+        double weightAfter = 0.0;
+        double invFactorSum = 0.0;
+        for(auto const &p : active)
+        {
+            require(p.splitFactor >= 1.0f && p.splitFactor <= 1000.0f,
+                    "custom maxSplitFactor: lineage factor never exceeds cap");
+            require(std::floor(p.splitFactor) == p.splitFactor,
+                    "custom maxSplitFactor: split factor stays an exact integer");
+            weightAfter += p.weight;
+            invFactorSum += 1.0 / static_cast<double>(p.splitFactor);
+        }
+        require(active.size() <= 1000, "custom maxSplitFactor: total descendants bounded by cap");
+        require(std::abs(weightAfter - weightBefore) <= 1.0e-11 * weightBefore,
+                "custom maxSplitFactor: total weight conserved at every round");
+        require(std::abs(invFactorSum - 1.0) <= 1.0e-12,
+                "custom maxSplitFactor: sum(1/splitFactor) == 1 invariant preserved");
+    }
+    require(counters.factorLimited > 0, "custom maxSplitFactor: lineage limit triggered");
+    require(counters.capped <= counters.events, "custom maxSplitFactor: non-splits do not inflate capped counter");
+
+    // A packet whose splitFactor already exceeds a smaller maxSplitFactor (but
+    // is still <= 2^24) cleanly refuses without throwing.
+    TestParticle existing;
+    existing.weight = existing.initialWeight = 50.0;
+    existing.splitFactor = 2000.0f;
+    ScalarCounters existingCounters;
+    std::vector<TestParticle> existingAdded;
+    require(split(existing, setup, existingCounters, existingAdded) == 0,
+            "packet above custom maxSplitFactor refuses cleanly");
+    require(existingAdded.empty() && existing.weight == 50.0 && existing.splitFactor == 2000.0f,
+            "packet above custom maxSplitFactor keeps weight and splitFactor");
+    require(existingCounters.factorLimited == 1 && existingCounters.capped == 0,
+            "packet above custom maxSplitFactor increments factorLimited only");
+
+    // Invalid maxSplitFactor values throw StormError.
+    for(double const badMax : {0.5, 0.0, -10.0, std::numeric_limits<double>::quiet_NaN(),
+                               std::numeric_limits<double>::infinity()})
+    {
+        Setup badSetup(1.0, groupActive);
+        badSetup.inputs.maxSplitFactor = badMax;
+        TestParticle p;
+        p.weight = p.initialWeight = 5.0;
+        ScalarCounters c;
+        std::vector<TestParticle> added;
+        bool threw = false;
+        try
+        {
+            split(p, badSetup, c, added);
+        }
+        catch(STORM::StormError const &)
+        {
+            threw = true;
+        }
+        require(threw, "invalid maxSplitFactor throws StormError");
+    }
+}
+
 } // namespace
 
 int main()
@@ -151,6 +241,7 @@ int main()
         {
             testBelowLimit(groupActive);
             testReducedAtLimit(groupActive);
+            testCustomMaxSplitFactor(groupActive);
         }
         testInvalidFactor();
     }

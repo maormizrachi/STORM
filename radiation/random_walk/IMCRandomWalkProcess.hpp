@@ -219,13 +219,23 @@ public:
 
         bool doRW = (Ro > 0.0 and sigmaT > 0.0 and D_phys > 0.0 and Ro * sigmaT >= owner_.parameters_.rwMinParticleOpticalDepth);
 
+        bool usePostProcessComovingFrame = false;
+        if constexpr(radiation_imc_detail::has_member_velocity<CellT>::value)
+        {
+            usePostProcessComovingFrame =
+                owner_.parameters_.postProcess.enabled &&
+                owner_.parameters_.postProcess.useCellVelocities &&
+                !owner_.compressionClockExpired(particle);
+        }
+
         if(doRW and isPGRW)
         {
             double cutoffEnergy = owner_.energyBoundaries_[groupCutoff];
             double coFreq = particle.frequency;
             if constexpr(radiation_imc_detail::has_member_velocity<CellT>::value)
             {
-                if(owner_.parameters_.withHydro and not owner_.parameters_.MMC and not owner_.parameters_.staticScatterers)
+                if((owner_.parameters_.withHydro and not owner_.parameters_.MMC and not owner_.parameters_.staticScatterers) or
+                   usePostProcessComovingFrame)
                 {
                     double dopplerShift =
                         radiation_imc_detail::computeDopplerShift<PointT>(
@@ -247,6 +257,21 @@ public:
 
         PointT oldVelocity = particle.velocity;
         double oldWeight = particle.weight;
+        double entryDoppler = 1.0;
+        if constexpr(radiation_imc_detail::has_member_velocity<CellT>::value)
+        {
+            if(usePostProcessComovingFrame)
+            {
+                entryDoppler = radiation_imc_detail::computeDopplerShift<PointT>(
+                    particle, cell, owner_.lightSpeed());
+                radiation_imc_detail::lorentzTransformToComoving<PointT>(
+                    particle, cell, owner_.lightSpeed());
+                if(owner_.parameters_.withMultigroupOpacity)
+                {
+                    owner_.lifecycleProcess_->clampFrequencyToBounds(particle.frequency);
+                }
+            }
+        }
         double f = owner_.factorFleck_[cellIndex];
         double tauLeak = SampleRandomWalkLeakTime(owner_.randomWalk_->Tables(), owner_.lifecycleProcess_->randomUnitOpen(particle));
         double tLeak = tauLeak * Ro * Ro / D_phys;
@@ -378,6 +403,12 @@ public:
                     radiation_imc_detail::lorentzTransformToComoving<PointT>(
                         polarizationParticle, cell, owner_.lightSpeed());
                 }
+                else if(usePostProcessComovingFrame)
+                {
+                    dtCo *= entryDoppler;
+                    radiation_imc_detail::lorentzTransformToComoving<PointT>(
+                        polarizationParticle, cell, owner_.lightSpeed());
+                }
             }
             ParticleCounterEngine polarizationEngine(
                 particle.rngKey, particle.rngCounter);
@@ -421,8 +452,9 @@ public:
 
         if constexpr(radiation_imc_detail::has_member_velocity<CellT>::value)
         {
-            if(owner_.parameters_.withHydro && !owner_.parameters_.MMC &&
-                !owner_.parameters_.staticScatterers)
+            if((owner_.parameters_.withHydro && !owner_.parameters_.MMC &&
+                !owner_.parameters_.staticScatterers) ||
+               usePostProcessComovingFrame)
             {
                 radiation_imc_detail::lorentzTransformToLab<PointT>(particle, cell, owner_.lightSpeed());
                 if(owner_.parameters_.withMultigroupOpacity)

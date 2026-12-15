@@ -7,8 +7,6 @@
 
 #ifdef STORM_WITH_MPI
 #include <mpi.h>
-#else
-using MPI_Comm = int;
 #endif
 
 #include "../population/CombCore.hpp"
@@ -27,7 +25,11 @@ struct WavePopulationContext
     std::size_t cellCount = 0;
     std::uint64_t activationEpoch = 0;
     rank_t rank = 0;
-    MPI_Comm communicator = 0;
+#ifdef STORM_WITH_MPI
+    MPI_Comm communicator = MPI_COMM_NULL;
+#else
+    int communicator = 0;
+#endif
     comb::Parameters parameters{};
 };
 

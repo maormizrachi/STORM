@@ -342,6 +342,7 @@ public:
         inputs.importance = &owner_.postProcessSplitImportance_;
         inputs.maxCopies = owner_.postProcessSplitMaxCopies_;
         inputs.copyBudget = owner_.postProcessSplitCopyBudget_;
+        inputs.maxSplitFactor = owner_.postProcessSplitMaxFactor_;
         inputs.groupWindow = &owner_.postProcessGroupWindow_;
         postprocess_split::apply<NumGroups>(
             particle, particlesToAdd, inputs,
@@ -372,9 +373,16 @@ public:
                     !owner_.parameters_.staticScatterers) ||
                    (owner_.parameters_.postProcess.enabled && owner_.parameters_.postProcess.useCellVelocities))
                 {
-                    useComovingTransportFrame = true;
-                    dopplerShift = radiation_imc_detail::computeDopplerShift<PointT>(
-                        particle, cell, owner_.lightSpeed());
+                    if(owner_.compressionClockExpired(particle))
+                    {
+                        ++owner_.postProcessImcClockExpiredSteps_;
+                    }
+                    else
+                    {
+                        useComovingTransportFrame = true;
+                        dopplerShift = radiation_imc_detail::computeDopplerShift<PointT>(
+                            particle, cell, owner_.lightSpeed());
+                    }
                 }
             }
 
@@ -388,10 +396,10 @@ public:
                     ++owner_.rwStepCount_;
                     owner_.notePostProcessStochasticEvent(particle);
                     // Random-walk time counts on the compression clock too.
-                    if(owner_.parameters_.withDDMC && cellIndex < owner_.ddmcCellData_.size())
+                    if(cellIndex < owner_.postProcessCompressionClockRate_.size())
                     {
                         owner_.advanceCompressionClock(
-                            particle, owner_.ddmcCellData_[cellIndex].compressionClockRate,
+                            particle, owner_.postProcessCompressionClockRate_[cellIndex],
                             timeBeforeRandomWalk - particle.timeLeft);
                     }
                     return functionality;
@@ -470,6 +478,12 @@ public:
                 }
                 if(sharedDDMC)
                 {
+                    if(owner_.postProcessForceFleckZero_ &&
+                       !particle.radiationState.isDDMC() &&
+                       tryFleckZeroSubsetRandomWalkStep(particle, functionality))
+                    {
+                        return functionality;
+                    }
                     wave::TransportResult imcResult = transport::AdvanceIMC(particle, owner_.waveTransport_->GetHostTransportViews());
                     const ddmc::InterfaceResult interface = wave::ApplyDDMCInterface(particle, cold, imcResult, owner_.waveTransport_->GetHostTransportViews());
                     particle.radiationState.pendingFlux = cold.pendingFlux;
@@ -515,6 +529,13 @@ public:
                     owner_.notePostProcessStochasticEvent(particle);
                     return functionality;
                 }
+            }
+
+            if(owner_.postProcessForceFleckZero_ &&
+               !particle.radiationState.isDDMC() &&
+               tryFleckZeroSubsetRandomWalkStep(particle, functionality))
+            {
+                return functionality;
             }
 
             if(owner_.waveTransport_->GreyKernelEligible())
@@ -635,12 +656,12 @@ public:
 
             particle.timeLeft -= dt;
             // The post-process compression clock counts time in the frozen
-            // flow on IMC (and random-walk) steps too, so packets alternating
-            // between them and DDMC cannot exceed their compression budget.
-            if(owner_.parameters_.withDDMC && cellIndex < owner_.ddmcCellData_.size())
+            // flow on IMC (and random-walk) steps too, whether or not DDMC is
+            // enabled, so neither DDMC nor IMC can exceed the dynamical-time cap.
+            if(cellIndex < owner_.postProcessCompressionClockRate_.size())
             {
                 owner_.advanceCompressionClock(
-                    particle, owner_.ddmcCellData_[cellIndex].compressionClockRate, dt);
+                    particle, owner_.postProcessCompressionClockRate_[cellIndex], dt);
             }
             double weightEvolutionOpacity = absorptionOpacity * transportFleck;
             double tmp2 = weightEvolutionOpacity * owner_.lightSpeed();
@@ -1375,6 +1396,368 @@ public:
             << " ddmc_interface_flux_tallies=" << owner_.ddmcInterfaceFluxTallyCount_
             << " ddmc_leak_reciprocity_checks=" << owner_.ddmcLeakReciprocityCheckCount_;
         return out.str();
+    }
+
+private:
+    // Cell-local Fleck=0 subset-group sphere random walk for multigroup cells
+    // with non-monotonic opacities (e.g. optically thin optical bands disabling
+    // prefix-only DDMC while EUV bound-free bands have tau_cell >> 1). Active
+    // ONLY during postprocess Fleck=0 temperature relaxation.
+    bool tryFleckZeroSubsetRandomWalkStep(MCParticle &particle, Functionality &functionality)
+    {
+        if(!owner_.postProcessForceFleckZero_ ||
+           particle.radiationState.isDDMC() ||
+           !owner_.parameters_.withMultigroupOpacity ||
+           owner_.parameters_.withCompton ||
+           !owner_.randomWalk_ ||
+           !owner_.opacity_ ||
+           !(particle.timeLeft > 0.0))
+        {
+            return false;
+        }
+        std::size_t const cellIndex = particle.cellIndex;
+        if(cellIndex >= owner_.cells_.size() ||
+           cellIndex >= owner_.factorFleck_.size() ||
+           owner_.factorFleck_[cellIndex] > 0.0)
+        {
+            return false;
+        }
+        CellT const &cell = owner_.cells_[cellIndex];
+        if(!(cell.temperature > 0.0) || !std::isfinite(cell.temperature))
+        {
+            return false;
+        }
+        double const c = owner_.lightSpeed();
+        if(!(c > 0.0) || !std::isfinite(c))
+        {
+            return false;
+        }
+        double const Ro = owner_.randomWalkProcess_->computeMinDistanceToFaces(cellIndex, particle.location);
+        if(!(Ro > 0.0) || !std::isfinite(Ro))
+        {
+            return false;
+        }
+
+        bool const useComoving =
+            ((owner_.parameters_.withHydro && !owner_.parameters_.MMC &&
+              !owner_.parameters_.staticScatterers) ||
+             (owner_.parameters_.postProcess.enabled &&
+              owner_.parameters_.postProcess.useCellVelocities &&
+              !owner_.compressionClockExpired(particle)));
+
+        PointT cellVel{};
+        double vMag = 0.0;
+        double gamma = 1.0;
+        double dopplerShift = 1.0;
+        if constexpr(radiation_imc_detail::has_member_velocity<CellT>::value)
+        {
+            if(useComoving)
+            {
+                cellVel = cell.velocity;
+                double const v2 = ScalarProd(cellVel, cellVel);
+                if(v2 >= 1.0e-30)
+                {
+                    double const invC2 = 1.0 / (c * c);
+                    double const gammaArg = 1.0 - v2 * invC2;
+                    if(!(gammaArg > 0.0) || !std::isfinite(gammaArg))
+                    {
+                        return false;
+                    }
+                    gamma = 1.0 / std::sqrt(gammaArg);
+                    vMag = std::sqrt(v2);
+                    dopplerShift = radiation_imc_detail::computeDopplerShift<PointT>(
+                        particle, cell, c);
+                    if(!(dopplerShift > 0.0) || !std::isfinite(dopplerShift))
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+
+        double coFreq = particle.frequency * dopplerShift;
+        owner_.lifecycleProcess_->clampFrequencyToBounds(coFreq);
+
+        // Split inscribed sphere between diffusive step (rDiff) and fluid
+        // advection (vMag * dtLab <= 0.5 * roSafe) so oldLoc + move stays
+        // strictly inside the Voronoi cell.
+        double const roSafe = 0.995 * Ro;
+        double const rDiff = (vMag > 0.0) ? (0.5 * roSafe) : roSafe;
+        double const tAdvLab = (vMag > 0.0)
+            ? (0.5 * roSafe / vMag)
+            : std::numeric_limits<double>::infinity();
+
+        std::size_t const g0 = owner_.opacity_->findGroup(coFreq, owner_.energyBoundaries_);
+        if(g0 >= NumGroups)
+        {
+            return false;
+        }
+        GroupArray const energyCenters = owner_.opacity_->getEnergyCenters(owner_.energyBoundaries_);
+        double const sigA0 = owner_.opacity_->CalcAbsorptionOpacity(cell, energyCenters[g0]);
+        double const sigS0 = owner_.opacity_->CalcScatteringOpacity(cell, energyCenters[g0]);
+        double const sigT0 = sigA0 + sigS0;
+        static constexpr double kMinSphereTau = 5.0;
+        if(!std::isfinite(sigA0) || !std::isfinite(sigS0) ||
+           sigA0 < 0.0 || sigS0 < 0.0 ||
+           !(sigT0 > 0.0) || sigT0 * rDiff < kMinSphereTau)
+        {
+            return false;
+        }
+
+        double const kT = units::k_boltz * cell.temperature;
+        std::array<double, NumGroups> sigA{};
+        std::array<double, NumGroups> sigT{};
+        std::array<double, NumGroups> Bg{};
+        std::array<bool, NumGroups> inTrapped{};
+        double S_all = 0.0;
+        for(std::size_t g = 0; g < NumGroups; ++g)
+        {
+            double const sa = (g == g0)
+                ? sigA0 : owner_.opacity_->CalcAbsorptionOpacity(cell, energyCenters[g]);
+            double const ss = (g == g0)
+                ? sigS0 : owner_.opacity_->CalcScatteringOpacity(cell, energyCenters[g]);
+            double const st = sa + ss;
+            if(!std::isfinite(sa) || !std::isfinite(ss) || sa < 0.0 || ss < 0.0)
+            {
+                return false;
+            }
+            sigA[g] = sa;
+            sigT[g] = st;
+            double const b = ddmc::PlanckBandMass(owner_.energyBoundaries_, kT, g, g + 1);
+            Bg[g] = (b > 0.0 && std::isfinite(b)) ? b : 0.0;
+            S_all += sa * Bg[g];
+            inTrapped[g] = (sa * rDiff >= kMinSphereTau);
+        }
+
+        bool useBranchA = false;
+        double B_T = 0.0;
+        double S_T = 0.0;
+        double invSigT_T = 0.0;
+        double S_esc = 0.0;
+        double D_phys = 0.0;
+        double exitRate = 0.0;
+
+        if(inTrapped[g0])
+        {
+            for(std::size_t g = 0; g < NumGroups; ++g)
+            {
+                if(inTrapped[g] && Bg[g] > 0.0 && sigT[g] > 0.0)
+                {
+                    B_T += Bg[g];
+                    S_T += sigA[g] * Bg[g];
+                    invSigT_T += Bg[g] / sigT[g];
+                }
+            }
+            S_esc = std::max(0.0, S_all - S_T);
+            if(B_T > 0.0 && S_T > 0.0 && invSigT_T > 0.0)
+            {
+                useBranchA = true;
+                double const sigmaA_bar = S_T / B_T;
+                D_phys = (c / 3.0) * (invSigT_T / B_T);
+                exitRate = (S_esc > 0.0 && S_all > 0.0)
+                    ? (c * sigmaA_bar * (S_esc / S_all))
+                    : 0.0;
+            }
+        }
+        if(!useBranchA)
+        {
+            D_phys = c / (3.0 * sigT0);
+            exitRate = (sigA0 > 0.0 && S_all > 0.0) ? (c * sigA0) : 0.0;
+        }
+        if(!(D_phys > 0.0) || !std::isfinite(D_phys))
+        {
+            return false;
+        }
+
+        double const tauLeak = SampleRandomWalkLeakTime(
+            owner_.randomWalk_->Tables(), owner_.lifecycleProcess_->randomUnitOpen(particle));
+        double const tLeakCo = tauLeak * rDiff * rDiff / D_phys;
+        double const tExitCo = (exitRate > 0.0)
+            ? (-std::log(owner_.lifecycleProcess_->randomUnitOpen(particle)) / exitRate)
+            : std::numeric_limits<double>::infinity();
+        double const tAdvCo = std::isfinite(tAdvLab)
+            ? (tAdvLab / gamma)
+            : std::numeric_limits<double>::infinity();
+        double const tCensusCo = particle.timeLeft / gamma;
+
+        enum { EV_LEAK, EV_EXIT, EV_ADV, EV_CENSUS };
+        int ev = EV_LEAK;
+        double dtCo = tLeakCo;
+        if(tExitCo < dtCo) { ev = EV_EXIT; dtCo = tExitCo; }
+        if(tAdvCo < dtCo) { ev = EV_ADV; dtCo = tAdvCo; }
+        if(tCensusCo <= dtCo) { ev = EV_CENSUS; dtCo = tCensusCo; }
+
+        double const dtLab = (ev == EV_CENSUS)
+            ? particle.timeLeft
+            : std::min(particle.timeLeft, gamma * dtCo);
+        if(!(dtLab > 0.0) || !std::isfinite(dtLab))
+        {
+            return false;
+        }
+
+        double const wCo = particle.weight * dopplerShift;
+        double const integratedEnergy = (gamma * wCo) * dtLab;
+        owner_.lifecycleProcess_->tallyRadiationEnergy(cellIndex, integratedEnergy);
+        if(owner_.parameters_.withEgTimeAvg)
+        {
+            if(useBranchA)
+            {
+                for(std::size_t g = 0; g < NumGroups; ++g)
+                {
+                    if(inTrapped[g] && Bg[g] > 0.0)
+                    {
+                        owner_.lifecycleProcess_->tallyGroupRadiationEnergy(
+                            cellIndex, g, integratedEnergy * (Bg[g] / B_T));
+                    }
+                }
+            }
+            else
+            {
+                owner_.lifecycleProcess_->tallyGroupRadiationEnergy(cellIndex, g0, integratedEnergy);
+            }
+        }
+
+        PointT const posDir = owner_.lifecycleProcess_->sampleRandomVelocity(cell, particle) * (1.0 / c);
+        double const disp = (ev == EV_LEAK)
+            ? rDiff
+            : (rDiff * SampleRandomWalkRadius(
+                  owner_.randomWalk_->Tables(), D_phys * dtCo / (rDiff * rDiff),
+                  owner_.lifecycleProcess_->randomUnitOpen(particle)));
+        PointT const oldLoc = particle.location;
+        PointT move = posDir * std::min(disp, rDiff);
+        if(vMag > 0.0)
+        {
+            move = move + cellVel * dtLab;
+        }
+        PointT const cellCenter = owner_.componentGrid().GetMeshPoint(cellIndex);
+        static constexpr double kNudge = 1.0e-6;
+        std::size_t const faceBegin = owner_.componentGridData().cellFaceOffsets[cellIndex];
+        std::size_t const faceEnd = owner_.componentGridData().cellFaceOffsets[cellIndex + 1];
+        double scale = 1.0;
+        bool contained = false;
+        for(int attempt = 0; attempt < 256; ++attempt)
+        {
+            PointT candidate = oldLoc + move * scale;
+            candidate = candidate * (1.0 - kNudge) + cellCenter * kNudge;
+            contained = true;
+            for(std::size_t fi = faceBegin; fi < faceEnd; ++fi)
+            {
+                double const d = ScalarProd(
+                    candidate - owner_.componentGridData().pointsOnFaces[fi],
+                    owner_.componentGridData().normals[fi]);
+                if(!(d > 0.0))
+                {
+                    contained = false;
+                    break;
+                }
+            }
+            if(contained)
+            {
+                particle.location = candidate;
+                break;
+            }
+            scale *= 0.9;
+        }
+        if(!contained)
+        {
+            particle.location = oldLoc;
+        }
+
+        auto sampleGroup = [&](auto &&weightFn, double totalWeight, std::size_t fallbackGroup) -> std::size_t
+        {
+            if(!(totalWeight > 0.0) || !std::isfinite(totalWeight))
+            {
+                return fallbackGroup;
+            }
+            double const target = owner_.lifecycleProcess_->randomUnitOpen(particle) * totalWeight;
+            double acc = 0.0;
+            std::size_t lastValid = fallbackGroup;
+            for(std::size_t g = 0; g < NumGroups; ++g)
+            {
+                double const w = weightFn(g);
+                if(w > 0.0)
+                {
+                    lastValid = g;
+                    acc += w;
+                    if(acc >= target)
+                    {
+                        return g;
+                    }
+                }
+            }
+            return lastValid;
+        };
+
+        double newCoFreq = coFreq;
+        if(useBranchA)
+        {
+            std::size_t newG = g0;
+            if(ev == EV_EXIT && S_esc > 0.0)
+            {
+                newG = sampleGroup(
+                    [&](std::size_t g) { return (!inTrapped[g]) ? (sigA[g] * Bg[g]) : 0.0; },
+                    S_esc, g0);
+            }
+            else if(ev == EV_LEAK)
+            {
+                newG = sampleGroup(
+                    [&](std::size_t g) { return (inTrapped[g] && sigT[g] > 0.0) ? (Bg[g] / sigT[g]) : 0.0; },
+                    invSigT_T, g0);
+            }
+            else
+            {
+                newG = sampleGroup(
+                    [&](std::size_t g) { return inTrapped[g] ? Bg[g] : 0.0; },
+                    B_T, g0);
+            }
+            newCoFreq = ddmc::SampleFrequencyInGroup(
+                owner_.energyBoundaries_.data(), NumGroups, newG,
+                owner_.lifecycleProcess_->randomUnitOpen(particle));
+        }
+        else if(ev == EV_EXIT && S_all > 0.0)
+        {
+            std::size_t const newG = sampleGroup(
+                [&](std::size_t g) { return sigA[g] * Bg[g]; },
+                S_all, g0);
+            newCoFreq = ddmc::SampleFrequencyInGroup(
+                owner_.energyBoundaries_.data(), NumGroups, newG,
+                owner_.lifecycleProcess_->randomUnitOpen(particle));
+        }
+        owner_.lifecycleProcess_->clampFrequencyToBounds(newCoFreq);
+
+        particle.frequency = newCoFreq;
+        particle.weight = wCo;
+        particle.velocity = owner_.lifecycleProcess_->sampleRandomVelocity(cell, particle);
+        if constexpr(radiation_imc_detail::has_member_velocity<CellT>::value)
+        {
+            if(useComoving && vMag > 0.0)
+            {
+                radiation_imc_detail::lorentzTransformToLab<PointT>(particle, cell, c);
+                owner_.lifecycleProcess_->clampFrequencyToBounds(particle.frequency);
+            }
+        }
+
+        particle.timeLeft = (ev == EV_CENSUS) ? 0.0 : std::max(0.0, particle.timeLeft - dtLab);
+        if(cellIndex < owner_.postProcessCompressionClockRate_.size())
+        {
+            owner_.advanceCompressionClock(
+                particle, owner_.postProcessCompressionClockRate_[cellIndex], dtLab);
+        }
+        ++owner_.rwStepCount_;
+        owner_.notePostProcessStochasticEvent(particle);
+        if(ev == EV_CENSUS)
+        {
+            if(owner_.parameters_.postProcess.enabled && owner_.observer_)
+            {
+                owner_.observer_->addTimedOutEnergy(particle.weight);
+            }
+            functionality.change = ParticleStatus::DONE;
+        }
+        else
+        {
+            functionality.change = ParticleStatus::NO_CELL_MOVE;
+        }
+        return true;
     }
 
 };

@@ -835,6 +835,14 @@ public:
                 // transported through thick layers and no packet is immortal.
                 owner_.factorFleck_[i] = 1.0;
             }
+            else if(owner_.postProcessForceFleckZero_)
+            {
+                // Radiative-equilibrium post-process (Lucy temperature
+                // relaxation): every absorption is immediately re-emitted
+                // isotropically and unpolarized so packet energy is
+                // conserved through the envelope.
+                owner_.factorFleck_[i] = 0.0;
+            }
             if(!std::isfinite(owner_.factorFleck_[i]) ||
                 owner_.factorFleck_[i] < 0.0 || owner_.factorFleck_[i] > 1.0)
             {
@@ -891,7 +899,8 @@ public:
         if(owner_.waveTransport_->GreyKernelEligible() ||
             owner_.waveTransport_->WaveIMCEligible() ||
             owner_.parameters_.withRandomWalk ||
-            owner_.parameters_.withDDMC)
+            owner_.parameters_.withDDMC ||
+            owner_.postProcessForceFleckZero_)
         {
             owner_.updateGridData();
         }
@@ -925,6 +934,8 @@ public:
         {
             owner_.ddmcFluxRhsIntegrated_.clear();
         }
+        owner_.postProcessImcClockExpiredSteps_ = 0;
+        owner_.ddmcEngine_->precomputePostProcessCompressionClockRates();
 
         if(owner_.parameters_.withCompton && !reuseComptonPrecompute)
         {
