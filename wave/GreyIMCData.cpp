@@ -125,6 +125,7 @@ GreyIMCViews<WaveVec3> GreyIMCData::Views(const double speedOfLight, const bool 
         ddmc.observerTimedOutEnergy = energies + ObserverTimedOutEnergy;
         ddmc.observerCutoffEnergy = energies + ObserverCutoffEnergy;
         ddmc.observerCompressionWork = energies + ObserverCompressionWork;
+        ddmc.observerCoreSinkEnergy = energies + ObserverCoreSinkEnergy;
     }
     ddmc.cellCount = cells;
     ddmc.compressionMaxDynamicalTimes = this->ddmcCompressionMaxDynamicalTimes_;
@@ -138,6 +139,7 @@ GreyIMCViews<WaveVec3> GreyIMCData::Views(const double speedOfLight, const bool 
     ddmc.enabled = this->ddmcEnabled_;
     ddmc.pgrwEnabled = this->ddmcPgrwEnabled_;
     ddmc.movingInterfaceCorrection = this->ddmcMovingInterfaceCorrection_;
+    ddmc.externalSourceAbsorbInward = this->ddmcExternalSourceAbsorbInward_ ? 1u : 0u;
 
     result.energyBoundaries = in(this->energyBoundaries_);
     result.spectralAbsorptionScale = in(this->spectralAbsorptionScale_);

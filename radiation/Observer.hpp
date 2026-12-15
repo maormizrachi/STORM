@@ -84,6 +84,21 @@ public:
     {
         (void) energy;
     }
+    // Energy absorbed inward across a Marshak core/CER boundary. Default: ignored.
+    virtual void addCoreSinkEnergy(double energy)
+    {
+        (void) energy;
+    }
+    // Signed comoving Compton energy work (net weight gain minus loss). Default: ignored.
+    virtual void addComptonWork(double energy)
+    {
+        (void) energy;
+    }
+    // Signed bulk-fluid Lorentz/Doppler energy work. Default: ignored.
+    virtual void addDopplerWork(double energy)
+    {
+        (void) energy;
+    }
     virtual void resetTallies() = 0;
     // Transport owns the polarization switch.  Observers that expose
     // polarization tallies may override this; other observers can ignore it.

@@ -126,6 +126,7 @@ struct DeviceView
     double *observerTimedOutEnergy = nullptr;
     double *observerCutoffEnergy = nullptr;
     double *observerCompressionWork = nullptr;
+    double *observerCoreSinkEnergy = nullptr;
     std::size_t cellCount = 0;
     double compressionMaxDynamicalTimes = std::numeric_limits<double>::infinity();
     double maximumInterfaceVelocityOverC = 0.0;
@@ -136,6 +137,7 @@ struct DeviceView
     std::uint8_t enabled = 0;
     std::uint8_t pgrwEnabled = 0;
     std::uint8_t movingInterfaceCorrection = 0;
+    std::uint8_t externalSourceAbsorbInward = 0;
 };
 
 template<typename PointT>
@@ -180,6 +182,7 @@ struct HostSnapshot
     bool enabled = false;
     bool pgrwEnabled = false;
     bool movingInterfaceCorrection = false;
+    bool externalSourceAbsorbInward = false;
 
     template<typename GridT>
     void Build(const std::vector<CellData<PointT>> &cells,
@@ -452,6 +455,8 @@ struct HostSnapshot
         result.pgrwEnabled = this->pgrwEnabled ? 1u : 0u;
         result.movingInterfaceCorrection =
             this->movingInterfaceCorrection ? 1u : 0u;
+        result.externalSourceAbsorbInward =
+            this->externalSourceAbsorbInward ? 1u : 0u;
         return result;
     }
 };

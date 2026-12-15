@@ -1,6 +1,7 @@
 #ifndef STORM_RADIATION_COMPTON_TABLE_BACKEND_HPP
 #define STORM_RADIATION_COMPTON_TABLE_BACKEND_HPP
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <memory>
@@ -43,6 +44,24 @@ public:
                              std::size_t sourceGroup,
                              std::size_t targetGroup,
                              std::vector<double> &cdf) const = 0;
+
+    // Allocation-free caller-buffer overload for hot transport loops. Returns
+    // the full CDF size; copies min(size, capacity) elements into `out`.
+    virtual std::size_t GetAngleCdf(double temperature,
+                                    std::size_t sourceGroup,
+                                    std::size_t targetGroup,
+                                    double *out,
+                                    std::size_t capacity) const
+    {
+        std::vector<double> tmp;
+        this->GetAngleCdf(temperature, sourceGroup, targetGroup, tmp);
+        std::size_t const n = (out != nullptr) ? std::min(tmp.size(), capacity) : 0;
+        for(std::size_t i = 0; i < n; ++i)
+        {
+            out[i] = tmp[i];
+        }
+        return tmp.size();
+    }
 
     virtual std::size_t GetAngleBinCount() const = 0;
 
@@ -122,6 +141,16 @@ public:
     {
         this->core_->GetAngleCdf(
             temperature, sourceGroup, targetGroup, cdf);
+    }
+
+    std::size_t GetAngleCdf(double temperature,
+                            std::size_t sourceGroup,
+                            std::size_t targetGroup,
+                            double *out,
+                            std::size_t capacity) const
+    {
+        return this->core_->GetAngleCdf(
+            temperature, sourceGroup, targetGroup, out, capacity);
     }
 
     std::size_t GetAngleBinCount() const

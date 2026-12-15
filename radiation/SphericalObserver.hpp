@@ -198,6 +198,9 @@ public:
     void addBoxEscapeEnergy(double energy) override { boxEscapeEnergy_ += energy; }
     void addTimedOutEnergy(double energy) override { timedOutEnergy_ += energy; }
     void addCutoffEnergy(double energy) override { cutoffEnergy_ += energy; }
+    void addCoreSinkEnergy(double energy) override { coreSinkEnergy_ += energy; }
+    void addComptonWork(double energy) override { comptonWork_ += energy; }
+    void addDopplerWork(double energy) override { dopplerWork_ += energy; }
 
     void resetTallies() override
     {
@@ -210,7 +213,8 @@ public:
         sourceCellEscape_.clear();
         sourceCellGroupEscape_.clear();
         emittedEnergy_ = emittedPositiveEnergy_ = emittedNegativeEnergy_ =
-            absorbedEnergy_ = boxEscapeEnergy_ = timedOutEnergy_ = cutoffEnergy_ = 0.0;
+            absorbedEnergy_ = boxEscapeEnergy_ = timedOutEnergy_ = cutoffEnergy_ =
+            coreSinkEnergy_ = comptonWork_ = dopplerWork_ = 0.0;
         totalCrossingEnergy_ = 0.0;
 #ifdef MONTECARLO_POLARIZATION
         std::fill(observerStokesQ_.begin(), observerStokesQ_.end(), 0.0);
@@ -249,6 +253,9 @@ public:
     double boxEscapeEnergy() const { return boxEscapeEnergy_; }
     double timedOutEnergy() const { return timedOutEnergy_; }
     double cutoffEnergy() const { return cutoffEnergy_; }
+    double coreSinkEnergy() const { return coreSinkEnergy_; }
+    double comptonWork() const { return comptonWork_; }
+    double dopplerWork() const { return dopplerWork_; }
     double totalCrossingEnergy() const { return totalCrossingEnergy_; }
 #ifdef MONTECARLO_POLARIZATION
     const std::vector<double> &stokesQ() const { return observerStokesQ_; }
@@ -362,6 +369,9 @@ private:
     double boxEscapeEnergy_ = 0.0;
     double timedOutEnergy_ = 0.0;
     double cutoffEnergy_ = 0.0;
+    double coreSinkEnergy_ = 0.0;
+    double comptonWork_ = 0.0;
+    double dopplerWork_ = 0.0;
     double totalCrossingEnergy_ = 0.0;
 #ifdef MONTECARLO_POLARIZATION
     std::vector<double> observerStokesQ_;

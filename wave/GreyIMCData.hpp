@@ -193,6 +193,7 @@ public:
         this->ddmcEnergies_.assign(DDMCEnergyNumber, 0.0);
         this->ddmcPgrwEnabled_ = snapshot.pgrwEnabled;
         this->ddmcMovingInterfaceCorrection_ = snapshot.movingInterfaceCorrection;
+        this->ddmcExternalSourceAbsorbInward_ = snapshot.externalSourceAbsorbInward;
         this->ddmcCompressionMaxDynamicalTimes_ = snapshot.compressionMaxDynamicalTimes;
         this->ddmcMaximumInterfaceVelocityOverC_ = snapshot.maximumInterfaceVelocityOverC;
         this->ddmcInterfaceTargetWeightRatio_ = snapshot.interfaceTargetWeightRatio;
@@ -206,6 +207,7 @@ public:
         this->ddmcEnabled_ = false;
         this->ddmcPgrwEnabled_ = false;
         this->ddmcMovingInterfaceCorrection_ = false;
+        this->ddmcExternalSourceAbsorbInward_ = false;
         this->ddmcCompressionMaxDynamicalTimes_ = std::numeric_limits<double>::infinity();
         this->ddmcCompressionClockRate_.clear();
         this->ddmcExternalSourceTemperature_.clear();
@@ -426,12 +428,17 @@ public:
     void AddObserverDDMCEnergies(double &absorbedEnergy,
                                  double &timedOutEnergy,
                                  double &cutoffEnergy,
-                                 double &compressionWork) const
+                                 double &compressionWork,
+                                 double *coreSinkEnergy = nullptr) const
     {
         absorbedEnergy += this->Count(this->ddmcEnergies_, ObserverAbsorbedEnergy);
         timedOutEnergy += this->Count(this->ddmcEnergies_, ObserverTimedOutEnergy);
         cutoffEnergy += this->Count(this->ddmcEnergies_, ObserverCutoffEnergy);
         compressionWork += this->Count(this->ddmcEnergies_, ObserverCompressionWork);
+        if(coreSinkEnergy != nullptr)
+        {
+            *coreSinkEnergy += this->Count(this->ddmcEnergies_, ObserverCoreSinkEnergy);
+        }
     }
 
     void AddPostProcessSplitSkipped(std::size_t &skippedResident,
@@ -468,7 +475,7 @@ private:
         ExternalSourceThermalizedEnergy, ExternalSourceToIMCEnergy,
         CompressionCutoffEnergy, CompressionWorkGain, CompressionWorkLoss,
         ObserverAbsorbedEnergy, ObserverTimedOutEnergy, ObserverCutoffEnergy,
-        ObserverCompressionWork, DDMCEnergyNumber
+        ObserverCompressionWork, ObserverCoreSinkEnergy, DDMCEnergyNumber
     };
     // The tallies the transport adds to, zeroed where the loops run (Tally::Census zeroes the per-cell census)
     enum class Tally
@@ -577,6 +584,7 @@ private:
     bool ddmcEnabled_ = false;
     bool ddmcPgrwEnabled_ = false;
     bool ddmcMovingInterfaceCorrection_ = false;
+    bool ddmcExternalSourceAbsorbInward_ = false;
     VOLT::vector<double> postProcessImportance_;
     VOLT::vector<double> postProcessGroupMaxWeight_;
     VOLT::vector<double> postProcessShadowMaxWeight_;

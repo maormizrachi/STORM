@@ -310,6 +310,9 @@ public:
         // sum to `luminosity`; either every emitting face carries them or
         // none does (setPostProcessExternalSources).
         GroupArray groupLuminosity{};
+        // Per-face frozen snapshot radiation temperature (K). <= 0 falls back
+        // to the cell-level spectrum temperature map or cell gas temperature.
+        double spectrumTemperature = 0.0;
     };
 
     RadiationIMC(const GridT &grid,
@@ -995,6 +998,47 @@ public:
     {
         this->parameters_.ddmcExternalSourceMinFaceOpticalDepth = tau;
     }
+    inline void setPostProcessExternalSourceAbsorbInward(bool enable)
+    {
+        this->postProcessExternalSourceAbsorbInward_ = enable;
+    }
+    inline bool hasPostProcessExternalSourceAbsorbInward(void) const
+    {
+        return this->postProcessExternalSourceAbsorbInward_;
+    }
+    inline void setPostProcessFleckZeroMask(std::vector<std::uint8_t> mask)
+    {
+        this->postProcessFleckZeroMask_ = std::move(mask);
+        if(!this->postProcessFleckZeroMask_.empty() && !this->randomWalk_)
+        {
+            this->randomWalk_ = std::make_unique<RandomWalk>();
+        }
+    }
+    inline std::vector<std::uint8_t> const &getPostProcessFleckZeroMask(void) const
+    {
+        return this->postProcessFleckZeroMask_;
+    }
+    inline void setPostProcessEffectiveElectronTemperatures(std::vector<double> temperatures)
+    {
+        this->postProcessEffectiveElectronTemperatures_ = std::move(temperatures);
+    }
+    inline std::vector<double> const &getPostProcessEffectiveElectronTemperatures(void) const
+    {
+        return this->postProcessEffectiveElectronTemperatures_;
+    }
+    inline void setPostProcessComptonGroupEnergies(std::vector<GroupArray> groupEnergies)
+    {
+        this->postProcessComptonGroupEnergies_ = std::move(groupEnergies);
+    }
+    inline std::vector<GroupArray> const &getPostProcessComptonGroupEnergies(void) const
+    {
+        return this->postProcessComptonGroupEnergies_;
+    }
+    inline void setPostProcessStratifiedBudget(double faceFraction, std::size_t totalPackets)
+    {
+        this->postProcessStratifiedFaceFraction_ = faceFraction;
+        this->postProcessStratifiedTotalPackets_ = totalPackets;
+    }
     // Volume-emission bookkeeping from the last generateParticles call.
     inline double getLastVolumeEmissionEnergy(void) const { return this->lastVolumeEmissionEnergy_; }
     inline std::size_t getLastVolumeEmissionCells(void) const { return this->lastVolumeEmissionCells_; }
@@ -1097,6 +1141,12 @@ private:
     std::vector<PostProcessExternalSource> postProcessExternalSources_;
     bool postProcessVolumeEmission_ = false;
     bool postProcessForceFleckZero_ = false;
+    bool postProcessExternalSourceAbsorbInward_ = false;
+    std::vector<std::uint8_t> postProcessFleckZeroMask_;
+    std::vector<double> postProcessEffectiveElectronTemperatures_;
+    std::vector<GroupArray> postProcessComptonGroupEnergies_;
+    double postProcessStratifiedFaceFraction_ = 0.0;
+    std::size_t postProcessStratifiedTotalPackets_ = 0;
     // Burn-in (base) allocation gives every emitting cell exactly
     // newPhotonsPerCell packets instead of an energy-proportional count.
     bool postProcessVolumeEmissionExactBase_ = false;

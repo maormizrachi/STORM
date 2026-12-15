@@ -41,6 +41,26 @@ struct has_member_group_energy : std::false_type {};
 template<typename T>
 struct has_member_group_energy<T, std::void_t<decltype(std::declval<const T &>().Eg)>> : std::true_type {};
 
+template<typename OpacityT, typename CellT, typename = void>
+struct has_calc_free_electrons_per_amu : std::false_type {};
+
+template<typename OpacityT, typename CellT>
+struct has_calc_free_electrons_per_amu<
+    OpacityT,
+    CellT,
+    std::void_t<decltype(std::declval<const OpacityT &>().CalcFreeElectronsPerAmu(
+        std::declval<const CellT &>()))>> : std::true_type {};
+
+template<typename OpacityT, typename CellT, typename = void>
+struct has_calc_free_electrons_per_amu_at_temperature : std::false_type {};
+
+template<typename OpacityT, typename CellT>
+struct has_calc_free_electrons_per_amu_at_temperature<
+    OpacityT,
+    CellT,
+    std::void_t<decltype(std::declval<const OpacityT &>().CalcFreeElectronsPerAmuAtTemperature(
+        std::declval<const CellT &>(), std::declval<double>()))>> : std::true_type {};
+
 inline const std::vector<double> &emptyDoubleVector()
 {
     static const std::vector<double> empty;
