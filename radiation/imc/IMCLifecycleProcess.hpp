@@ -947,10 +947,10 @@ public:
         {
             owner_.updateGridData();
         }
+        owner_.rwStepCount_ = 0;
         if(owner_.parameters_.withRandomWalk)
         {
             owner_.randomWalkProcess_->precomputeRandomWalkData();
-            owner_.rwStepCount_ = 0;
         }
         if(owner_.parameters_.withDDMC)
         {

@@ -465,6 +465,8 @@ public:
                  owner_.parameters_.postProcess.useCellVelocities &&
                  owner_.parameters_.withRandomWalk) &&
                !owner_.postProcessExternalSourceMode_ &&
+               !owner_.postProcessForceFleckZero_ &&
+               owner_.postProcessFleckZeroMask_.empty() &&
                !owner_.observer_ &&
                !owner_.polarizationEnabled();
 #endif
@@ -608,6 +610,8 @@ public:
                  owner_.parameters_.postProcess.useCellVelocities &&
                  owner_.parameters_.withRandomWalk) &&
                !owner_.postProcessExternalSourceMode_ &&
+               !owner_.postProcessForceFleckZero_ &&
+               owner_.postProcessFleckZeroMask_.empty() &&
                !owner_.observer_ &&
                !owner_.polarizationEnabled();
     }
@@ -620,6 +624,8 @@ public:
         return owner_.parameters_.withDDMC &&
                !owner_.parameters_.withCompton &&
                !owner_.postProcessExternalSourceMode_ &&
+               !owner_.postProcessForceFleckZero_ &&
+               owner_.postProcessFleckZeroMask_.empty() &&
                !owner_.observer_ &&
                !owner_.polarizationEnabled() &&
                ddmcThermalSamplingEligible_ && this->PortableSpectralEligible();
@@ -633,6 +639,8 @@ public:
 #else
         return owner_.parameters_.withDDMC &&
                !owner_.parameters_.withCompton &&
+               !owner_.postProcessForceFleckZero_ &&
+               owner_.postProcessFleckZeroMask_.empty() &&
                !owner_.polarizationEnabled() &&
                !(owner_.parameters_.postProcess.enabled &&
                  owner_.parameters_.postProcess.useCellVelocities &&

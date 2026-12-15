@@ -62,6 +62,14 @@ public:
     virtual Crossing nextOutwardCrossing(const PointT &position,
                                          const PointT &velocity,
                                          double maxTime) const = 0;
+    // Conservative lower bound on Euclidean distance from `position` to the
+    // observer surface. Used by cell-local sphere acceleration to avoid
+    // stepping across the observer surface without recording a crossing.
+    virtual double minDistanceToSurface(const PointT &position) const
+    {
+        (void) position;
+        return std::numeric_limits<double>::infinity();
+    }
     virtual void recordCrossing(const CrossingRecord &record) = 0;
     virtual void addEmittedEnergy(double energy) = 0;
     // Optional decomposition for signed source diagnostics.  The default is

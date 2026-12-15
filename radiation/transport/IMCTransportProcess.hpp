@@ -1514,7 +1514,15 @@ private:
         {
             return false;
         }
-        double const Ro = owner_.randomWalkProcess_->computeMinDistanceToFaces(cellIndex, particle.location);
+        double Ro = owner_.randomWalkProcess_->computeMinDistanceToFaces(cellIndex, particle.location);
+        if(owner_.observer_)
+        {
+            double const obsDist = owner_.observer_->minDistanceToSurface(particle.location);
+            if(std::isfinite(obsDist))
+            {
+                Ro = std::min(Ro, obsDist);
+            }
+        }
         if(!(Ro > 0.0) || !std::isfinite(Ro))
         {
             return false;
@@ -1562,7 +1570,7 @@ private:
 
         // Split inscribed sphere between diffusive step (rDiff) and fluid
         // advection (vMag * dtLab <= 0.5 * roSafe) so oldLoc + move stays
-        // strictly inside the Voronoi cell.
+        // strictly inside the Voronoi cell and clear of any observer surface.
         double const roSafe = 0.995 * Ro;
         double const rDiff = (vMag > 0.0) ? (0.5 * roSafe) : roSafe;
         double const tAdvLab = (vMag > 0.0)
@@ -1623,21 +1631,28 @@ private:
         {
             for(std::size_t g = 0; g < NumGroups; ++g)
             {
-                if(inTrapped[g] && Bg[g] > 0.0 && sigT[g] > 0.0)
+                if(inTrapped[g])
                 {
-                    B_T += Bg[g];
-                    S_T += sigA[g] * Bg[g];
-                    invSigT_T += Bg[g] / sigT[g];
+                    if(Bg[g] > 0.0 && sigT[g] > 0.0)
+                    {
+                        B_T += Bg[g];
+                        S_T += sigA[g] * Bg[g];
+                        invSigT_T += Bg[g] / sigT[g];
+                    }
+                }
+                else
+                {
+                    S_esc += sigA[g] * Bg[g];
                 }
             }
-            S_esc = std::max(0.0, S_all - S_T);
+            double const S_total = S_T + S_esc;
             if(B_T > 0.0 && S_T > 0.0 && invSigT_T > 0.0)
             {
                 useBranchA = true;
                 double const sigmaA_bar = S_T / B_T;
                 D_phys = (c / 3.0) * (invSigT_T / B_T);
-                exitRate = (S_esc > 0.0 && S_all > 0.0)
-                    ? (c * sigmaA_bar * (S_esc / S_all))
+                exitRate = (S_esc > 0.0 && S_total > 0.0)
+                    ? (c * sigmaA_bar * (S_esc / S_total))
                     : 0.0;
             }
         }
@@ -1771,6 +1786,19 @@ private:
             return lastValid;
         };
 
+        auto sampleFreqStrictlyInGroup = [&](std::size_t g) -> double
+        {
+            double f = ddmc::SampleFrequencyInGroup(
+                owner_.energyBoundaries_.data(), NumGroups, g,
+                owner_.lifecycleProcess_->randomUnitOpen(particle));
+            double const hi = std::nextafter(owner_.energyBoundaries_[g + 1], owner_.energyBoundaries_[g]);
+            if(f > hi)
+            {
+                f = hi;
+            }
+            return f;
+        };
+
         double newCoFreq = coFreq;
         if(useBranchA)
         {
@@ -1793,18 +1821,14 @@ private:
                     [&](std::size_t g) { return inTrapped[g] ? Bg[g] : 0.0; },
                     B_T, g0);
             }
-            newCoFreq = ddmc::SampleFrequencyInGroup(
-                owner_.energyBoundaries_.data(), NumGroups, newG,
-                owner_.lifecycleProcess_->randomUnitOpen(particle));
+            newCoFreq = sampleFreqStrictlyInGroup(newG);
         }
         else if(ev == EV_EXIT && S_all > 0.0)
         {
             std::size_t const newG = sampleGroup(
                 [&](std::size_t g) { return sigA[g] * Bg[g]; },
                 S_all, g0);
-            newCoFreq = ddmc::SampleFrequencyInGroup(
-                owner_.energyBoundaries_.data(), NumGroups, newG,
-                owner_.lifecycleProcess_->randomUnitOpen(particle));
+            newCoFreq = sampleFreqStrictlyInGroup(newG);
         }
         owner_.lifecycleProcess_->clampFrequencyToBounds(newCoFreq);
 

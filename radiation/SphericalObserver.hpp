@@ -100,6 +100,11 @@ public:
 #endif
     }
 
+    double minDistanceToSurface(const PointT &position) const override
+    {
+        return std::abs(fallback::abs(position - center_) - radius_);
+    }
+
     Crossing nextOutwardCrossing(const PointT &position,
                                  const PointT &velocity,
                                  double maxTime) const override
