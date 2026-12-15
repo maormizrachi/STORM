@@ -211,6 +211,16 @@ std::size_t apply(ParticleT &particle,
     {
         importance = std::max(importance, groupWindow.importanceFloor);
     }
+    // Packets upscattered above their initial weight (e.g. Compton upscatter)
+    // inside passive (importance == 0) cells must still split immediately.
+    bool const upscatteredPacket =
+        (std::abs(particle.initialWeight) > 0.0) &&
+        (weight > 1.05 * std::abs(particle.initialWeight));
+    if(validCell && upscatteredPacket)
+    {
+        double const floorVal = groupWindow.active ? groupWindow.importanceFloor : 0.0;
+        importance = std::max(importance, std::max(floorVal, 0.1));
+    }
     bool const byGroup = groupWindow.active || groupWindow.provenance;
     std::size_t const group = byGroup
         ? std::min<std::size_t>(static_cast<std::size_t>(labGroup(particle.frequency)), NumGroups - 1) : 0;

@@ -364,6 +364,10 @@ if(BUILD_TESTING)
     add_executable(storm_polarized_thomson_kernel_test tests/polarized_thomson_kernel_test.cpp)
     target_link_libraries(storm_polarized_thomson_kernel_test PRIVATE storm)
     add_test(NAME storm_polarized_thomson_kernel_test COMMAND storm_polarized_thomson_kernel_test)
+
+    add_executable(storm_klein_nishina_polarization_test tests/klein_nishina_polarization_test.cpp)
+    target_link_libraries(storm_klein_nishina_polarization_test PRIVATE storm)
+    add_test(NAME storm_klein_nishina_polarization_test COMMAND storm_klein_nishina_polarization_test)
   endif()
 
   add_executable(storm_postprocess_weight_split_test tests/postprocess_weight_split_test.cpp)
@@ -377,6 +381,14 @@ if(BUILD_TESTING)
   add_executable(storm_ddmc_interface_test tests/ddmc_interface_test.cpp)
   target_link_libraries(storm_ddmc_interface_test PRIVATE storm)
   add_test(NAME storm_ddmc_interface_test COMMAND storm_ddmc_interface_test)
+
+  add_executable(storm_ddmc_compton_step_test tests/ddmc_compton_step_test.cpp)
+  target_link_libraries(storm_ddmc_compton_step_test PRIVATE storm)
+  add_test(NAME storm_ddmc_compton_step_test COMMAND storm_ddmc_compton_step_test)
+
+  add_executable(storm_compton_exact_ddmc_split_test tests/compton_exact_ddmc_split_test.cpp)
+  target_link_libraries(storm_compton_exact_ddmc_split_test PRIVATE storm)
+  add_test(NAME storm_compton_exact_ddmc_split_test COMMAND storm_compton_exact_ddmc_split_test)
 
   add_test(NAME storm_mpi_launcher_config_test
     COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_mpi_from_cmake_test.sh"

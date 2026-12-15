@@ -139,9 +139,9 @@ struct SpectralTableOpacityPolicy
 
     template<typename ParticleT, typename ViewsT>
     VOLT_INLINE_FUNCTION
-    void TallyGroupRadiation(const ParticleT &particle, const ViewsT &views, const std::size_t cellIndex, const IMCOpacityState &, const double integratedEnergy) const
+    void TallyGroupRadiation(const ParticleT &, const ViewsT &views, const std::size_t cellIndex, const IMCOpacityState &opacityState, const double integratedEnergy) const
     {
-        const std::size_t group = FindGroup(views, particle.frequency);
+        const std::size_t group = opacityState.group;
         if(views.pendingGroupRadiationEnergy == nullptr or group >= views.groupCount)
         {
             return;
@@ -280,7 +280,8 @@ VOLT_INLINE_FUNCTION TransportResult AdvanceIMC(ParticleT &particle, ColdT &cold
             -weightExpFactor * particle.weight * particle.velocity.y * inverseC2,
             -weightExpFactor * particle.weight * particle.velocity.z * inverseC2);
     ::STORM::transport::AccumulateEnergy(views, views.pendingRadiationEnergy[cellIndex], integratedEnergy);
-    opacity.TallyGroupRadiation(particle, views, cellIndex, opacityState, integratedEnergy);
+    const double groupIntegratedEnergy = useComoving ? (integratedEnergy * dopplerShift) : integratedEnergy;
+    opacity.TallyGroupRadiation(particle, views, cellIndex, opacityState, groupIntegratedEnergy);
 
     particle.weight *= 1.0 + weightExpFactor;
     if(VOLT::Abs(particle.weight) < particle.initialWeight * views.weightCutoffFraction)

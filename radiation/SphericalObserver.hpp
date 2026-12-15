@@ -45,6 +45,10 @@ public:
         double timedOutEnergy = 0.0;
         double cutoffEnergy = 0.0;
         double totalCrossingEnergy = 0.0;
+        double compressionWork = 0.0;
+        double coreSinkEnergy = 0.0;
+        double comptonWork = 0.0;
+        double dopplerWork = 0.0;
     };
 
     SphericalObserver(PointT center,
@@ -198,6 +202,7 @@ public:
     void addBoxEscapeEnergy(double energy) override { boxEscapeEnergy_ += energy; }
     void addTimedOutEnergy(double energy) override { timedOutEnergy_ += energy; }
     void addCutoffEnergy(double energy) override { cutoffEnergy_ += energy; }
+    void addCompressionWork(double energy) override { compressionWork_ += energy; }
     void addCoreSinkEnergy(double energy) override { coreSinkEnergy_ += energy; }
     void addComptonWork(double energy) override { comptonWork_ += energy; }
     void addDopplerWork(double energy) override { dopplerWork_ += energy; }
@@ -214,7 +219,7 @@ public:
         sourceCellGroupEscape_.clear();
         emittedEnergy_ = emittedPositiveEnergy_ = emittedNegativeEnergy_ =
             absorbedEnergy_ = boxEscapeEnergy_ = timedOutEnergy_ = cutoffEnergy_ =
-            coreSinkEnergy_ = comptonWork_ = dopplerWork_ = 0.0;
+            compressionWork_ = coreSinkEnergy_ = comptonWork_ = dopplerWork_ = 0.0;
         totalCrossingEnergy_ = 0.0;
 #ifdef MONTECARLO_POLARIZATION
         std::fill(observerStokesQ_.begin(), observerStokesQ_.end(), 0.0);
@@ -226,7 +231,8 @@ public:
     {
         return Snapshot{observerEnergy_, groupEnergy(), crossingCount_, emittedEnergy_,
                         emittedPositiveEnergy_, emittedNegativeEnergy_, absorbedEnergy_,
-                        boxEscapeEnergy_, timedOutEnergy_, cutoffEnergy_, totalCrossingEnergy_};
+                        boxEscapeEnergy_, timedOutEnergy_, cutoffEnergy_, totalCrossingEnergy_,
+                        compressionWork_, coreSinkEnergy_, comptonWork_, dopplerWork_};
     }
 
     const std::vector<PointT> &directions() const { return directions_; }
@@ -253,6 +259,7 @@ public:
     double boxEscapeEnergy() const { return boxEscapeEnergy_; }
     double timedOutEnergy() const { return timedOutEnergy_; }
     double cutoffEnergy() const { return cutoffEnergy_; }
+    double compressionWork() const { return compressionWork_; }
     double coreSinkEnergy() const { return coreSinkEnergy_; }
     double comptonWork() const { return comptonWork_; }
     double dopplerWork() const { return dopplerWork_; }
@@ -369,6 +376,7 @@ private:
     double boxEscapeEnergy_ = 0.0;
     double timedOutEnergy_ = 0.0;
     double cutoffEnergy_ = 0.0;
+    double compressionWork_ = 0.0;
     double coreSinkEnergy_ = 0.0;
     double comptonWork_ = 0.0;
     double dopplerWork_ = 0.0;

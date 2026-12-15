@@ -989,6 +989,10 @@ public:
     inline void setPostProcessPolarizationEnabled(bool enable)
     {
         this->parameters_.postProcess.polarization.enabled = enable;
+        if(this->observer_)
+        {
+            this->observer_->setPolarizationEnabled(this->polarizationEnabled());
+        }
     }
     inline void setDDMCMinCellOpticalDepth(double tau)
     {

@@ -3,8 +3,19 @@
 
 #include "../DirectionSampling.hpp"
 #include "../imc/IMCComponentBase.hpp"
+#include "DDMCComptonStep.hpp"
 
 namespace STORM::radiation_imc_detail {
+
+template<typename ObsProcT, typename CellT, typename SourceT, typename ParticleT, typename = void>
+struct has_external_source_reflection_frequency : std::false_type {};
+
+template<typename ObsProcT, typename CellT, typename SourceT, typename ParticleT>
+struct has_external_source_reflection_frequency<
+    ObsProcT, CellT, SourceT, ParticleT,
+    std::void_t<decltype(std::declval<ObsProcT &>().samplePostProcessExternalSourceReflectionFrequency(
+        std::declval<const CellT &>(), std::declval<const SourceT &>(), std::declval<ParticleT &>()))>>
+    : std::true_type {};
 
 template<typename Owner>
 class DDMCEngine final : public IMCComponentBase<Owner>
@@ -84,7 +95,24 @@ public:
         }
     }
 
-    double computeDDMCFaceDiffusionCoefficient(const CellT &cell, double faceTemperature, std::size_t groupCutoff) const
+    double effectiveElectronTemperature(std::size_t cellIndex, const CellT &cell) const
+    {
+        if(cellIndex < owner_.postProcessEffectiveElectronTemperatures_.size())
+        {
+            double const tEff = owner_.postProcessEffectiveElectronTemperatures_[cellIndex];
+            if(tEff > 0.0 && std::isfinite(tEff))
+            {
+                return tEff;
+            }
+        }
+        return cell.temperature;
+    }
+
+    double computeDDMCFaceDiffusionCoefficient(
+        const CellT &cell,
+        double faceTemperature,
+        std::size_t groupCutoff,
+        std::size_t cellIndex = std::numeric_limits<std::size_t>::max()) const
     {
         if(!(faceTemperature > 0.0) || !std::isfinite(faceTemperature))
         {
@@ -102,12 +130,22 @@ public:
             const GroupArray energyCenters = owner_.opacity_->getEnergyCenters(owner_.energyBoundaries_);
             const std::size_t cutoff = std::min(groupCutoff, NumGroups);
             const double kT = units::k_boltz * faceTemperature;
+            bool const useComptonScat = owner_.parameters_.withCompton &&
+                cellIndex < owner_.comptonData_.size() &&
+                owner_.comptonData_[cellIndex].active;
+            if(owner_.parameters_.withCompton && !useComptonScat)
+            {
+                return 0.0;
+            }
             double totalBandMass = 0.0;
             double weightedInverseOpacity = 0.0;
             for(std::size_t group = 0; group < cutoff; ++group)
             {
                 const double absorption = owner_.opacity_->CalcAbsorptionOpacityAtTemperature(cell, energyCenters[group], faceTemperature);
-                const double scattering = owner_.opacity_->CalcScatteringOpacityAtTemperature(cell, energyCenters[group], faceTemperature);
+                const double scattering = useComptonScat
+                    ? std::max(0.0, owner_.comptonData_[cellIndex].comptonOutRate[group] +
+                                    owner_.comptonData_[cellIndex].comptonInGroupRate[group])
+                    : owner_.opacity_->CalcScatteringOpacityAtTemperature(cell, energyCenters[group], faceTemperature);
                 const double sigmaTotal = absorption + scattering;
                 const double bandMass = ddmc::PlanckBandMass(owner_.energyBoundaries_, kT, group, group + 1);
                 if(!(sigmaTotal > 0.0) or not std::isfinite(sigmaTotal) or not (bandMass >= 0.0) or not std::isfinite(bandMass))
@@ -280,23 +318,36 @@ public:
             if(owner_.parameters_.withMultigroupDDMC and owner_.parameters_.withMultigroupOpacity)
             {
                 GroupArray energyCenters = owner_.opacity_->getEnergyCenters(owner_.energyBoundaries_);
-                double kT = units::k_boltz * cell.temperature;
+                double const cellTemp = this->effectiveElectronTemperature(i, cell);
+                double kT = units::k_boltz * cellTemp;
                 if(kT <= 0.0)
                 {
                     data.eligibilityReason = ddmc::EligibilityReason::InvalidThermalState;
                     continue;
                 }
+                bool const useComptonDDMC = owner_.parameters_.withCompton &&
+                    i < owner_.comptonData_.size() &&
+                    owner_.comptonData_[i].active;
+                double const fCell = owner_.factorFleck_[i];
                 double totalBgDiff = 0.0;
                 double totalSigABg = 0.0;
                 double sumBgSigADiff = 0.0;
                 double sumBgSigTDiff = 0.0;
                 double sumBgOverSigTDiff = 0.0;
+                double unifSigADiff = 0.0;
+                double unifSigTDiff = 0.0;
+                double unifOverSigTDiff = 0.0;
                 std::size_t cutoff = 0;
                 bool foundNonDiffusive = false;
                 for(std::size_t g = 0; g < NumGroups; ++g)
                 {
-                    double sigA_g = owner_.opacity_->CalcAbsorptionOpacity(cell, energyCenters[g]);
-                    double scatOp_g = owner_.opacity_->CalcScatteringOpacity(cell, energyCenters[g]);
+                    double sigA_g = useComptonDDMC
+                        ? owner_.comptonData_[i].absorptionOpacity[g]
+                        : owner_.opacity_->CalcAbsorptionOpacity(cell, energyCenters[g]);
+                    double scatOp_g = useComptonDDMC
+                        ? std::max(0.0, owner_.comptonData_[i].comptonOutRate[g] +
+                                        owner_.comptonData_[i].comptonInGroupRate[g])
+                        : owner_.opacity_->CalcScatteringOpacity(cell, energyCenters[g]);
                     if(not std::isfinite(sigA_g) or sigA_g < 0.0 or not std::isfinite(scatOp_g) or scatOp_g < 0.0)
                     {
                         StormError eo("RadiationIMC DDMC precompute received an invalid multigroup opacity");
@@ -309,7 +360,12 @@ public:
                     double sigT_g = sigA_g + scatOp_g;
                     double Bg = ddmc::PlanckBandMass(owner_.energyBoundaries_, kT, g, g + 1);
                     totalSigABg += sigA_g * Bg;
+                    double const omegaEff_g = (fCell * sigA_g > 0.0)
+                        ? (scatOp_g / (fCell * sigA_g + scatOp_g))
+                        : 1.0;
+                    bool const albedoOk = !useComptonDDMC || (omegaEff_g >= 0.9);
                     if(not foundNonDiffusive &&
+                        albedoOk &&
                         g < owner_.parameters_.ddmcMaxGroupCutoff &&
                         sigT_g * meanChordLength >= owner_.parameters_.ddmcMinCellOpticalDepth)
                     {
@@ -317,9 +373,12 @@ public:
                         totalBgDiff += Bg;
                         sumBgSigADiff += Bg * sigA_g;
                         sumBgSigTDiff += Bg * sigT_g;
+                        unifSigADiff += sigA_g;
+                        unifSigTDiff += sigT_g;
                         if(sigT_g > 0.0)
                         {
                             sumBgOverSigTDiff += Bg / sigT_g;
+                            unifOverSigTDiff += 1.0 / sigT_g;
                         }
                     }
                     else
@@ -327,14 +386,27 @@ public:
                         foundNonDiffusive = true;
                     }
                 }
-                if(cutoff > 0 and totalBgDiff > 0.0)
+                if(cutoff > 0 && (totalBgDiff > 0.0 || useComptonDDMC))
                 {
                     data.groupCutoff = cutoff;
-                    data.sigmaA = sumBgSigADiff / totalBgDiff;
-                    data.sigmaT = sumBgSigTDiff / totalBgDiff;
+                    if(totalBgDiff > 0.0)
+                    {
+                        data.sigmaA = sumBgSigADiff / totalBgDiff;
+                        data.sigmaT = sumBgSigTDiff / totalBgDiff;
+                        data.sigmaDiffusion = ddmc::RosselandOpacityFromBandSums(
+                            totalBgDiff, sumBgOverSigTDiff);
+                        data.gamma = (totalSigABg > 0.0) ? sumBgSigADiff / totalSigABg : 1.0;
+                    }
+                    else
+                    {
+                        double const invCut = 1.0 / static_cast<double>(cutoff);
+                        data.sigmaA = unifSigADiff * invCut;
+                        data.sigmaT = unifSigTDiff * invCut;
+                        data.sigmaDiffusion = ddmc::RosselandOpacityFromBandSums(
+                            static_cast<double>(cutoff), unifOverSigTDiff);
+                        data.gamma = 1.0;
+                    }
                     data.sigmaEnergyAbs = data.sigmaA;
-                    data.sigmaDiffusion = ddmc::RosselandOpacityFromBandSums(
-                        totalBgDiff, sumBgOverSigTDiff);
                     // With F_g = -(c/3 kappa_g) grad E_g and E_g proportional
                     // to b_g, the band force sum_g kappa_g F_g / c equals
                     // kappa_R F / c for the band flux F, so the force uses the
@@ -345,7 +417,6 @@ public:
                     data.sigmaGroupExit = data.sigmaT;
                     data.diffusionCoefficient = data.sigmaDiffusion > 0.0
                         ? owner_.lightSpeed() / (3.0 * data.sigmaDiffusion) : 0.0;
-                    data.gamma = (totalSigABg > 0.0)? sumBgSigADiff / totalSigABg : 1.0;
                     data.eligible = data.sigmaParticleGate > 0.0 and
                                     data.sigmaParticleGate * meanChordLength >= owner_.parameters_.ddmcMinCellOpticalDepth and
                                     data.diffusionCoefficient > 0.0;
@@ -640,9 +711,14 @@ public:
                     double const sourceDistanceToFace = std::abs(ScalarProd(
                         owner_.componentGrid().FaceCM(faceIdx) - cellCenter, sourceNormal));
                     double const area = owner_.componentGrid().GetArea(faceIdx);
-                    double const boundaryRate = ddmc::BoundaryLeakRate(
-                        area, volume, data.sigmaDiffusion,
-                        sourceDistanceToFace, owner_.lightSpeed());
+                    double const boundaryRate = owner_.postProcessExternalSourceAbsorbInward_
+                        ? ddmc::InterfaceBoundaryLeakRate(
+                              area, volume, data.sigmaDiffusion,
+                              data.singleScatterAlbedo, sourceDistanceToFace,
+                              owner_.lightSpeed())
+                        : ddmc::BoundaryLeakRate(
+                              area, volume, data.sigmaDiffusion,
+                              sourceDistanceToFace, owner_.lightSpeed());
                     if(!(boundaryRate > 0.0) || !std::isfinite(boundaryRate))
                     {
                         throw StormError(
@@ -840,18 +916,19 @@ public:
                     {
                         const double faceTemperature =
                             ddmc::RadiationTemperatureAverage(
-                                owner_.cells_[i].temperature,
-                                owner_.cells_[nextCellIndex].temperature);
+                                this->effectiveElectronTemperature(i, owner_.cells_[i]),
+                                this->effectiveElectronTemperature(nextCellIndex, owner_.cells_[nextCellIndex]));
                         const double sourceFaceDiffusion =
                             this->computeDDMCFaceDiffusionCoefficient(
                                 owner_.cells_[i], faceTemperature,
-                                data.groupCutoff);
+                                data.groupCutoff, i);
                         const double targetFaceDiffusion =
                             this->computeDDMCFaceDiffusionCoefficient(
                                 owner_.cells_[nextCellIndex],
                                 faceTemperature,
                                 owner_.ddmcPointGroupCutoff_[
-                                    nextCellIndex]);
+                                    nextCellIndex],
+                                nextCellIndex);
                         if(sourceFaceDiffusion > 0.0 &&
                             targetFaceDiffusion > 0.0)
                         {
@@ -1230,6 +1307,18 @@ public:
         bool convertedIncomingToComoving = false;
         bool const useComovingFrame = comovingFrameActive();
 
+        auto recordDopplerWork = [&](double weightBefore, double weightAfter)
+        {
+            if(owner_.parameters_.postProcess.enabled && owner_.observer_)
+            {
+                double const work = weightAfter - weightBefore;
+                if(work != 0.0)
+                {
+                    owner_.observer_->addDopplerWork(work);
+                }
+            }
+        };
+
         auto finalizePolarization = [&](const PointT &finalVelocity)
         {
     #ifdef MONTECARLO_POLARIZATION
@@ -1254,7 +1343,7 @@ public:
         // complete lab-frame IMC packet before returning false to the caller.
         auto exitDDMCToTransport = [&](bool sampleDirection)
         {
-            if(!packetInDDMC && !convertedIncomingToComoving)
+            if(!packetInDDMC && !convertedIncomingToComoving && !particle.radiationState.isDDMC())
             {
                 return;
             }
@@ -1279,9 +1368,11 @@ public:
             {
                 if constexpr(radiation_imc_detail::has_member_velocity<CellT>::value)
                 {
+                    double const weightBeforeBoost = particle.weight;
                     radiation_imc_detail::lorentzTransformToLab<PointT>(
                         particle, owner_.cells_[cellIndex],
                         owner_.lightSpeed());
+                    recordDopplerWork(weightBeforeBoost, particle.weight);
                 }
             }
             particle.radiationState.clearDDMC();
@@ -1368,10 +1459,12 @@ public:
             {
                 if(useComovingFrame)
                 {
+                    double const weightBeforeBoost = particle.weight;
                     radiation_imc_detail::lorentzTransformToComoving<PointT>(
                         particle, owner_.cells_[cellIndex],
                         owner_.lightSpeed());
                     owner_.lifecycleProcess_->clampFrequencyToBounds(particle.frequency);
+                    recordDopplerWork(weightBeforeBoost, particle.weight);
                     convertedIncomingToComoving = true;
                 }
             }
@@ -1391,8 +1484,10 @@ public:
             {
                 if(useComovingFrame)
                 {
+                    double const weightBeforeBoost = particle.weight;
                     radiation_imc_detail::lorentzTransformToLab<PointT>(particle, owner_.cells_[cellIndex], owner_.lightSpeed());
                     owner_.lifecycleProcess_->clampFrequencyToBounds(particle.frequency);
+                    recordDopplerWork(weightBeforeBoost, particle.weight);
                 }
             }
     #ifdef MONTECARLO_POLARIZATION
@@ -1406,22 +1501,186 @@ public:
         };
 
         double f = owner_.factorFleck_[cellIndex];
+        double coFreqInit = particle.frequency;
+        if(owner_.parameters_.withMultigroupOpacity)
+        {
+            owner_.lifecycleProcess_->clampFrequencyToBounds(coFreqInit);
+        }
+        std::size_t const g0 = owner_.parameters_.withMultigroupOpacity
+            ? std::min<std::size_t>(
+                  owner_.opacity_->findGroup(coFreqInit, owner_.energyBoundaries_),
+                  NumGroups - 1)
+            : 0;
         if(owner_.postProcessGroupFleck_)
         {
-            double frequencyForGroup = particle.frequency;
-            owner_.lifecycleProcess_->clampFrequencyToBounds(frequencyForGroup);
-            f = owner_.transportFleckFor(cellIndex,
-                owner_.opacity_->findGroup(frequencyForGroup, owner_.energyBoundaries_));
+            f = owner_.transportFleckFor(cellIndex, g0);
         }
+        bool const useComptonDDMC = owner_.parameters_.withCompton &&
+            owner_.parameters_.withMultigroupDDMC &&
+            owner_.parameters_.withMultigroupOpacity &&
+            cellIndex < owner_.comptonData_.size() &&
+            owner_.comptonData_[cellIndex].active &&
+            data.groupCutoff > 0 && data.groupCutoff <= NumGroups &&
+            g0 < data.groupCutoff;
+
+        // When Compton DDMC runs with f > 0, evaluate face leak rates using
+        // the resident group g0's diffusion coefficient / opacity (blending to
+        // the Planck-weighted band at f = 0).
+        struct EffectiveFaceRates
+        {
+            double rate = 0.0;
+            double ddmcRate = 0.0;
+            double advectiveRate = 0.0;
+        };
+        bool const useResidentGroupLeak = useComptonDDMC && (f > 0.0);
+        std::array<EffectiveFaceRates, 64> stackFaceRates{};
+        std::vector<EffectiveFaceRates> heapFaceRates;
+        EffectiveFaceRates *effFaceRates = nullptr;
+        double effectiveTotalLeakRate = data.totalLeakRate;
+        if(useResidentGroupLeak)
+        {
+            std::size_t const nFaces = data.faceLeaks.size();
+            if(nFaces <= stackFaceRates.size())
+            {
+                effFaceRates = stackFaceRates.data();
+            }
+            else
+            {
+                heapFaceRates.resize(nFaces);
+                effFaceRates = heapFaceRates.data();
+            }
+            ComptonCellData const &cdata = owner_.comptonData_[cellIndex];
+            double const c = owner_.lightSpeed();
+            double const volume = owner_.componentGrid().GetVolume(cellIndex);
+            double const sigA_g0 = cdata.absorptionOpacity[g0];
+            double const sigS_g0 = std::max(0.0, cdata.comptonOutRate[g0] + cdata.comptonInGroupRate[g0]);
+            double const sigT_g0 = sigA_g0 + sigS_g0;
+            double const D_g0 = (sigT_g0 > 0.0 && std::isfinite(sigT_g0))
+                ? (c / (3.0 * sigT_g0))
+                : data.diffusionCoefficient;
+            double const D_eff = f * D_g0 + (1.0 - f) * data.diffusionCoefficient;
+            double const sigDiff_eff = (D_eff > 0.0 && std::isfinite(D_eff))
+                ? (c / (3.0 * D_eff))
+                : data.sigmaDiffusion;
+            double const omegaEff_g0 = (f * sigA_g0 > 0.0)
+                ? (sigS_g0 / (f * sigA_g0 + sigS_g0))
+                : 1.0;
+            double const omega_eff = std::isfinite(data.singleScatterAlbedo)
+                ? (f * omegaEff_g0 + (1.0 - f) * data.singleScatterAlbedo)
+                : omegaEff_g0;
+            std::size_t const Nlocal = owner_.componentGrid().GetPointNo();
+            effectiveTotalLeakRate = 0.0;
+            for(std::size_t fi = 0; fi < nFaces; ++fi)
+            {
+                DDMCFaceLeak const &fl = data.faceLeaks[fi];
+                EffectiveFaceRates ef{};
+                if(fl.kind == ddmc::FaceKind::ThermalizingBoundary)
+                {
+                    ef.rate = owner_.postProcessExternalSourceAbsorbInward_
+                        ? ddmc::InterfaceBoundaryLeakRate(
+                              fl.area, volume, sigDiff_eff, omega_eff,
+                              fl.sourceDistanceToFace, c)
+                        : ddmc::BoundaryLeakRate(
+                              fl.area, volume, sigDiff_eff,
+                              fl.sourceDistanceToFace, c);
+                }
+                else
+                {
+                    double bRate = ddmc::InterfaceBoundaryLeakRate(
+                        fl.area, volume, sigDiff_eff, omega_eff,
+                        fl.sourceDistanceToFace, c);
+                    if(advectionActive() && fl.kind != ddmc::FaceKind::ThermalizingBoundary &&
+                       !owner_.componentGrid().IsPointOutsideBox(fl.nextCellIndex))
+                    {
+                        double const normalVel = faceNormalVelocity(cellIndex, fl.nextCellIndex, fl.outwardNormal);
+                        double const limit = owner_.parameters_.ddmcMaxInterfaceVelocityOverC;
+                        double const betaNormal = std::clamp(normalVel * owner_.inverseLightSpeed(), -limit, limit);
+                        if(std::isfinite(betaNormal))
+                        {
+                            bRate *= 1.0 + 2.0 * betaNormal;
+                        }
+                    }
+                    if(fl.kind == ddmc::FaceKind::Internal && fl.targetDDMCEligible)
+                    {
+                        double const ddmcFrac_g0 = (g0 < fl.targetGroupCutoff) ? 1.0 : 0.0;
+                        double const ddmcFracEff = f * ddmcFrac_g0 + (1.0 - f) * fl.ddmcFraction;
+                        double intRate = 0.0;
+                        if(ddmcFracEff > 0.0 && fl.targetDistanceToFace > 0.0)
+                        {
+                            double targetD = (fl.nextCellIndex < owner_.ddmcPointDiffusionCoefficient_.size() &&
+                                              owner_.ddmcPointDiffusionCoefficient_[fl.nextCellIndex] > 0.0)
+                                ? owner_.ddmcPointDiffusionCoefficient_[fl.nextCellIndex]
+                                : D_eff;
+                            if(fl.nextCellIndex < Nlocal &&
+                               fl.nextCellIndex < owner_.comptonData_.size() &&
+                               owner_.comptonData_[fl.nextCellIndex].active)
+                            {
+                                ComptonCellData const &tc = owner_.comptonData_[fl.nextCellIndex];
+                                double const tSigT = tc.absorptionOpacity[g0] +
+                                    std::max(0.0, tc.comptonOutRate[g0] + tc.comptonInGroupRate[g0]);
+                                double const tDg0 = (tSigT > 0.0 && std::isfinite(tSigT))
+                                    ? (c / (3.0 * tSigT))
+                                    : targetD;
+                                double const fTarget = owner_.factorFleck_[fl.nextCellIndex];
+                                targetD = fTarget * tDg0 + (1.0 - fTarget) * targetD;
+                            }
+                            intRate = ddmc::TwoSidedConductance(
+                                fl.area, fl.sourceDistanceToFace, D_eff,
+                                fl.targetDistanceToFace, targetD) / volume;
+                        }
+                        ef.ddmcRate = ddmcFracEff * intRate;
+                        double const transRate = (1.0 - ddmcFracEff) * bRate;
+                        ef.advectiveRate = (fl.ddmcFraction > 0.0)
+                            ? (fl.advectiveRate * (ddmcFracEff / fl.ddmcFraction))
+                            : 0.0;
+                        ef.rate = ef.ddmcRate + transRate + ef.advectiveRate;
+                    }
+                    else
+                    {
+                        ef.rate = bRate;
+                    }
+                }
+                if(!std::isfinite(ef.rate) || ef.rate < 0.0)
+                {
+                    ef.rate = fl.rate;
+                    ef.ddmcRate = fl.ddmcRate;
+                    ef.advectiveRate = fl.advectiveRate;
+                }
+                effFaceRates[fi] = ef;
+                effectiveTotalLeakRate += ef.rate;
+            }
+        }
+
+        double comptonExitRate = 0.0;
+        std::array<double, NumGroups> comptonExitRates{};
+        if(useComptonDDMC && data.groupCutoff < NumGroups)
+        {
+            ComptonCellData const &cdata = owner_.comptonData_[cellIndex];
+            double const c = owner_.lightSpeed();
+            for(std::size_t gp = data.groupCutoff; gp < NumGroups; ++gp)
+            {
+                double const qOut = c * std::max(0.0, cdata.rates[g0][gp] * (1.0 + cdata.occupation[gp]));
+                if(std::isfinite(qOut) && qOut > 0.0)
+                {
+                    comptonExitRates[gp] = qOut;
+                    comptonExitRate += qOut;
+                }
+            }
+        }
+
         double upscatterRate = 0.0;
+        bool const cellFleckZero =
+            owner_.postProcessForceFleckZero_ ||
+            (cellIndex < owner_.postProcessFleckZeroMask_.size() &&
+             owner_.postProcessFleckZeroMask_[cellIndex] != 0);
         if(owner_.parameters_.withMultigroupDDMC && data.gamma < 1.0 &&
             data.sigmaEnergyAbs > 0.0 &&
-            (f > 0.0 || owner_.postProcessExternalSourceMode_))
+            (f > 0.0 || owner_.postProcessExternalSourceMode_ || cellFleckZero))
         {
             upscatterRate = owner_.lightSpeed() * (1.0 - f) * data.sigmaEnergyAbs *
                 (1.0 - data.gamma);
         }
-        double eventRate = data.totalLeakRate + upscatterRate;
+        double eventRate = effectiveTotalLeakRate + upscatterRate + comptonExitRate;
         if(eventRate <= 0.0)
         {
             exitDDMCToTransport(true);
@@ -1528,76 +1787,427 @@ public:
             }
         }
 
-        double absRate = data.sigmaEnergyAbs * f * owner_.lightSpeed();
-        double oldWeight = particle.weight;
-        double expFactor = std::expm1(-dt * absRate);
-
-        if(!owner_.parameters_.noHydroFeedback)
+        // Compute resident-group effective-scattering optical depth over dt
+        // for fluorescence-weighted Eg_time_avg_ (§3.2) and pure-scattering
+        // exit frequency preservation (§4.2).
+        double sigA_g0 = data.sigmaEnergyAbs;
+        if(owner_.parameters_.withMultigroupOpacity && g0 < NumGroups)
         {
-            double const absorbedEnergy = -expFactor * oldWeight;
-            owner_.lifecycleProcess_->tallyMaterialEnergy(cellIndex, absorbedEnergy);
-            if constexpr(radiation_imc_detail::has_member_momentum<ExtensivesT>::value &&
-                            radiation_imc_detail::has_member_velocity<CellT>::value)
+            if(useComptonDDMC)
             {
-                // The v/c^2 momentum of isotropic comoving radiation exists
-                // only when the packet is carried in the comoving frame
-                // (not under MMC), as in the device path.
-                if(useComovingFrame && owner_.parameters_.withHydro &&
-                    !owner_.parameters_.diffusionPressureGradient)
-                {
-                    owner_.lifecycleProcess_->tallyMomentum(
-                        cellIndex, absorbedEnergy * owner_.cells_[cellIndex].velocity *
-                        owner_.inverseLightSpeedSquared());
-                }
-            }
-        }
-
-        double integratedForTally = (absRate > 0.0)
-            ? oldWeight * expFactor * (-1.0 / absRate)
-            : oldWeight * dt;
-        owner_.lifecycleProcess_->tallyRadiationEnergy(cellIndex, integratedForTally);
-
-        if(owner_.parameters_.withEgTimeAvg && owner_.parameters_.withMultigroupOpacity)
-        {
-            if(owner_.parameters_.withMultigroupDDMC && data.groupCutoff > 0 &&
-                data.groupCutoff <= NumGroups)
-            {
-                double const kT = units::k_boltz *
-                    owner_.cells_[cellIndex].temperature;
-                double const bandMass = ddmc::PlanckBandMass(
-                    owner_.energyBoundaries_, kT, 0, data.groupCutoff);
-                if(bandMass > 0.0)
-                {
-                    for(std::size_t g = 0; g < data.groupCutoff; ++g)
-                    {
-                        double const groupMass = ddmc::PlanckBandMass(
-                            owner_.energyBoundaries_, kT, g, g + 1);
-                        owner_.lifecycleProcess_->tallyGroupRadiationEnergy(
-                            cellIndex, g,
-                            integratedForTally * groupMass / bandMass);
-                    }
-                }
+                sigA_g0 = owner_.comptonData_[cellIndex].absorptionOpacity[g0];
             }
             else
             {
-                std::size_t g = owner_.opacity_->findGroup(
-                    particle.frequency, owner_.energyBoundaries_);
-                if(g < NumGroups)
-                {
-                    owner_.lifecycleProcess_->tallyGroupRadiationEnergy(
-                        cellIndex, g, integratedForTally);
-                }
+                GroupArray const energyCenters = owner_.opacity_->getEnergyCenters(owner_.energyBoundaries_);
+                sigA_g0 = owner_.opacity_->CalcAbsorptionOpacity(owner_.cells_[cellIndex], energyCenters[g0]);
+            }
+            if(!std::isfinite(sigA_g0) || sigA_g0 < 0.0)
+            {
+                sigA_g0 = 0.0;
             }
         }
+        double const etaThermal = owner_.lightSpeed() * (1.0 - f) * sigA_g0 * dt;
+        double const wTh = (etaThermal > 1.0e-8)
+            ? std::clamp(1.0 + std::expm1(-etaThermal) / etaThermal, 0.0, 1.0)
+            : std::clamp(0.5 * etaThermal, 0.0, 1.0);
+        double const pTh = (etaThermal > 0.0)
+            ? std::clamp(-std::expm1(-etaThermal), 0.0, 1.0)
+            : 0.0;
 
-        double const weightBeforeAbsorption = particle.weight;
-        particle.weight *= 1.0 + expFactor;
-        particle.timeLeft -= dt;
-        // The observer's energy budget counts what DDMC absorbs, cuts off and
-        // leaves at census, as the IMC transport does for its packets.
-        if(owner_.parameters_.postProcess.enabled and owner_.observer_)
+        std::size_t gCurrent = g0;
+        if(useComptonDDMC)
         {
-            owner_.observer_->addAbsorbedEnergy(weightBeforeAbsorption - particle.weight);
+            ComptonCellData const &cdata = owner_.comptonData_[cellIndex];
+            double const c = owner_.lightSpeed();
+            std::array<std::array<double, NumGroups>, NumGroups> qBand{};
+            for(std::size_t g = 0; g < data.groupCutoff; ++g)
+            {
+                double rowSum = 0.0;
+                for(std::size_t gp = 0; gp < data.groupCutoff; ++gp)
+                {
+                    if(gp == g)
+                    {
+                        continue;
+                    }
+                    double const q = c * std::max(0.0, cdata.rates[g][gp] * (1.0 + cdata.occupation[gp]));
+                    qBand[g][gp] = std::isfinite(q) ? q : 0.0;
+                    rowSum += qBand[g][gp];
+                }
+                qBand[g][g] = -rowSum;
+            }
+            auto const bandDist = ddmc::SolveCoupledComptonAbsorptionDistribution<NumGroups>(
+                g0, data.groupCutoff, dt, c, f, cdata.absorptionOpacity, qBand);
+            if(!bandDist.valid)
+            {
+                exitDDMCToTransport(true);
+                ++owner_.ddmcFallbackCount_;
+                return false;
+            }
+
+            double const oldWeight = particle.weight;
+            double const survival = bandDist.survival;
+            double const absorbedEnergy = (1.0 - survival) * oldWeight;
+
+            if(!owner_.parameters_.noHydroFeedback && !owner_.parameters_.postProcess.enabled)
+            {
+                owner_.lifecycleProcess_->tallyMaterialEnergy(cellIndex, absorbedEnergy);
+                if constexpr(radiation_imc_detail::has_member_momentum<ExtensivesT>::value &&
+                                radiation_imc_detail::has_member_velocity<CellT>::value)
+                {
+                    if(useComovingFrame && owner_.parameters_.withHydro &&
+                        !owner_.parameters_.diffusionPressureGradient)
+                    {
+                        owner_.lifecycleProcess_->tallyMomentum(
+                            cellIndex, absorbedEnergy * owner_.cells_[cellIndex].velocity *
+                            owner_.inverseLightSpeedSquared());
+                    }
+                }
+            }
+
+            double const cG0 = std::max(owner_.comptonGroupCenters_[g0], std::numeric_limits<double>::min());
+            double totalIntegrated = 0.0;
+            std::array<double, NumGroups> eIntByGroup{};
+            for(std::size_t g = 0; g < data.groupCutoff; ++g)
+            {
+                double const eInt = oldWeight * dt * bandDist.timeAvgProb[g] *
+                    (owner_.comptonGroupCenters_[g] / cG0);
+                eIntByGroup[g] = eInt;
+                totalIntegrated += eInt;
+            }
+            owner_.lifecycleProcess_->tallyRadiationEnergy(cellIndex, totalIntegrated);
+
+            if((owner_.parameters_.withEgTimeAvg || owner_.parameters_.withCompton) &&
+               owner_.parameters_.withMultigroupOpacity)
+            {
+                double const kT = units::k_boltz * owner_.cells_[cellIndex].temperature;
+                std::array<double, NumGroups> fluorWeight{};
+                double fluorSum = 0.0;
+                if(wTh > 0.0 && kT > 0.0 && std::isfinite(kT))
+                {
+                    for(std::size_t g = 0; g < data.groupCutoff; ++g)
+                    {
+                        double const bg = ddmc::PlanckBandMass(owner_.energyBoundaries_, kT, g, g + 1);
+                        double const sa = cdata.absorptionOpacity[g];
+                        if(bg > 0.0 && sa > 0.0 && std::isfinite(bg) && std::isfinite(sa))
+                        {
+                            fluorWeight[g] = sa * bg;
+                            fluorSum += fluorWeight[g];
+                        }
+                    }
+                }
+                if(wTh > 0.0 && fluorSum > 0.0)
+                {
+                    for(std::size_t g = 0; g < data.groupCutoff; ++g)
+                    {
+                        double const contribution =
+                            (1.0 - wTh) * eIntByGroup[g] +
+                            wTh * totalIntegrated * (fluorWeight[g] / fluorSum);
+                        if(contribution != 0.0)
+                        {
+                            owner_.lifecycleProcess_->tallyGroupRadiationEnergy(cellIndex, g, contribution);
+                        }
+                    }
+                }
+                else
+                {
+                    for(std::size_t g = 0; g < data.groupCutoff; ++g)
+                    {
+                        if(eIntByGroup[g] != 0.0)
+                        {
+                            owner_.lifecycleProcess_->tallyGroupRadiationEnergy(cellIndex, g, eIntByGroup[g]);
+                        }
+                    }
+                }
+            }
+
+            if(owner_.parameters_.postProcess.enabled && owner_.observer_)
+            {
+                owner_.observer_->addAbsorbedEnergy(absorbedEnergy);
+            }
+
+            double const weightAfterAbs = survival * oldWeight;
+            std::size_t const gNew = (survival > 0.0)
+                ? ddmc::SampleTargetGroupFromBandDistribution<NumGroups>(
+                      bandDist.prob, survival, data.groupCutoff, g0,
+                      owner_.lifecycleProcess_->randomUnitOpen(particle))
+                : g0;
+
+            // Sub-grid top-group cold recoil parity with IMC when single-scatter
+            // exit across E_{G-1} is kinematically impossible: evolve exact
+            // stochastic compound-Poisson recoil over the conditional dwell time
+            // spent in group G-1 (full dt if staying, truncated Exp(qOut) if
+            // jumping out) BEFORE applying any g0 -> gNew jump weight ratio!
+            double weightAfterRecoil = weightAfterAbs;
+            double freqAfterRecoil = particle.frequency;
+            if(survival > 0.0 && g0 + 1 == NumGroups && particle.frequency > 0.0 &&
+               cdata.comptonInGroupRate[g0] > 0.0)
+            {
+                double const eOld = particle.frequency;
+                double const eLower = owner_.energyBoundaries_[NumGroups - 1];
+                double const maxRecoilE = eOld / (1.0 + 2.0 * eOld / units::me_c2);
+                double const kBTe = units::k_boltz * std::max(0.0, cdata.temperature);
+                if(maxRecoilE > eLower && eOld > 20.0 * kBTe)
+                {
+                    double dtTop = dt;
+                    if(gNew != g0)
+                    {
+                        double const qOutTop = std::max(0.0, -qBand[g0][g0]);
+                        double const uJump = owner_.lifecycleProcess_->randomUnitOpen(particle);
+                        double const xJump = qOutTop * dt;
+                        dtTop = (qOutTop > 0.0 && xJump > 1.0e-8)
+                            ? std::clamp(-std::log1p(uJump * std::expm1(-xJump)) / qOutTop, 0.0, dt)
+                            : (uJump * dt);
+                    }
+                    double const lambdaTop = c * cdata.comptonInGroupRate[g0] * dtTop;
+                    if(lambdaTop > 0.0 && std::isfinite(lambdaTop))
+                    {
+                        std::array<double, 65> stackCdf{};
+                        std::vector<double> heapCdf;
+                        double const *cdfBegin = nullptr;
+                        std::size_t angleBins = 0;
+                        if(owner_.parameters_.comptonAngleDependent && owner_.comptonMatrixGen_)
+                        {
+                            angleBins = owner_.comptonMatrixGen_->GetAngleBinCount();
+                            if(angleBins > 0)
+                            {
+                                std::size_t const needed = angleBins + 1;
+                                if(needed <= stackCdf.size())
+                                {
+                                    if(owner_.comptonMatrixGen_->GetAngleCdf(
+                                           cdata.temperature, g0, g0,
+                                           stackCdf.data(), stackCdf.size()) == needed)
+                                    {
+                                        cdfBegin = stackCdf.data();
+                                    }
+                                }
+                                else
+                                {
+                                    owner_.comptonMatrixGen_->GetAngleCdf(
+                                        cdata.temperature, g0, g0, heapCdf);
+                                    if(heapCdf.size() == needed)
+                                    {
+                                        cdfBegin = heapCdf.data();
+                                    }
+                                }
+                            }
+                        }
+                        auto drawTopCosine = [&]() -> double
+                        {
+                            double const uCos = owner_.lifecycleProcess_->randomUnitOpen(particle);
+                            if(cdfBegin == nullptr || angleBins == 0)
+                            {
+                                return 2.0 * uCos - 1.0;
+                            }
+                            double const *const cdfEnd = cdfBegin + angleBins + 1;
+                            double const *const it = std::upper_bound(cdfBegin, cdfEnd, uCos);
+                            std::size_t bin = (it != cdfBegin)
+                                ? static_cast<std::size_t>(std::distance(cdfBegin, it) - 1)
+                                : 0;
+                            bin = std::min(bin, angleBins - 1);
+                            double const lo = cdfBegin[bin];
+                            double const hi = cdfBegin[bin + 1];
+                            double const frac = (hi > lo) ? std::clamp((uCos - lo) / (hi - lo), 0.0, 1.0) : 0.5;
+                            double const binW = 2.0 / static_cast<double>(angleBins);
+                            return std::clamp(-1.0 + (static_cast<double>(bin) + frac) * binW, -1.0, 1.0);
+                        };
+                        auto drawSmallPoisson = [&](double mean) -> std::size_t
+                        {
+                            double const limit = std::exp(-mean);
+                            double prod = 1.0;
+                            std::size_t count = 0;
+                            while(count < 256)
+                            {
+                                prod *= owner_.lifecycleProcess_->randomUnitOpen(particle);
+                                if(prod <= limit)
+                                {
+                                    break;
+                                }
+                                ++count;
+                            }
+                            return count;
+                        };
+
+                        double eCurr = eOld;
+                        if(lambdaTop <= 64.0)
+                        {
+                            std::size_t const nScat = (lambdaTop <= 32.0)
+                                ? drawSmallPoisson(lambdaTop)
+                                : (drawSmallPoisson(0.5 * lambdaTop) + drawSmallPoisson(0.5 * lambdaTop));
+                            for(std::size_t sc = 0; sc < nScat; ++sc)
+                            {
+                                double const maxRec = eCurr / (1.0 + 2.0 * eCurr / units::me_c2);
+                                if(!(maxRec > eLower) || !(eCurr > 20.0 * kBTe))
+                                {
+                                    break;
+                                }
+                                double const muCos = drawTopCosine();
+                                double const recDen = 1.0 + (eCurr / units::me_c2) * std::max(0.0, 1.0 - muCos);
+                                eCurr = std::max(eLower, eCurr / recDen);
+                            }
+                        }
+                        else
+                        {
+                            double m1 = 1.0;
+                            double m2 = 4.0 / 3.0;
+                            if(cdfBegin != nullptr && angleBins > 0)
+                            {
+                                m1 = 0.0;
+                                m2 = 0.0;
+                                double const binW = 2.0 / static_cast<double>(angleBins);
+                                for(std::size_t b = 0; b < angleBins; ++b)
+                                {
+                                    double const pBin = std::max(0.0, cdfBegin[b + 1] - cdfBegin[b]);
+                                    double const oneMinusMu = 1.0 - (-1.0 + (static_cast<double>(b) + 0.5) * binW);
+                                    m1 += pBin * oneMinusMu;
+                                    m2 += pBin * oneMinusMu * oneMinusMu;
+                                }
+                            }
+                            double const u1 = owner_.lifecycleProcess_->randomUnitOpen(particle);
+                            double const u2 = owner_.lifecycleProcess_->randomUnitOpen(particle);
+                            constexpr double kTwoPi = 6.283185307179586476925286766559;
+                            double const zNorm = std::sqrt(-2.0 * std::log(u1)) * std::cos(kTwoPi * u2);
+                            double const sumOneMinusMu = std::max(
+                                0.0, lambdaTop * m1 + std::sqrt(lambdaTop * m2) * zNorm);
+                            double const eStop = (2.0 * eLower < units::me_c2)
+                                ? std::min(eOld, eLower / (1.0 - 2.0 * eLower / units::me_c2))
+                                : eOld;
+                            double const eFloor = std::max(eStop, 20.0 * kBTe);
+                            eCurr = std::max(
+                                std::min(eFloor, eOld),
+                                eOld / (1.0 + (eOld / units::me_c2) * sumOneMinusMu));
+                        }
+                        freqAfterRecoil = eCurr;
+                        weightAfterRecoil = weightAfterAbs * (eCurr / eOld);
+                    }
+                }
+            }
+
+            double const jumpRatio = (gNew != g0)
+                ? (owner_.comptonGroupCenters_[gNew] / cG0)
+                : 1.0;
+            double const newWeight = weightAfterRecoil * jumpRatio;
+            double const stepComptonWork = newWeight - weightAfterAbs;
+            particle.weight = newWeight;
+            if(stepComptonWork != 0.0)
+            {
+                if(owner_.parameters_.postProcess.enabled && owner_.observer_)
+                {
+                    owner_.observer_->addComptonWork(stepComptonWork);
+                }
+                else if(!owner_.parameters_.noHydroFeedback && !owner_.parameters_.postProcess.enabled)
+                {
+                    owner_.lifecycleProcess_->tallyMaterialEnergy(cellIndex, -stepComptonWork);
+                }
+            }
+            if(gNew != g0)
+            {
+                particle.frequency = owner_.comptonProcess_->sampleExactComptonGroupFrequency(
+                    cdata, gNew, particle);
+                owner_.notePostProcessDDMCRedistribution(particle);
+            }
+            else if(freqAfterRecoil != particle.frequency)
+            {
+                particle.frequency = freqAfterRecoil;
+            }
+            gCurrent = gNew;
+            particle.timeLeft -= dt;
+        }
+        else
+        {
+            double absRate = data.sigmaEnergyAbs * f * owner_.lightSpeed();
+            double oldWeight = particle.weight;
+            double expFactor = std::expm1(-dt * absRate);
+
+            if(!owner_.parameters_.noHydroFeedback)
+            {
+                double const absorbedEnergy = -expFactor * oldWeight;
+                owner_.lifecycleProcess_->tallyMaterialEnergy(cellIndex, absorbedEnergy);
+                if constexpr(radiation_imc_detail::has_member_momentum<ExtensivesT>::value &&
+                                radiation_imc_detail::has_member_velocity<CellT>::value)
+                {
+                    // The v/c^2 momentum of isotropic comoving radiation exists
+                    // only when the packet is carried in the comoving frame
+                    // (not under MMC), as in the device path.
+                    if(useComovingFrame && owner_.parameters_.withHydro &&
+                        !owner_.parameters_.diffusionPressureGradient)
+                    {
+                        owner_.lifecycleProcess_->tallyMomentum(
+                            cellIndex, absorbedEnergy * owner_.cells_[cellIndex].velocity *
+                            owner_.inverseLightSpeedSquared());
+                    }
+                }
+            }
+
+            double integratedForTally = (absRate > 0.0)
+                ? oldWeight * expFactor * (-1.0 / absRate)
+                : oldWeight * dt;
+            owner_.lifecycleProcess_->tallyRadiationEnergy(cellIndex, integratedForTally);
+
+            if(owner_.parameters_.withEgTimeAvg && owner_.parameters_.withMultigroupOpacity)
+            {
+                if(owner_.parameters_.withMultigroupDDMC && data.groupCutoff > 0 &&
+                    data.groupCutoff <= NumGroups)
+                {
+                    double const kT = units::k_boltz *
+                        owner_.cells_[cellIndex].temperature;
+                    GroupArray const energyCenters = owner_.opacity_->getEnergyCenters(owner_.energyBoundaries_);
+                    std::array<double, NumGroups> fluorWeight{};
+                    double fluorSum = 0.0;
+                    if(wTh > 0.0 && kT > 0.0 && std::isfinite(kT))
+                    {
+                        for(std::size_t g = 0; g < data.groupCutoff; ++g)
+                        {
+                            double const bg = ddmc::PlanckBandMass(
+                                owner_.energyBoundaries_, kT, g, g + 1);
+                            double const sa = owner_.opacity_->CalcAbsorptionOpacity(
+                                owner_.cells_[cellIndex], energyCenters[g]);
+                            if(bg > 0.0 && sa > 0.0 && std::isfinite(bg) && std::isfinite(sa))
+                            {
+                                fluorWeight[g] = sa * bg;
+                                fluorSum += fluorWeight[g];
+                            }
+                        }
+                    }
+                    if(wTh > 0.0 && fluorSum > 0.0)
+                    {
+                        if(g0 < data.groupCutoff)
+                        {
+                            owner_.lifecycleProcess_->tallyGroupRadiationEnergy(
+                                cellIndex, g0, (1.0 - wTh) * integratedForTally);
+                        }
+                        for(std::size_t g = 0; g < data.groupCutoff; ++g)
+                        {
+                            if(fluorWeight[g] > 0.0)
+                            {
+                                owner_.lifecycleProcess_->tallyGroupRadiationEnergy(
+                                    cellIndex, g,
+                                    wTh * integratedForTally * (fluorWeight[g] / fluorSum));
+                            }
+                        }
+                    }
+                    else if(g0 < NumGroups)
+                    {
+                        owner_.lifecycleProcess_->tallyGroupRadiationEnergy(
+                            cellIndex, g0, integratedForTally);
+                    }
+                }
+                else if(g0 < NumGroups)
+                {
+                    owner_.lifecycleProcess_->tallyGroupRadiationEnergy(
+                        cellIndex, g0, integratedForTally);
+                }
+            }
+
+            double const weightBeforeAbsorption = particle.weight;
+            particle.weight *= 1.0 + expFactor;
+            particle.timeLeft -= dt;
+            // The observer's energy budget counts what DDMC absorbs, cuts off and
+            // leaves at census, as the IMC transport does for its packets.
+            if(owner_.parameters_.postProcess.enabled and owner_.observer_)
+            {
+                owner_.observer_->addAbsorbedEnergy(weightBeforeAbsorption - particle.weight);
+            }
         }
 
         if(std::abs(particle.weight) < particle.initialWeight * owner_.parameters_.weightCutoffFraction)
@@ -1671,46 +2281,58 @@ public:
             }
             if(owner_.parameters_.withMultigroupOpacity)
             {
-                bool sampledResidentBand = false;
-                if(owner_.parameters_.withMultigroupDDMC and data.groupCutoff > 0 and data.groupCutoff <= NumGroups)
+                bool const inResidentBand = owner_.parameters_.withMultigroupDDMC &&
+                    data.groupCutoff > 0 && data.groupCutoff <= NumGroups &&
+                    particle.frequency >= owner_.energyBoundaries_[0] &&
+                    particle.frequency < owner_.energyBoundaries_[data.groupCutoff];
+                bool const thermalizedOnExit = (pTh > 0.0) &&
+                    (owner_.lifecycleProcess_->randomUnitOpen(particle) < pTh);
+                if(thermalizedOnExit || !inResidentBand)
                 {
-                    double const kT = units::k_boltz *
-                        owner_.cells_[cellIndex].temperature;
-                    double const bandMass = ddmc::PlanckBandMass(
-                        owner_.energyBoundaries_, kT, 0, data.groupCutoff);
-                    if(not (bandMass > 0.0))
+                    bool sampledResidentBand = false;
+                    if(owner_.parameters_.withMultigroupDDMC and data.groupCutoff > 0 and data.groupCutoff <= NumGroups)
                     {
-                        StormError eo("RadiationIMC DDMC census has no resident-band Planck mass");
-                        eo.addEntry("Cell index", cellIndex);
-                        eo.addEntry("Group cutoff", data.groupCutoff);
-                        throw eo;
-                    }
-                    double remaining = owner_.lifecycleProcess_->randomUnitOpen(particle) * bandMass;
-                    for(std::size_t group = 0; group < data.groupCutoff; ++group)
-                    {
-                        double const groupMass = ddmc::PlanckBandMass(
-                            owner_.energyBoundaries_, kT, group, group + 1);
-                        if(remaining <= groupMass || group + 1 == data.groupCutoff)
+                        double const kT = units::k_boltz *
+                            owner_.cells_[cellIndex].temperature;
+                        double const bandMass = ddmc::PlanckBandMass(
+                            owner_.energyBoundaries_, kT, 0, data.groupCutoff);
+                        if(bandMass > 0.0)
                         {
-                            double const localRandom = groupMass > 0.0
-                                ? std::clamp(remaining / groupMass, 0.0, 1.0)
-                                : owner_.lifecycleProcess_->randomUnitOpen(particle);
-                            particle.frequency = owner_.opacity_->SampleThermalEnergyInGroup(
-                                owner_.cells_[cellIndex], group, localRandom,
-                                owner_.energyBoundaries_);
-                            double const upperBand = owner_.energyBoundaries_[data.groupCutoff];
-                            particle.frequency = std::min(particle.frequency, std::nextafter(upperBand, owner_.energyBoundaries_[0]));
-                            owner_.notePostProcessDDMCRedistribution(particle);
-                            sampledResidentBand = true;
-                            break;
+                            double remaining = owner_.lifecycleProcess_->randomUnitOpen(particle) * bandMass;
+                            for(std::size_t group = 0; group < data.groupCutoff; ++group)
+                            {
+                                double const groupMass = ddmc::PlanckBandMass(
+                                    owner_.energyBoundaries_, kT, group, group + 1);
+                                if(remaining <= groupMass || group + 1 == data.groupCutoff)
+                                {
+                                    double const localRandom = groupMass > 0.0
+                                        ? std::clamp(remaining / groupMass, 0.0, 1.0)
+                                        : owner_.lifecycleProcess_->randomUnitOpen(particle);
+                                    particle.frequency = owner_.opacity_->SampleThermalEnergyInGroup(
+                                        owner_.cells_[cellIndex], group, localRandom,
+                                        owner_.energyBoundaries_);
+                                    double const upperBand = owner_.energyBoundaries_[data.groupCutoff];
+                                    particle.frequency = std::min(particle.frequency, std::nextafter(upperBand, owner_.energyBoundaries_[0]));
+                                    owner_.notePostProcessDDMCRedistribution(particle);
+                                    sampledResidentBand = true;
+                                    break;
+                                }
+                                remaining -= groupMass;
+                            }
                         }
-                        remaining -= groupMass;
+                        else if(!useComptonDDMC)
+                        {
+                            StormError eo("RadiationIMC DDMC census has no resident-band Planck mass");
+                            eo.addEntry("Cell index", cellIndex);
+                            eo.addEntry("Group cutoff", data.groupCutoff);
+                            throw eo;
+                        }
                     }
-                }
-                if(!sampledResidentBand)
-                {
-                    particle.frequency = owner_.opacity_->GetThermalEnergy(owner_.cells_[cellIndex], owner_.lifecycleProcess_->randomUnitOpen(particle), owner_.energyBoundaries_);
-                    owner_.notePostProcessDDMCRedistribution(particle);
+                    if(!sampledResidentBand && !inResidentBand)
+                    {
+                        particle.frequency = owner_.opacity_->GetThermalEnergy(owner_.cells_[cellIndex], owner_.lifecycleProcess_->randomUnitOpen(particle), owner_.energyBoundaries_);
+                        owner_.notePostProcessDDMCRedistribution(particle);
+                    }
                 }
                 owner_.lifecycleProcess_->clampFrequencyToBounds(particle.frequency);
             }
@@ -1729,32 +2351,39 @@ public:
         }
 
         double eventPick = owner_.lifecycleProcess_->randomUnitOpen(particle) * eventRate;
-        if(eventPick <= data.totalLeakRate)
+        if(eventPick <= effectiveTotalLeakRate)
         {
-            double facePick = owner_.lifecycleProcess_->randomUnitOpen(particle) * data.totalLeakRate;
+            double facePick = owner_.lifecycleProcess_->randomUnitOpen(particle) * effectiveTotalLeakRate;
             const DDMCFaceLeak *chosen = nullptr;
-            for(const DDMCFaceLeak &fl : data.faceLeaks)
+            std::size_t chosenIdx = 0;
+            for(std::size_t fi = 0; fi < data.faceLeaks.size(); ++fi)
             {
-                facePick -= fl.rate;
+                double const flRate = useResidentGroupLeak ? effFaceRates[fi].rate : data.faceLeaks[fi].rate;
+                facePick -= flRate;
                 if(facePick <= 0.0)
                 {
-                    chosen = &fl;
+                    chosen = &data.faceLeaks[fi];
+                    chosenIdx = fi;
                     break;
                 }
             }
             if(!chosen && !data.faceLeaks.empty())
             {
+                chosenIdx = data.faceLeaks.size() - 1;
                 chosen = &data.faceLeaks.back();
             }
             if(!chosen)
             {
                 StormError eo("RadiationIMC DDMC could not resolve its selected leakage face");
                 eo.addEntry("Cell index", cellIndex);
-                eo.addEntry("Total leak rate", data.totalLeakRate);
+                eo.addEntry("Total leak rate", effectiveTotalLeakRate);
                 eo.addEntry("Face count", data.faceLeaks.size());
                 eo.addEntry("Event rate", eventRate);
                 throw eo;
             }
+            double const chosenRate = useResidentGroupLeak ? effFaceRates[chosenIdx].rate : chosen->rate;
+            double const chosenDdmcRate = useResidentGroupLeak ? effFaceRates[chosenIdx].ddmcRate : chosen->ddmcRate;
+            double const chosenAdvectiveRate = useResidentGroupLeak ? effFaceRates[chosenIdx].advectiveRate : chosen->advectiveRate;
 
             PointT leakFaceCenter = owner_.componentGrid().FaceCM(chosen->faceIndex);
             PointT nOut = chosen->outwardNormal;
@@ -1772,6 +2401,22 @@ public:
 
             if(chosen->kind == ddmc::FaceKind::ThermalizingBoundary)
             {
+                if(owner_.postProcessExternalSourceAbsorbInward_)
+                {
+                    double const sinkWeight = particle.weight;
+                    if(owner_.parameters_.postProcess.enabled && owner_.observer_)
+                    {
+                        owner_.observer_->addCoreSinkEnergy(sinkWeight);
+                    }
+                    particle.radiationState.clearDDMC();
+                    functionality.change = ParticleStatus::REMOVE;
+                    ++owner_.ddmcExternalSourceThermalizationCount_;
+                    owner_.ddmcExternalSourceThermalizedEnergy_ += std::abs(sinkWeight);
+                    ++owner_.ddmcLeakCount_;
+                    ++owner_.ddmcTransportLeakCount_;
+                    return true;
+                }
+
                 auto const sourceFace = owner_.postProcessExternalSourceFaceIndex_.find(chosen->faceIndex);
                 if(sourceFace == owner_.postProcessExternalSourceFaceIndex_.end() ||
                     sourceFace->second >= owner_.postProcessExternalSources_.size())
@@ -1793,7 +2438,18 @@ public:
                 owner_.ddmcExternalSourceThermalizedEnergy_ += eventEnergy;
                 if(owner_.parameters_.withMultigroupOpacity)
                 {
-                    particle.frequency = owner_.observerProcess_->samplePostProcessExternalSourcePlanckFrequency(owner_.cells_[cellIndex]);
+                    if constexpr(has_external_source_reflection_frequency<
+                                     std::decay_t<decltype(*owner_.observerProcess_)>,
+                                     CellT, PostProcessExternalSource, MCParticle>::value)
+                    {
+                        particle.frequency = owner_.observerProcess_->samplePostProcessExternalSourceReflectionFrequency(
+                            owner_.cells_[cellIndex], source, particle);
+                    }
+                    else
+                    {
+                        particle.frequency = owner_.observerProcess_->samplePostProcessExternalSourcePlanckFrequency(
+                            owner_.cells_[cellIndex]);
+                    }
                     owner_.lifecycleProcess_->clampFrequencyToBounds(particle.frequency);
                     owner_.notePostProcessDDMCRedistribution(particle);
                 }
@@ -1816,8 +2472,10 @@ public:
                     {
                         if(useComovingFrame)
                         {
+                            double const weightBeforeBoost = particle.weight;
                             radiation_imc_detail::lorentzTransformToLab<PointT>(particle, owner_.cells_[cellIndex], owner_.lightSpeed());
                             owner_.lifecycleProcess_->clampFrequencyToBounds(particle.frequency);
+                            recordDopplerWork(weightBeforeBoost, particle.weight);
                         }
                     }
                     static constexpr double nudge = 1.0e-8;
@@ -1858,16 +2516,22 @@ public:
             // without advection draws exactly as before.
             bool advectiveHop = false;
             bool useDDMCChannel = false;
-            if(chosen->advectiveRate > 0.0)
+            if(chosenAdvectiveRate > 0.0)
             {
-                double const channelPick = owner_.lifecycleProcess_->randomUnitOpen(particle) * chosen->rate;
-                advectiveHop = channelPick < chosen->advectiveRate;
-                useDDMCChannel = !advectiveHop && chosen->ddmcRate > 0.0 &&
-                    channelPick < chosen->advectiveRate + chosen->ddmcRate;
+                double const channelPick = owner_.lifecycleProcess_->randomUnitOpen(particle) * chosenRate;
+                advectiveHop = channelPick < chosenAdvectiveRate;
+                useDDMCChannel = !advectiveHop && chosenDdmcRate > 0.0 &&
+                    channelPick < chosenAdvectiveRate + chosenDdmcRate;
             }
             else
             {
-                useDDMCChannel = chosen->ddmcRate > 0.0 and owner_.lifecycleProcess_->randomUnitOpen(particle) < chosen->ddmcRate / chosen->rate;
+                useDDMCChannel = chosenDdmcRate > 0.0 and
+                    owner_.lifecycleProcess_->randomUnitOpen(particle) < chosenDdmcRate / chosenRate;
+            }
+            if(useComptonDDMC && chosen->targetDDMCEligible && gCurrent >= chosen->targetGroupCutoff)
+            {
+                advectiveHop = false;
+                useDDMCChannel = false;
             }
             if(advectiveHop)
             {
@@ -1936,24 +2600,32 @@ public:
                 {
                     beginGroup = chosen->targetGroupCutoff;
                 }
-                double const kT = units::k_boltz * owner_.cells_[cellIndex].temperature;
-                double const bandMass = ddmc::PlanckBandMass(owner_.energyBoundaries_, kT, beginGroup, data.groupCutoff);
-                if(bandMass > 0.0)
+                bool const inExitBand =
+                    particle.frequency >= owner_.energyBoundaries_[beginGroup] &&
+                    particle.frequency < owner_.energyBoundaries_[data.groupCutoff];
+                bool const thermalizedOnExit = (pTh > 0.0) &&
+                    (owner_.lifecycleProcess_->randomUnitOpen(particle) < pTh);
+                if(thermalizedOnExit || !inExitBand)
                 {
-                    double remaining = owner_.lifecycleProcess_->randomUnitOpen(particle) * bandMass;
-                    for(std::size_t group = beginGroup; group < data.groupCutoff; ++group)
+                    double const kT = units::k_boltz * owner_.cells_[cellIndex].temperature;
+                    double const bandMass = ddmc::PlanckBandMass(owner_.energyBoundaries_, kT, beginGroup, data.groupCutoff);
+                    if(bandMass > 0.0)
                     {
-                        double const groupMass = ddmc::PlanckBandMass(owner_.energyBoundaries_, kT, group, group + 1);
-                        if(remaining <= groupMass || group + 1 == data.groupCutoff)
+                        double remaining = owner_.lifecycleProcess_->randomUnitOpen(particle) * bandMass;
+                        for(std::size_t group = beginGroup; group < data.groupCutoff; ++group)
                         {
-                            double const localRandom = groupMass > 0.0
-                                ? std::clamp(remaining / groupMass, 0.0, 1.0)
-                                : owner_.lifecycleProcess_->randomUnitOpen(particle);
-                            particle.frequency = owner_.opacity_->SampleThermalEnergyInGroup(owner_.cells_[cellIndex], group, localRandom, owner_.energyBoundaries_);
-                            owner_.notePostProcessDDMCRedistribution(particle);
-                            break;
+                            double const groupMass = ddmc::PlanckBandMass(owner_.energyBoundaries_, kT, group, group + 1);
+                            if(remaining <= groupMass || group + 1 == data.groupCutoff)
+                            {
+                                double const localRandom = groupMass > 0.0
+                                    ? std::clamp(remaining / groupMass, 0.0, 1.0)
+                                    : owner_.lifecycleProcess_->randomUnitOpen(particle);
+                                particle.frequency = owner_.opacity_->SampleThermalEnergyInGroup(owner_.cells_[cellIndex], group, localRandom, owner_.energyBoundaries_);
+                                owner_.notePostProcessDDMCRedistribution(particle);
+                                break;
+                            }
+                            remaining -= groupMass;
                         }
-                        remaining -= groupMass;
                     }
                 }
             }
@@ -1972,6 +2644,7 @@ public:
                     sourceCell.velocity = owner_.cells_[cellIndex].velocity;
                     MCParticle transportParticle = particle;
                     radiation_imc_detail::lorentzTransformToLab<PointT>(transportParticle, sourceCell, owner_.lightSpeed());
+                    recordDopplerWork(fluxWeightComoving, transportParticle.weight);
                     particle.velocity = transportParticle.velocity;
                     particle.frequency = transportParticle.frequency;
                     particle.weight = transportParticle.weight;
@@ -2036,6 +2709,53 @@ public:
                 ++owner_.ddmcTransportLeakCount_;
             }
             ++owner_.ddmcLeakCount_;
+        }
+        else if(comptonExitRate > 0.0 && eventPick > effectiveTotalLeakRate + upscatterRate)
+        {
+            // Causal out-of-band Compton breakout: packet jumped above groupCutoff
+            // at its hitting time dt with remaining particle.timeLeft > 0.
+            double exitPick = owner_.lifecycleProcess_->randomUnitOpen(particle) * comptonExitRate;
+            std::size_t targetGroup = data.groupCutoff;
+            for(std::size_t gp = data.groupCutoff; gp < NumGroups; ++gp)
+            {
+                if(comptonExitRates[gp] > 0.0)
+                {
+                    targetGroup = gp;
+                    exitPick -= comptonExitRates[gp];
+                    if(exitPick <= 0.0)
+                    {
+                        break;
+                    }
+                }
+            }
+            ComptonCellData const &cdata = owner_.comptonData_[cellIndex];
+            double const wBeforeExit = particle.weight;
+            double const exitRatio = owner_.comptonGroupCenters_[targetGroup] /
+                std::max(owner_.comptonGroupCenters_[gCurrent], std::numeric_limits<double>::min());
+            particle.weight = wBeforeExit * exitRatio;
+            double const exitComptonWork = particle.weight - wBeforeExit;
+            if(exitComptonWork != 0.0)
+            {
+                if(owner_.parameters_.postProcess.enabled && owner_.observer_)
+                {
+                    owner_.observer_->addComptonWork(exitComptonWork);
+                }
+                else if(!owner_.parameters_.noHydroFeedback && !owner_.parameters_.postProcess.enabled)
+                {
+                    owner_.lifecycleProcess_->tallyMaterialEnergy(cellIndex, -exitComptonWork);
+                }
+            }
+            particle.frequency = owner_.comptonProcess_->sampleExactComptonGroupFrequency(
+                cdata, targetGroup, particle);
+            owner_.lifecycleProcess_->clampFrequencyToBounds(particle.frequency);
+            owner_.notePostProcessDDMCRedistribution(particle);
+            particle.velocity = owner_.lifecycleProcess_->sampleRandomVelocity(
+                owner_.cells_[cellIndex], particle);
+            owner_.notePostProcessStochasticEvent(particle);
+            exitDDMCToTransport(false);
+            functionality.change = ParticleStatus::NO_CELL_MOVE;
+            ++owner_.ddmcUpscatterCount_;
+            return true;
         }
         else
         {
@@ -2394,6 +3114,7 @@ public:
             }
             else
             {
+                double const weightBeforeReflect = particle.weight;
                 faceComoving.velocity = owner_.lightSpeed() * reflectedDir;
                 if constexpr(radiation_imc_detail::has_member_velocity<CellT>::value)
                 {
@@ -2408,6 +3129,14 @@ public:
                 particle.velocity = faceComoving.velocity;
                 particle.frequency = faceComoving.frequency;
                 particle.weight = faceComoving.weight;
+                if(owner_.parameters_.postProcess.enabled && owner_.observer_)
+                {
+                    double const work = particle.weight - weightBeforeReflect;
+                    if(work != 0.0)
+                    {
+                        owner_.observer_->addDopplerWork(work);
+                    }
+                }
             }
     #ifdef MONTECARLO_POLARIZATION
             if(owner_.polarizationEnabled())
@@ -2433,6 +3162,7 @@ public:
             return true;
         }
 
+        double const weightBeforeAdmit = particle.weight;
         faceComoving.weight *= movingFactor;
         targetComoving = faceComoving;
         ++owner_.ddmcInterfaceAdmittedCount_;
@@ -2459,6 +3189,14 @@ public:
             }
         }
         double const admittedTargetWeight = targetComoving.weight;
+        if(owner_.parameters_.postProcess.enabled && owner_.observer_)
+        {
+            double const work = admittedTargetWeight - weightBeforeAdmit;
+            if(work != 0.0)
+            {
+                owner_.observer_->addDopplerWork(work);
+            }
+        }
         std::size_t splitCount = requiredSplitCount;
         // Additional packets are inserted directly into a local target.  A
         // remote target keeps one unbiased corrected-weight packet.

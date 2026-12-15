@@ -332,6 +332,144 @@ void scatterPolarizedThomson(ParticleT &p, Uniform01 &&u01)
     clampLinearPolarization(p.stokesQ, p.stokesU);
 }
 
+// One polarized Klein-Nishina scattering of p in place at fixed comoving
+// scattering cosine `cosTheta` (e.g. sampled from a MACE angle CDF or analytic
+// Thomson law). Holds `cosTheta` fixed, draws azimuth phi in [0, 2*pi) by exact
+// polarized Klein-Nishina rejection (marginal acceptance 1/2, zero distortion of
+// cosTheta), applies the electron-rest-frame Klein-Nishina Mueller matrix in the
+// scattering-plane normal basis n(phi) = normalize(k_in x k_out), and updates
+// velocity, Stokes (q, u), and polarizationBasis together.
+template<typename PointT, typename ParticleT, typename Uniform01>
+void scatterKleinNishina(ParticleT &p,
+                         double photonEnergyCo,
+                         double cosTheta,
+                         Uniform01 &&u01)
+{
+    initializeIfNeeded<PointT>(p);
+    auto unitOr = [](const PointT &v, const PointT &fallbackVector)
+    {
+        double const n = fallback::abs(v);
+        return n > kEpsilon && std::isfinite(n) ? v * (1.0 / n) : fallbackVector;
+    };
+    double const speed = std::max(fallback::abs(p.velocity), kEpsilon);
+    PointT const k = unitOr(p.velocity, PointT(0.0, 0.0, 1.0));
+    PointT const helper = std::abs(k.z) < 0.9 ? PointT(0.0, 0.0, 1.0) : PointT(0.0, 1.0, 0.0);
+    PointT const e1 = unitOr(helper - k * fallback::ScalarProd(helper, k), PointT(1.0, 0.0, 0.0));
+    PointT const e2 = fallback::CrossProduct(k, e1);
+
+    PointT const basis = p.polarizationBasis;
+    PointT e = basis - k * fallback::ScalarProd(basis, k);
+    {
+        double const n = fallback::abs(e);
+        e = n > kEpsilon && std::isfinite(n) ? e * (1.0 / n) : choosePerpendicularBasis(k);
+    }
+    PointT const f = fallback::CrossProduct(k, e);
+    double q = p.stokesQ;
+    double u = p.stokesU;
+    if(!std::isfinite(q) || !std::isfinite(u))
+    {
+        q = 0.0;
+        u = 0.0;
+    }
+    clampLinearPolarization(q, u);
+
+    double const mu = std::isfinite(cosTheta) ? std::clamp(cosTheta, -1.0, 1.0) : 0.0;
+    double const mu2 = mu * mu;
+    double const sin2 = std::max(0.0, 1.0 - mu2);
+    double const sinTheta = std::sqrt(sin2);
+
+    // Electron-rest-frame Compton recoil:
+    //   r_KN = 1 / [1 + (E_co / m_e c^2) * (1 - cosTheta)]
+    //   A_KN = r_KN + 1/r_KN - sin^2(theta)
+    //        = (1 + mu^2) + x * (x / (1 + x)) >= 1 + mu^2 >= 1,
+    // where x = (E_co / m_e c^2) * (1 - mu) >= 0 (cancellation- and overflow-safe).
+    double const eCo = (std::isfinite(photonEnergyCo) && photonEnergyCo > 0.0) ? photonEnergyCo : 0.0;
+    double const xRecoil = (eCo / units::me_c2) * std::max(0.0, 1.0 - mu);
+    double const deltaKN = (xRecoil > 0.0 && std::isfinite(xRecoil))
+        ? (xRecoil * (xRecoil / (1.0 + xRecoil)))
+        : 0.0;
+    double const aKN = (1.0 + mu2) + deltaKN;
+
+    p.polarizationInitialized = true;
+    if(sinTheta <= 1.0e-12)
+    {
+        // Degenerate forward (mu = +1) or backward (mu = -1) scattering:
+        // avoid 0/0 cleanly while matching the exact continuous KN limit.
+        if(mu >= 0.0)
+        {
+            p.velocity = k * speed;
+            p.polarizationBasis = e;
+            p.stokesQ = q;
+            p.stokesU = u;
+        }
+        else
+        {
+            double const depol = (aKN > kEpsilon && std::isfinite(aKN)) ? (2.0 / aKN) : 1.0;
+            p.velocity = k * (-speed);
+            p.polarizationBasis = e;
+            p.stokesQ = q * depol;
+            p.stokesU = -u * depol;
+        }
+        clampLinearPolarization(p.stokesQ, p.stokesU);
+        return;
+    }
+
+    double cosPhi = 1.0;
+    double sinPhi = 0.0;
+    double qn = 0.0;
+    double un = 0.0;
+    auto drawAzimuth = [&]()
+    {
+        double const phi = 2.0 * kPi * u01();
+        cosPhi = std::cos(phi);
+        sinPhi = std::sin(phi);
+        // Scattering-plane normal n(phi) = (k x kOut) / sin(theta) = cos(phi)*e2 - sin(phi)*e1.
+        PointT const n = e2 * cosPhi - e1 * sinPhi;
+        double const c = std::clamp(fallback::ScalarProd(e, n), -1.0, 1.0);
+        double const s = fallback::ScalarProd(f, n);
+        double const cos2 = c * c - s * s;
+        double const sin2Chi = 2.0 * c * s;
+        qn = q * cos2 + u * sin2Chi;
+        un = -q * sin2Chi + u * cos2;
+        clampLinearPolarization(qn, un);
+    };
+
+    // Accept phi iff 2 * U * A_KN <= A_KN + sin^2(theta) * q_n, written in
+    // normalized form U <= 0.5 * (1 + (sin^2(theta) / A_KN) * q_n) so large
+    // photon energies (huge A_KN >= 1) never overflow 2 * A_KN.
+    double const invAKN = 1.0 / aKN;
+    double const sin2OverA = sin2 * invAKN;
+    bool accepted = false;
+    for(int tries = 0; tries < 10000 && !accepted; ++tries)
+    {
+        drawAzimuth();
+        accepted = u01() <= 0.5 * (1.0 + sin2OverA * qn);
+    }
+    if(!accepted)
+    {
+        drawAzimuth();
+    }
+
+    PointT const kOut = unitOr(k * mu + e1 * (sinTheta * cosPhi) + e2 * (sinTheta * sinPhi), k);
+    p.velocity = kOut * speed;
+    double const denomNorm = 1.0 + sin2OverA * qn;
+    double const qPrimeNorm = sin2OverA + ((1.0 + mu2) * invAKN) * qn;
+    double const uPrimeNorm = (2.0 * mu * invAKN) * un;
+    if(!(denomNorm > kEpsilon) || !std::isfinite(denomNorm))
+    {
+        p.stokesQ = 0.0;
+        p.stokesU = 0.0;
+    }
+    else
+    {
+        double const invDenom = 1.0 / denomNorm;
+        p.stokesQ = qPrimeNorm * invDenom;
+        p.stokesU = uPrimeNorm * invDenom;
+    }
+    p.polarizationBasis = unitOr(e2 * cosPhi - e1 * sinPhi, choosePerpendicularBasis(kOut));
+    clampLinearPolarization(p.stokesQ, p.stokesU);
+}
+
 template<typename PointT, typename Uniform01>
 PointT sampleIsotropicVelocity(const PointT &referenceVelocity, Uniform01 &&u01)
 {

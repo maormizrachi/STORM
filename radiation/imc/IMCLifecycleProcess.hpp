@@ -107,12 +107,14 @@ public:
     void rejectUnsupportedParameters() const
     {
 
-        if(owner_.parameters_.withCompton && owner_.parameters_.withDDMC)
+        if(owner_.parameters_.withCompton && owner_.parameters_.withDDMC &&
+           !(owner_.parameters_.withMultigroupDDMC && owner_.parameters_.withMultigroupOpacity))
         {
-            StormError eo("RadiationIMC configuration is invalid: Compton and DDMC are incompatible");
+            StormError eo("RadiationIMC configuration is invalid: Compton with DDMC requires multigroup DDMC and multigroup opacity");
             eo.addEntry("withCompton", true);
             eo.addEntry("withDDMC", true);
-            eo.addEntry("Reason", "Compton group-changing transport has no DDMC derivation");
+            eo.addEntry("withMultigroupDDMC", owner_.parameters_.withMultigroupDDMC);
+            eo.addEntry("withMultigroupOpacity", owner_.parameters_.withMultigroupOpacity);
             throw eo;
         }
         if(owner_.parameters_.withDDMC && !owner_.componentBoundary())
@@ -219,10 +221,6 @@ public:
         }
         if(owner_.polarizationEnabled())
         {
-            if(owner_.parameters_.withCompton)
-            {
-                throw StormError("RadiationIMC polarization does not support Compton transport yet");
-            }
     #ifndef MONTECARLO_POLARIZATION
             throw StormError("RadiationIMC polarization requires a build with MONTECARLO_POLARIZATION");
     #else
@@ -591,7 +589,6 @@ public:
     {
 
             CellT &cell = owner_.cells_[cellIndex];
-            const double volume = owner_.componentGrid().GetVolume(cellIndex);
             const double specificEnergy = this->specificInternalEnergy(cellIndex);
 
             if constexpr(radiation_imc_detail::has_member_internal_energy_specific<CellT>::value)
@@ -826,7 +823,18 @@ public:
             // which evolves in the fluid's proper time, dtau = dt / gamma
             // (Roth et al. 2022, ApJ 933, 226, Eq. 44).
             owner_.factorFleck_[i] = 1.0 / (1.0 + owner_.parameters_.fleckArgumentScale * (4.0 * units::arad * boost::math::pow<3>(cell.temperature) * owner_.planckOpacities_[i] * owner_.lightSpeed() * fleckDt / gamma) / cv);
-            if(owner_.postProcessVolumeEmission_)
+            bool const forceCellFleckZero =
+                owner_.postProcessForceFleckZero_ ||
+                (i < owner_.postProcessFleckZeroMask_.size() && owner_.postProcessFleckZeroMask_[i] != 0);
+            if(forceCellFleckZero)
+            {
+                // Radiative-equilibrium post-process (Lucy temperature
+                // relaxation): every absorption is immediately re-emitted
+                // isotropically and unpolarized so packet energy is
+                // conserved through the envelope.
+                owner_.factorFleck_[i] = 0.0;
+            }
+            else if(owner_.postProcessVolumeEmission_)
             {
                 // Fixed-temperature post-process with explicit volume
                 // emission: absorption is real and emission is the snapshot
@@ -834,14 +842,6 @@ public:
                 // mean free path (Eddington-Barbier), so nothing has to be
                 // transported through thick layers and no packet is immortal.
                 owner_.factorFleck_[i] = 1.0;
-            }
-            else if(owner_.postProcessForceFleckZero_)
-            {
-                // Radiative-equilibrium post-process (Lucy temperature
-                // relaxation): every absorption is immediately re-emitted
-                // isotropically and unpolarized so packet energy is
-                // conserved through the envelope.
-                owner_.factorFleck_[i] = 0.0;
             }
             if(!std::isfinite(owner_.factorFleck_[i]) ||
                 owner_.factorFleck_[i] < 0.0 || owner_.factorFleck_[i] > 1.0)
@@ -896,11 +896,54 @@ public:
             }
         }
 
+        if(owner_.parameters_.withCompton && !reuseComptonPrecompute)
+        {
+            owner_.comptonProcess_->precomputeComptonData(sourceDt);
+        }
+        if(owner_.parameters_.withCompton && owner_.comptonData_.size() == Ncells)
+        {
+            // Populate Planck-mean MACE scattering opacity before DDMC precompute
+            // so DDMC polarization history and diagnostics see the active Compton
+            // scattering rate rather than zero or stale elastic opacity.
+            for(std::size_t i = 0; i < Ncells; ++i)
+            {
+                ComptonCellData const &cdata = owner_.comptonData_[i];
+                double planckScat = 0.0;
+                double planckNorm = 0.0;
+                for(std::size_t g = 0; g < NumGroups; ++g)
+                {
+                    double const sigS_g = std::max(0.0, cdata.comptonOutRate[g] + cdata.comptonInGroupRate[g]);
+                    double const bg = std::max(0.0, cdata.planckFraction[g]);
+                    planckScat += sigS_g * bg;
+                    planckNorm += bg;
+                }
+                if(planckNorm > 0.0 && std::isfinite(planckScat))
+                {
+                    owner_.scatteringOpacities_[i] = planckScat / planckNorm;
+                }
+                else
+                {
+                    double meanScat = 0.0;
+                    for(std::size_t g = 0; g < NumGroups; ++g)
+                    {
+                        meanScat += std::max(0.0, cdata.comptonOutRate[g] + cdata.comptonInGroupRate[g]);
+                    }
+                    owner_.scatteringOpacities_[i] = meanScat / static_cast<double>(NumGroups);
+                }
+            }
+        }
+        if(owner_.parameters_.withCompton && owner_.parameters_.withMultigroupOpacity)
+        {
+            owner_.comptonProcess_->beginThinnedStep(Ncells, reuseComptonPrecompute);
+        }
+        owner_.comptonDataReusableInPreStep_ = false;
+
         if(owner_.waveTransport_->GreyKernelEligible() ||
             owner_.waveTransport_->WaveIMCEligible() ||
             owner_.parameters_.withRandomWalk ||
             owner_.parameters_.withDDMC ||
-            owner_.postProcessForceFleckZero_)
+            owner_.postProcessForceFleckZero_ ||
+            !owner_.postProcessFleckZeroMask_.empty())
         {
             owner_.updateGridData();
         }
@@ -937,15 +980,6 @@ public:
         owner_.postProcessImcClockExpiredSteps_ = 0;
         owner_.ddmcEngine_->precomputePostProcessCompressionClockRates();
 
-        if(owner_.parameters_.withCompton && !reuseComptonPrecompute)
-        {
-            owner_.comptonProcess_->precomputeComptonData(sourceDt);
-        }
-        if(owner_.parameters_.withCompton && owner_.parameters_.withMultigroupOpacity)
-        {
-            owner_.comptonProcess_->beginThinnedStep(Ncells, reuseComptonPrecompute);
-        }
-        owner_.comptonDataReusableInPreStep_ = false;
         owner_.waveTransport_->prepareStep();
         return sourceDt;
     }
@@ -982,7 +1016,7 @@ void appendBoundaryParticles(std::vector<MCParticle> &newParticles, double fullD
             this->setInitialWeightFromWeight(particle);
             if(owner_.parameters_.postProcess.enabled)
             {
-                particle.timeLeft = transportDt * this->randomUnitOpen(particle);
+                particle.timeLeft = transportDt;
             }
         });
         boundaryParticles.erase(std::remove_if(boundaryParticles.begin(), boundaryParticles.end(),
@@ -1032,13 +1066,13 @@ void appendBoundaryParticles(std::vector<MCParticle> &newParticles, double fullD
         const double sourceDt = this->preparePreStepTables(fullDt);
         const double transportDt = owner_.parameters_.postProcess.enabled
             ? owner_.parameters_.postProcess.transportTime : fullDt;
-        auto startTransport = [this, transportDt](std::vector<MCParticle> &particles)
+        auto startTransport = [transportDt, this](std::vector<MCParticle> &particles)
         {
             if(owner_.parameters_.postProcess.enabled)
             {
                 for(MCParticle &particle : particles)
                 {
-                    particle.timeLeft = transportDt * this->randomUnitOpen(particle);
+                    particle.timeLeft = transportDt;
                 }
             }
         };

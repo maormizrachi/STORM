@@ -52,7 +52,8 @@ enum class AdvanceEvent : std::uint8_t
     DDMCLeak,
     IMCLeak,
     Upscatter,
-    GroupCutoff
+    GroupCutoff,
+    CoreSink
 };
 
 template<typename PointT>
@@ -482,6 +483,8 @@ struct AdvanceResult
     double absorbedEnergy = 0.0;
     // Signed comoving compression work this step applied, for the observer.
     double compressionWork = 0.0;
+    // Energy absorbed inward at a Marshak CER boundary, for the observer.
+    double coreSinkEnergy = 0.0;
     std::uint8_t taken = 0;
     std::uint8_t entered = 0;
     std::uint8_t remotePendingFlux = 0;
@@ -1587,22 +1590,132 @@ AdvanceResult<typename ViewsT::point_type> AdvanceDDMC(ParticleT &particle, Cold
         }
     }
     ::STORM::transport::AccumulateEnergy(views, views.pendingRadiationEnergy[cellIndex], integratedEnergy);
-    if(views.pendingGroupRadiationEnergy != nullptr && pgrw &&
-       groupCutoff > 0 && groupCutoff <= views.groupCount &&
-       ddmc.cellTemperature != nullptr)
+    if(views.pendingGroupRadiationEnergy != nullptr && views.groupCount > 0 &&
+       views.energyBoundaries != nullptr)
     {
-        const double kT = boltzmannConstant * ddmc.cellTemperature[cellIndex];
-        const double bandMass = PlanckBandMass(
-            views.energyBoundaries, kT, 0, groupCutoff);
-        if(bandMass > 0.0)
+        std::size_t g0 = 0;
+        while(g0 + 1 < views.groupCount &&
+              particle.frequency >= views.energyBoundaries[g0 + 1])
         {
-            for(std::size_t group = 0; group < groupCutoff; ++group)
+            ++g0;
+        }
+        if(pgrw && groupCutoff > 0 && groupCutoff <= views.groupCount)
+        {
+            if(g0 >= groupCutoff)
             {
-                const double groupMass = PlanckBandMass(
-                    views.energyBoundaries, kT, group, group + 1);
-                VOLT::AtomicAdd(&views.pendingGroupRadiationEnergy[cellIndex * views.groupCount + group],
-                                integratedEnergy * groupMass / bandMass);
+                g0 = groupCutoff - 1;
             }
+            double sigmaAG0 = 0.0;
+            const double *cellCdf = views.thermalEmissionCdf != nullptr
+                ? (views.thermalEmissionCdf + cellIndex * (views.groupCount + 1))
+                : nullptr;
+            const double kT = ddmc.cellTemperature != nullptr
+                ? boltzmannConstant * ddmc.cellTemperature[cellIndex]
+                : 0.0;
+            if(views.groupAbsorptionOpacities != nullptr)
+            {
+                sigmaAG0 = views.groupAbsorptionOpacities[cellIndex * views.groupCount + g0];
+            }
+            else if(views.thermalFrequencyLaw == ThermalFrequencyLaw::BoseEinstein0 &&
+                    views.spectralAbsorptionScale != nullptr &&
+                    particle.frequency > 0.0)
+            {
+                const double invE = 1.0 / particle.frequency;
+                sigmaAG0 = views.spectralAbsorptionScale[cellIndex] * invE * invE * invE;
+            }
+            else if(cellCdf != nullptr && kT > 0.0)
+            {
+                const double fluorG0 = cellCdf[g0 + 1] - cellCdf[g0];
+                const double bG0 = PlanckBandMass(views.energyBoundaries, kT, g0, g0 + 1);
+                if(bG0 > 1.0e-300 && fluorG0 >= 0.0 && VOLT::IsFinite(fluorG0 / bG0))
+                {
+                    sigmaAG0 = fluorG0 / bG0;
+                }
+                else if(views.spectralAbsorptionScale != nullptr && particle.frequency > 0.0)
+                {
+                    const double invE = 1.0 / particle.frequency;
+                    sigmaAG0 = views.spectralAbsorptionScale[cellIndex] * invE * invE * invE;
+                }
+                else
+                {
+                    sigmaAG0 = ddmc.sigmaEnergyAbs[cellIndex];
+                }
+            }
+            else if(views.spectralAbsorptionScale != nullptr && particle.frequency > 0.0)
+            {
+                const double invE = 1.0 / particle.frequency;
+                sigmaAG0 = views.spectralAbsorptionScale[cellIndex] * invE * invE * invE;
+            }
+            else
+            {
+                sigmaAG0 = ddmc.sigmaEnergyAbs[cellIndex];
+            }
+            if(!(sigmaAG0 > 0.0) || !VOLT::IsFinite(sigmaAG0))
+            {
+                sigmaAG0 = 0.0;
+            }
+
+            const double eta = views.speedOfLight * (1.0 - fleck) * sigmaAG0 * dt;
+            double wTh = 0.0;
+            if(eta > 1.0e-8)
+            {
+                wTh = 1.0 + VOLT::Expm1(-eta) / eta;
+            }
+            else if(eta > 0.0)
+            {
+                wTh = 0.5 * eta;
+            }
+            if(wTh < 0.0)
+            {
+                wTh = 0.0;
+            }
+            else if(wTh > 1.0)
+            {
+                wTh = 1.0;
+            }
+
+            double bandFluorSum = 0.0;
+            if(cellCdf != nullptr && wTh > 0.0)
+            {
+                for(std::size_t group = 0; group < groupCutoff; ++group)
+                {
+                    const double dg = cellCdf[group + 1] - cellCdf[group];
+                    if(dg > 0.0 && VOLT::IsFinite(dg))
+                    {
+                        bandFluorSum += dg;
+                    }
+                }
+            }
+
+            if(wTh > 0.0 && bandFluorSum > 0.0)
+            {
+                const double directEnergy = (1.0 - wTh) * integratedEnergy;
+                const double fluorEnergy = wTh * integratedEnergy;
+                if(directEnergy != 0.0)
+                {
+                    VOLT::AtomicAdd(&views.pendingGroupRadiationEnergy[cellIndex * views.groupCount + g0],
+                                    directEnergy);
+                }
+                for(std::size_t group = 0; group < groupCutoff; ++group)
+                {
+                    const double dg = cellCdf[group + 1] - cellCdf[group];
+                    if(dg > 0.0 && VOLT::IsFinite(dg))
+                    {
+                        VOLT::AtomicAdd(&views.pendingGroupRadiationEnergy[cellIndex * views.groupCount + group],
+                                        fluorEnergy * (dg / bandFluorSum));
+                    }
+                }
+            }
+            else
+            {
+                VOLT::AtomicAdd(&views.pendingGroupRadiationEnergy[cellIndex * views.groupCount + g0],
+                                integratedEnergy);
+            }
+        }
+        else
+        {
+            VOLT::AtomicAdd(&views.pendingGroupRadiationEnergy[cellIndex * views.groupCount + g0],
+                            integratedEnergy);
         }
     }
     particle.weight *= 1.0 + expFactor;
@@ -1806,6 +1919,20 @@ AdvanceResult<typename ViewsT::point_type> AdvanceDDMC(ParticleT &particle, Cold
         if(!(Dot(normal, normal) > 0.0))
         {
             result.error = AdvanceError::InvalidNormal;
+            return result;
+        }
+        if(ddmc.externalSourceAbsorbInward != 0)
+        {
+            if(ddmc.observerCoreSinkEnergy != nullptr)
+            {
+                VOLT::AtomicAdd(&(*ddmc.observerCoreSinkEnergy), particle.weight);
+            }
+            result.coreSinkEnergy = particle.weight;
+            radiationFlags = static_cast<std::uint8_t>(radiationFlags & ~(ddmcFlags | pending));
+            cold.pendingFlux = PointT{};
+            result.step.change = ParticleStatus::REMOVE;
+            result.event = AdvanceEvent::CoreSink;
+            AccumulateCounter(ddmc.leakCount);
             return result;
         }
         const double eventEnergy = VOLT::Abs(particle.weight);

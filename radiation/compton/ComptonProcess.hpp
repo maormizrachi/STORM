@@ -1,7 +1,10 @@
 #ifndef STORM_RADIATION_COMPTON_PROCESS_HPP
 #define STORM_RADIATION_COMPTON_PROCESS_HPP
 
+#include <array>
+
 #include "../imc/IMCComponentBase.hpp"
+#include "../observer/PlanckFrequencySampler.hpp"
 #include "../source/SourceCore.hpp"
 #include "ComptonPairThrottle.hpp"
 
@@ -96,6 +99,76 @@ public:
         owner_.comptonThinnedGridChecked_ = true;
     }
 
+    double effectiveElectronTemperature(std::size_t cellIndex, const CellT &cell) const
+    {
+        if(cellIndex < owner_.postProcessEffectiveElectronTemperatures_.size())
+        {
+            double const tEff = owner_.postProcessEffectiveElectronTemperatures_[cellIndex];
+            if(tEff > 0.0 && std::isfinite(tEff))
+            {
+                return tEff;
+            }
+        }
+        return cell.temperature;
+    }
+
+    static double sampleAnalyticThomsonCosine(double u)
+    {
+        double const clampedU = std::clamp(u, 0.0, 1.0);
+        double const q = 4.0 * clampedU - 2.0;
+        double const aq = std::abs(q);
+        double const s = std::cbrt(aq + std::hypot(aq, 1.0));
+        double const mu = std::copysign(s - 1.0 / s, q);
+        return std::clamp(mu, -1.0, 1.0);
+    }
+
+    double sampleExactComptonGroupFrequency(
+        const ComptonCellData &data,
+        std::size_t targetGroup,
+        MCParticle &particle) const
+    {
+        if(targetGroup >= NumGroups)
+        {
+            throw StormError("RadiationIMC received an invalid Compton target group");
+        }
+        double const eLo = owner_.energyBoundaries_[targetGroup];
+        double const eHi = owner_.energyBoundaries_[targetGroup + 1];
+        double const eHiStrict = std::nextafter(eHi, eLo);
+        double eRadTotal = 0.0;
+        for(std::size_t g = 0; g < NumGroups; ++g)
+        {
+            eRadTotal += std::max(0.0, data.oldRadiationEnergy[g]);
+        }
+        double const tRad = (eRadTotal > 0.0 && std::isfinite(eRadTotal))
+            ? std::pow(eRadTotal / units::arad, 0.25)
+            : 0.0;
+        double const sampleT = std::max(data.temperature, tRad);
+        double const kT = units::k_boltz * sampleT;
+        double const u = owner_.lifecycleProcess_->randomUnitOpen(particle);
+        double frequency = this->frequencyForComptonGroup(targetGroup);
+        if(kT > 0.0 && std::isfinite(kT) && eHi > eLo)
+        {
+            double const a = eLo / kT;
+            double const b = eHi / kT;
+            bool valid = false;
+            double const x = planck_sampling::sampleDimensionlessPlanckInRange(a, b, u, valid);
+            if(valid && std::isfinite(x))
+            {
+                frequency = x * kT;
+            }
+            else if(std::isfinite(a) && std::isfinite(b) && a >= 700.0 && b > a)
+            {
+                // Deep Wien tail where Clark_series underflows to zero in binary64:
+                // draw from the shifted truncated exponential e^{-(x - a)} on [a, b].
+                double const span = b - a;
+                double const tail = (span < 700.0) ? -std::expm1(-span) : 1.0;
+                double const dx = -std::log1p(-std::clamp(u, 0.0, std::nextafter(1.0, 0.0)) * tail);
+                frequency = (a + std::min(dx, span)) * kT;
+            }
+        }
+        return std::clamp(frequency, eLo, std::max(eLo, eHiStrict));
+    }
+
     void precomputeComptonData(double sourceDt)
     {
 
@@ -129,13 +202,15 @@ public:
             {
                 CellT const &cell = owner_.cells_[i];
                 ComptonCellData &data = owner_.comptonData_[i];
+                double const rho = owner_.lifecycleProcess_->density(i);
+                double const electronTemperature = this->effectiveElectronTemperature(i, cell);
                 data.volume = owner_.componentGrid().GetVolume(i);
-                data.temperature = cell.temperature;
+                data.temperature = electronTemperature;
                 data.Um = units::arad * boost::math::pow<4>(cell.temperature);
                 const auto &tracers = owner_.traits_.tracers(cell);
                 const auto &tracerNames = owner_.traits_.tracerNames(cell);
                 data.cv = owner_.eos_->dT2cv(
-                    owner_.lifecycleProcess_->density(i), cell.temperature, tracers, tracerNames);
+                    rho, cell.temperature, tracers, tracerNames);
                 if(!std::isfinite(data.cv) || data.cv <= 0.0)
                 {
                     StormError eo("RadiationIMC Compton precompute requires positive heat capacity");
@@ -160,6 +235,8 @@ public:
                     }
                 }
 
+                bool const hasOverrideEg = i < owner_.postProcessComptonGroupEnergies_.size();
+                double oldEgSum = 0.0;
                 for(std::size_t group = 0; group < NumGroups; ++group)
                 {
                     if(planckIntegralTotal > 0.0)
@@ -182,9 +259,42 @@ public:
                     }
                     data.absorptionOpacity[group] = absorptionOpacity;
                     data.planckOpacity += absorptionOpacity * data.planckFraction[group];
-                    data.oldRadiationEnergy[group] = std::max(
-                        0.0,
-                        owner_.traits_.groupEnergyPerMass(cell, group) * owner_.lifecycleProcess_->density(i));
+                    double egVal = 0.0;
+                    if(hasOverrideEg)
+                    {
+                        double const raw = owner_.postProcessComptonGroupEnergies_[i][group];
+                        egVal = (std::isfinite(raw) && raw > 0.0) ? raw : 0.0;
+                    }
+                    else
+                    {
+                        double const raw = owner_.traits_.groupEnergyPerMass(cell, group) * rho;
+                        egVal = (std::isfinite(raw) && raw > 0.0) ? raw : 0.0;
+                    }
+                    data.oldRadiationEnergy[group] = egVal;
+                    oldEgSum += egVal;
+                }
+                if(!hasOverrideEg && !(oldEgSum > 0.0))
+                {
+                    if constexpr(radiation_imc_detail::has_member_radiation_energy<CellT>::value)
+                    {
+                        double const eRadVol = (std::isfinite(cell.Erad) && cell.Erad > 0.0 && rho > 0.0)
+                            ? (cell.Erad * rho)
+                            : 0.0;
+                        if(eRadVol > 0.0 && std::isfinite(eRadVol))
+                        {
+                            double const tRad = std::pow(eRadVol / units::arad, 0.25);
+                            double const kTRad = units::k_boltz * tRad;
+                            if(kTRad > 0.0 && std::isfinite(kTRad))
+                            {
+                                GroupArray const tradPdf = planck_sampling::computeGroupPlanckPdf<NumGroups>(
+                                    owner_.energyBoundaries_, kTRad);
+                                for(std::size_t group = 0; group < NumGroups; ++group)
+                                {
+                                    data.oldRadiationEnergy[group] = eRadVol * tradPdf[group];
+                                }
+                            }
+                        }
+                    }
                 }
                 owner_.planckOpacities_[i] = data.planckOpacity;
                 for(std::size_t group = 0; group < NumGroups; ++group)
@@ -210,19 +320,26 @@ public:
                 double gamma = 1.0;
                 if constexpr(radiation_imc_detail::has_member_velocity<CellT>::value)
                 {
-                    if(owner_.parameters_.withHydro && !owner_.parameters_.MMC &&
-                       !owner_.parameters_.staticScatterers)
+                    if((owner_.parameters_.withHydro && !owner_.parameters_.MMC &&
+                        !owner_.parameters_.staticScatterers) ||
+                       (owner_.parameters_.postProcess.enabled &&
+                        owner_.parameters_.postProcess.useCellVelocities))
                     {
                         gamma = 1.0 / std::sqrt(
                             1.0 - ScalarProd(cell.velocity, cell.velocity) *
                             owner_.inverseLightSpeedSquared());
                     }
                 }
+                bool const forceCellFleckZero =
+                    owner_.postProcessForceFleckZero_ ||
+                    (i < owner_.postProcessFleckZeroMask_.size() && owner_.postProcessFleckZeroMask_[i] != 0);
+                bool const fleckOverridden = forceCellFleckZero || owner_.postProcessVolumeEmission_;
                 // The gas temperature evolves in its proper time, dtau = dt / gamma,
                 // as in the non-Compton Fleck factor.
                 double const cdtEff = owner_.lightSpeed() * sourceDt / gamma;
                 double denominator = 1.0 + data.beta * cdtEff * data.Gamma;
-                if((denominator <= 0.0 || data.Upsilon < 0.0) &&
+                if(!fleckOverridden &&
+                   (denominator <= 0.0 || data.Upsilon < 0.0) &&
                    owner_.parameters_.comptonAllowNZeroFallback)
                 {
                     ComptonOccupationMode fallbackMode = ComptonOccupationMode::Zero;
@@ -242,16 +359,27 @@ public:
                     this->recomputeComptonContractions(data);
                     denominator = 1.0 + data.beta * cdtEff * data.Gamma;
                 }
-                if(!std::isfinite(denominator) || denominator <= 0.0)
+                if(forceCellFleckZero)
                 {
-                    StormError eo("Compton Fleck denominator is nonpositive");
-                    eo.addEntry("Cell index", i);
-                    eo.addEntry("Denominator", denominator);
-                    eo.addEntry("Gamma", data.Gamma);
-                    eo.addEntry("Upsilon", data.Upsilon);
-                    throw eo;
+                    data.fleck = 0.0;
                 }
-                data.fleck = 1.0 / denominator;
+                else if(owner_.postProcessVolumeEmission_)
+                {
+                    data.fleck = 1.0;
+                }
+                else
+                {
+                    if(!std::isfinite(denominator) || denominator <= 0.0)
+                    {
+                        StormError eo("Compton Fleck denominator is nonpositive");
+                        eo.addEntry("Cell index", i);
+                        eo.addEntry("Denominator", denominator);
+                        eo.addEntry("Gamma", data.Gamma);
+                        eo.addEntry("Upsilon", data.Upsilon);
+                        throw eo;
+                    }
+                    data.fleck = 1.0 / denominator;
+                }
                 if(!std::isfinite(data.fleck) || data.fleck < 0.0 || data.fleck > 1.0)
                 {
                     StormError eo("Invalid Compton-modified Fleck factor");
@@ -263,7 +391,7 @@ public:
                     throw eo;
                 }
                 data.betaCdtF = data.beta * cdtEff * data.fleck;
-                if(std::abs(data.Gamma) > 1e-200)
+                if(!fleckOverridden && std::abs(data.Gamma) > 1e-200)
                 {
                     data.betaCdtF = (1.0 - data.fleck) / data.Gamma;
                 }
@@ -386,8 +514,11 @@ public:
 
             bool const usePlanckLTE =
                 occupationMode == ComptonOccupationMode::PlanckFunction;
+            double const electronT = (data.temperature > 0.0 && std::isfinite(data.temperature))
+                ? data.temperature
+                : cell.temperature;
             double const lteTemperature = usePlanckLTE
-                ? this->computeLteTemperature(cell, cellIndex) : cell.temperature;
+                ? this->computeLteTemperature(cell, cellIndex) : electronT;
             GroupArray ltePlanckFractions{};
             if(usePlanckLTE)
             {
@@ -431,7 +562,7 @@ public:
                     radiationDensity += std::max(0.0, data.oldRadiationEnergy[group]);
                 }
                 double const capTemperature = std::max(
-                    cell.temperature, std::pow(radiationDensity / units::arad, 0.25));
+                    electronT, std::pow(radiationDensity / units::arad, 0.25));
                 double const kTCap = units::k_boltz * capTemperature;
                 double const capRadiationDensity = units::arad * boost::math::pow<4>(capTemperature);
                 if(kTCap > 0.0 && std::isfinite(kTCap))
@@ -497,13 +628,26 @@ public:
                 : std::clamp(lteTemperature,
                              std::max(0.0001 * units::kev_kelvin, owner_.comptonMatrixGen_->GetMinimumTemperature()),
                              owner_.comptonMatrixGen_->GetMaximumTemperature() * 0.9999);
+            double freeElectronsPerAmu = 1.0;
+            if constexpr(radiation_imc_detail::has_calc_free_electrons_per_amu_at_temperature<OpacityT, CellT>::value)
+            {
+                freeElectronsPerAmu = owner_.opacity_->CalcFreeElectronsPerAmuAtTemperature(cell, electronT);
+            }
+            else if constexpr(radiation_imc_detail::has_calc_free_electrons_per_amu<OpacityT, CellT>::value)
+            {
+                freeElectronsPerAmu = owner_.opacity_->CalcFreeElectronsPerAmu(cell);
+            }
+            if(!std::isfinite(freeElectronsPerAmu) || freeElectronsPerAmu < 0.0)
+            {
+                freeElectronsPerAmu = 0.0;
+            }
             double lastGroupUpScatter = 0.0;
             double lastGroupDownScatter = 0.0;
             owner_.comptonMatrixGen_->GetTauMatrix(
                 temperature,
                 std::max(0.0, owner_.lifecycleProcess_->density(cellIndex)),
                 1.0,
-                1.0,
+                freeElectronsPerAmu,
                 data.tau,
                 data.dtau_dUm,
                 lastGroupUpScatter,
@@ -1597,72 +1741,166 @@ public:
                 throw StormError("RadiationIMC Compton CDF returned an invalid target group");
             }
 
+            double const photonEnergyCo = particle.frequency;
+            double cosine = 0.0;
             if(owner_.parameters_.comptonAngleDependent)
             {
-                std::vector<double> angleCdf;
-                owner_.comptonMatrixGen_->GetAngleCdf(
-                    data.temperature, sourceGroup, targetGroup, angleCdf);
-                std::size_t const angleBins =
-                    owner_.comptonMatrixGen_->GetAngleBinCount();
-                if(angleBins == 0 || angleCdf.size() != angleBins + 1)
+                bool const thomsonFastPath = inGroup &&
+                    photonEnergyCo < 1.0 * units::kev &&
+                    data.temperature < 1.0e6;
+                if(thomsonFastPath)
                 {
-                    throw StormError("RadiationIMC Compton backend returned an invalid angle CDF");
-                }
-                double const random = owner_.lifecycleProcess_->randomUnitOpen(particle);
-                std::size_t iteratorBin = 0;
-                auto const iterator = std::upper_bound(
-                    angleCdf.begin(), angleCdf.end(), random);
-                if(iterator != angleCdf.begin())
-                {
-                    iteratorBin = static_cast<std::size_t>(
-                        std::distance(angleCdf.begin(), iterator) - 1);
-                }
-                iteratorBin = std::min(iteratorBin, angleBins - 1);
-                double const lowerCdf = angleCdf[iteratorBin];
-                double const upperCdf = angleCdf[iteratorBin + 1];
-                double const fraction = upperCdf > lowerCdf
-                    ? (random - lowerCdf) / (upperCdf - lowerCdf) : 0.5;
-                double const binWidth = 2.0 /
-                    static_cast<double>(angleBins);
-                double const cosine = -1.0 +
-                    (static_cast<double>(iteratorBin) +
-                     std::clamp(fraction, 0.0, 1.0)) * binWidth;
-                double const sine = std::sqrt(
-                    std::max(0.0, 1.0 - cosine * cosine));
-                double const pi = 3.141592653589793238462643383279502884;
-                double const phi = 2.0 * pi * owner_.lifecycleProcess_->randomUnitOpen(particle);
-                double const speed = fastabs(oldVelocity);
-                PointT const oldDirection = speed > 0.0
-                    ? oldVelocity / speed : PointT(0.0, 0.0, 1.0);
-                PointT helper = std::abs(oldDirection.z) < 0.9
-                    ? PointT(0.0, 0.0, 1.0)
-                    : PointT(1.0, 0.0, 0.0);
-                PointT perpendicular1 = helper -
-                    ScalarProd(helper, oldDirection) * oldDirection;
-                if(fastabs(perpendicular1) > 0.0)
-                {
-                    perpendicular1 = normalize(perpendicular1);
+                    cosine = sampleAnalyticThomsonCosine(
+                        owner_.lifecycleProcess_->randomUnitOpen(particle));
                 }
                 else
                 {
-                    perpendicular1 = PointT(1.0, 0.0, 0.0);
+                    std::size_t const angleBins =
+                        owner_.comptonMatrixGen_->GetAngleBinCount();
+                    if(angleBins == 0)
+                    {
+                        throw StormError("RadiationIMC Compton backend returned an invalid angle CDF");
+                    }
+                    std::size_t const needed = angleBins + 1;
+                    std::array<double, 65> stackCdf{};
+                    std::vector<double> heapCdf;
+                    double const *cdfBegin = nullptr;
+                    if(needed <= stackCdf.size())
+                    {
+                        std::size_t const actual = owner_.comptonMatrixGen_->GetAngleCdf(
+                            data.temperature, sourceGroup, targetGroup,
+                            stackCdf.data(), stackCdf.size());
+                        if(actual != needed)
+                        {
+                            throw StormError("RadiationIMC Compton backend returned an invalid angle CDF");
+                        }
+                        cdfBegin = stackCdf.data();
+                    }
+                    else
+                    {
+                        owner_.comptonMatrixGen_->GetAngleCdf(
+                            data.temperature, sourceGroup, targetGroup, heapCdf);
+                        if(heapCdf.size() != needed)
+                        {
+                            throw StormError("RadiationIMC Compton backend returned an invalid angle CDF");
+                        }
+                        cdfBegin = heapCdf.data();
+                    }
+                    double const *cdfEnd = cdfBegin + needed;
+                    double const random = owner_.lifecycleProcess_->randomUnitOpen(particle);
+                    std::size_t iteratorBin = 0;
+                    double const *const iterator = std::upper_bound(
+                        cdfBegin, cdfEnd, random);
+                    if(iterator != cdfBegin)
+                    {
+                        iteratorBin = static_cast<std::size_t>(
+                            std::distance(cdfBegin, iterator) - 1);
+                    }
+                    iteratorBin = std::min(iteratorBin, angleBins - 1);
+                    double const lowerCdf = cdfBegin[iteratorBin];
+                    double const upperCdf = cdfBegin[iteratorBin + 1];
+                    double const fraction = upperCdf > lowerCdf
+                        ? (random - lowerCdf) / (upperCdf - lowerCdf) : 0.5;
+                    double const binWidth = 2.0 /
+                        static_cast<double>(angleBins);
+                    cosine = std::clamp(-1.0 +
+                        (static_cast<double>(iteratorBin) +
+                         std::clamp(fraction, 0.0, 1.0)) * binWidth,
+                        -1.0, 1.0);
                 }
-                PointT const perpendicular2 =
-                    normalize(CrossProduct(oldDirection, perpendicular1));
-                PointT const newDirection = normalize(
-                    oldDirection * cosine +
-                    sine * (std::cos(phi) * perpendicular1 +
-                            std::sin(phi) * perpendicular2));
-                particle.velocity = newDirection * owner_.lightSpeed();
+        #ifdef MONTECARLO_POLARIZATION
+                if(owner_.polarizationEnabled())
+                {
+                    auto u01 = [&]()
+                    {
+                        return owner_.lifecycleProcess_->randomUnitOpen(particle);
+                    };
+                    polarization::scatterKleinNishina<PointT>(
+                        particle, photonEnergyCo, cosine, u01);
+                }
+                else
+        #endif
+                {
+                    double const sine = std::sqrt(
+                        std::max(0.0, 1.0 - cosine * cosine));
+                    double const pi = 3.141592653589793238462643383279502884;
+                    double const phi = 2.0 * pi * owner_.lifecycleProcess_->randomUnitOpen(particle);
+                    double const speed = fastabs(oldVelocity);
+                    PointT const oldDirection = speed > 0.0
+                        ? oldVelocity / speed : PointT(0.0, 0.0, 1.0);
+                    PointT helper = std::abs(oldDirection.z) < 0.9
+                        ? PointT(0.0, 0.0, 1.0)
+                        : PointT(1.0, 0.0, 0.0);
+                    PointT perpendicular1 = helper -
+                        ScalarProd(helper, oldDirection) * oldDirection;
+                    if(fastabs(perpendicular1) > 0.0)
+                    {
+                        perpendicular1 = normalize(perpendicular1);
+                    }
+                    else
+                    {
+                        perpendicular1 = PointT(1.0, 0.0, 0.0);
+                    }
+                    PointT const perpendicular2 =
+                        normalize(CrossProduct(oldDirection, perpendicular1));
+                    PointT const newDirection = normalize(
+                        oldDirection * cosine +
+                        sine * (std::cos(phi) * perpendicular1 +
+                                std::sin(phi) * perpendicular2));
+                    particle.velocity = newDirection * owner_.lightSpeed();
+                }
             }
             else
             {
-                particle.velocity = owner_.lifecycleProcess_->sampleScatterVelocity(cell, particle);
+        #ifdef MONTECARLO_POLARIZATION
+                if(owner_.polarizationEnabled())
+                {
+                    cosine = 2.0 * owner_.lifecycleProcess_->randomUnitOpen(particle) - 1.0;
+                    auto u01 = [&]()
+                    {
+                        return owner_.lifecycleProcess_->randomUnitOpen(particle);
+                    };
+                    polarization::scatterKleinNishina<PointT>(
+                        particle, photonEnergyCo, cosine, u01);
+                }
+                else
+        #endif
+                {
+                    particle.velocity = owner_.lifecycleProcess_->sampleScatterVelocity(cell, particle);
+                    double const oldSpeed = fastabs(oldVelocity);
+                    double const newSpeed = fastabs(particle.velocity);
+                    if(oldSpeed > 0.0 && newSpeed > 0.0)
+                    {
+                        cosine = std::clamp(
+                            ScalarProd(oldVelocity, particle.velocity) / (oldSpeed * newSpeed),
+                            -1.0, 1.0);
+                    }
+                }
             }
 
-            // An in-group scattering changes only the direction.
+            // An in-group scattering changes only the direction for all bounded
+            // groups g < G - 1 (MACE's tau_{g -> g-1} already carries 100% of
+            // bounded-group recoil). Apply sub-grid cold recoil ONLY in the top
+            // group g = G - 1 under Exact mode when single-scatter exit across
+            // E_{G-1} is kinematically impossible and E_co > 20 k_B T_e.
             if(inGroup)
             {
+                if(this->exactEvents() && sourceGroup + 1 == NumGroups && photonEnergyCo > 0.0)
+                {
+                    double const eLower = owner_.energyBoundaries_[NumGroups - 1];
+                    double const maxRecoilE = photonEnergyCo / (1.0 + 2.0 * photonEnergyCo / units::me_c2);
+                    double const kBTe = units::k_boltz * std::max(0.0, data.temperature);
+                    if(maxRecoilE > eLower && photonEnergyCo > 20.0 * kBTe)
+                    {
+                        double const recoilDenom =
+                            1.0 + (photonEnergyCo / units::me_c2) * std::max(0.0, 1.0 - cosine);
+                        double const newFreq = std::max(eLower, photonEnergyCo / recoilDenom);
+                        double const newWeight = oldWeight * (newFreq / photonEnergyCo);
+                        particle.frequency = newFreq;
+                        particle.weight = newWeight;
+                        return oldWeight - newWeight;
+                    }
+                }
                 return 0.0;
             }
 
@@ -1717,7 +1955,9 @@ public:
             }
             double const newWeight = oldWeight * eventMultiplier;
             particle.weight = newWeight;
-            particle.frequency = this->frequencyForComptonGroup(targetGroup);
+            particle.frequency = this->exactEvents()
+                ? this->sampleExactComptonGroupFrequency(data, targetGroup, particle)
+                : this->frequencyForComptonGroup(targetGroup);
             return oldWeight - newWeight;
     }
 

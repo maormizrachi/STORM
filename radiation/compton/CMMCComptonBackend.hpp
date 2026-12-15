@@ -38,6 +38,11 @@ public:
                      std::size_t sourceGroup,
                      std::size_t targetGroup,
                      std::vector<double> &cdf) const override;
+    std::size_t GetAngleCdf(double temperature,
+                            std::size_t sourceGroup,
+                            std::size_t targetGroup,
+                            double *out,
+                            std::size_t capacity) const override;
     std::size_t GetAngleBinCount() const override;
 
 private:

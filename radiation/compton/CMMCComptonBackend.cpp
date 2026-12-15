@@ -167,6 +167,34 @@ void CMMCComptonBackendCore::GetAngleCdf(
 #endif
 }
 
+std::size_t CMMCComptonBackendCore::GetAngleCdf(
+    double temperature,
+    std::size_t sourceGroup,
+    std::size_t targetGroup,
+    double *out,
+    std::size_t capacity) const
+{
+#ifdef STORM_WITH_COMPTON
+    thread_local std::vector<double> scratch;
+    this->impl_->matrix.get_angle_cdf(
+        temperature, sourceGroup, targetGroup, scratch);
+    std::size_t const n = (out != nullptr) ? std::min(scratch.size(), capacity) : 0;
+    for(std::size_t i = 0; i < n; ++i)
+    {
+        out[i] = scratch[i];
+    }
+    return scratch.size();
+#else
+    (void) temperature;
+    (void) sourceGroup;
+    (void) targetGroup;
+    (void) out;
+    (void) capacity;
+    throw std::runtime_error(
+        "STORM was built without internal Compton support");
+#endif
+}
+
 std::size_t CMMCComptonBackendCore::GetAngleBinCount() const
 {
 #ifdef STORM_WITH_COMPTON

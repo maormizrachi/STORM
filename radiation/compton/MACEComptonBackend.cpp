@@ -751,25 +751,48 @@ void MACEComptonBackendCore::GetAngleCdf(double temperature,
                                          std::size_t targetGroup,
                                          std::vector<double> &cdf) const
 {
+    std::size_t const required = this->impl_->angles + 1;
+    cdf.resize(required);
+    this->GetAngleCdf(temperature, sourceGroup, targetGroup, cdf.data(), cdf.size());
+}
+
+std::size_t MACEComptonBackendCore::GetAngleCdf(double temperature,
+                                                std::size_t sourceGroup,
+                                                std::size_t targetGroup,
+                                                double *out,
+                                                std::size_t capacity) const
+{
     // Linear in T between the bracketing table temperatures, as CMMC.
     const Impl &impl = *this->impl_;
     std::size_t const A = impl.angles;
+    std::size_t const required = A + 1;
+    if(out == nullptr || capacity == 0)
+    {
+        return required;
+    }
     std::size_t const NT = impl.temperatures.size();
-    cdf.resize(A + 1);
     std::size_t const upper = static_cast<std::size_t>(
         std::lower_bound(impl.temperatures.begin(), impl.temperatures.end(), temperature) -
         impl.temperatures.begin());
     std::size_t const i = std::min(upper == 0 ? 0 : upper - 1, NT - 2);
     double const x = std::clamp(
         (temperature - impl.temperatures[i]) / (impl.temperatures[i + 1] - impl.temperatures[i]), 0.0, 1.0);
-    const double *low = impl.angleCdf.data() + impl.pair(i, sourceGroup, targetGroup) * (A + 1);
-    const double *high = impl.angleCdf.data() + impl.pair(i + 1, sourceGroup, targetGroup) * (A + 1);
-    for(std::size_t b = 0; b <= A; ++b)
+    const double *low = impl.angleCdf.data() + impl.pair(i, sourceGroup, targetGroup) * required;
+    const double *high = impl.angleCdf.data() + impl.pair(i + 1, sourceGroup, targetGroup) * required;
+    std::size_t const n = std::min(required, capacity);
+    for(std::size_t b = 0; b < n; ++b)
     {
-        cdf[b] = (1.0 - x) * low[b] + x * high[b];
+        out[b] = (1.0 - x) * low[b] + x * high[b];
     }
-    cdf[0] = 0.0;
-    cdf[A] = 1.0;
+    if(n > 0)
+    {
+        out[0] = 0.0;
+    }
+    if(capacity >= required)
+    {
+        out[A] = 1.0;
+    }
+    return required;
 }
 
 std::size_t MACEComptonBackendCore::GetAngleBinCount() const

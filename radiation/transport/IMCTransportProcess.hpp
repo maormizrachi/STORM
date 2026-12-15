@@ -8,6 +8,15 @@
 
 namespace STORM::radiation_imc_detail {
 
+template<typename T, typename = void>
+struct has_member_core_sink_energy : std::false_type {};
+
+template<typename T>
+struct has_member_core_sink_energy<
+    T,
+    std::void_t<decltype(std::declval<const T &>().coreSinkEnergy)>>
+    : std::true_type {};
+
 template<typename Owner>
 class IMCTransportProcess final : public IMCComponentBase<Owner>
 {
@@ -116,15 +125,17 @@ class IMCTransportProcess final : public IMCComponentBase<Owner>
             const ParticleU &particle,
             const ViewsU &,
             const std::size_t cellIndex,
-            const transport::IMCOpacityState &,
+            const transport::IMCOpacityState &opacityState,
             const double integratedEnergy) const
         {
 #if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
             (void) cellIndex;
             (void) particle;
+            (void) opacityState;
             (void) integratedEnergy;
 #else
-            const std::size_t group = this->owner->opacity_->findGroup(particle.frequency, this->owner->energyBoundaries_);
+            (void) particle;
+            const std::size_t group = opacityState.group;
             if(this->owner->parameters_.withEgTimeAvg &&
                group < NumGroups)
             {
@@ -443,6 +454,13 @@ public:
                             {
                                 owner_.observer_->addCompressionWork(result.compressionWork);
                             }
+                            if constexpr(has_member_core_sink_energy<std::decay_t<decltype(result)>>::value)
+                            {
+                                if(result.coreSinkEnergy != 0.0)
+                                {
+                                    owner_.observer_->addCoreSinkEnergy(result.coreSinkEnergy);
+                                }
+                            }
                             if(result.event == ddmc::AdvanceEvent::Census)
                             {
                                 owner_.observer_->addTimedOutEnergy(particle.weight);
@@ -478,7 +496,12 @@ public:
                 }
                 if(sharedDDMC)
                 {
-                    if(owner_.postProcessForceFleckZero_ &&
+                    bool const cellFleckZero =
+                        owner_.postProcessForceFleckZero_ ||
+                        (cellIndex < owner_.postProcessFleckZeroMask_.size() &&
+                         owner_.postProcessFleckZeroMask_[cellIndex] != 0);
+                    if(cellFleckZero &&
+                       !owner_.parameters_.withCompton &&
                        !particle.radiationState.isDDMC() &&
                        tryFleckZeroSubsetRandomWalkStep(particle, functionality))
                     {
@@ -531,11 +554,18 @@ public:
                 }
             }
 
-            if(owner_.postProcessForceFleckZero_ &&
-               !particle.radiationState.isDDMC() &&
-               tryFleckZeroSubsetRandomWalkStep(particle, functionality))
             {
-                return functionality;
+                bool const cellFleckZero =
+                    owner_.postProcessForceFleckZero_ ||
+                    (cellIndex < owner_.postProcessFleckZeroMask_.size() &&
+                     owner_.postProcessFleckZeroMask_[cellIndex] != 0);
+                if(cellFleckZero &&
+                   !owner_.parameters_.withCompton &&
+                   !particle.radiationState.isDDMC() &&
+                   tryFleckZeroSubsetRandomWalkStep(particle, functionality))
+                {
+                    return functionality;
+                }
             }
 
             if(owner_.waveTransport_->GreyKernelEligible())
@@ -719,10 +749,15 @@ public:
                 }
                 else
                 {
-                    std::size_t g = owner_.opacity_->findGroup(particle.frequency, owner_.energyBoundaries_);
+                    std::size_t const g = useComovingTransportFrame
+                        ? group
+                        : owner_.opacity_->findGroup(particle.frequency, owner_.energyBoundaries_);
+                    double const tallyWeight = useComovingTransportFrame
+                        ? (integratedForTally * dopplerShift)
+                        : integratedForTally;
                     if(g < NumGroups)
                     {
-                        owner_.lifecycleProcess_->tallyGroupRadiationEnergy(cellIndex, g, integratedForTally);
+                        owner_.lifecycleProcess_->tallyGroupRadiationEnergy(cellIndex, g, tallyWeight);
                     }
                 }
             }
@@ -910,6 +945,13 @@ public:
                     bool const inGroupCompton = eventRandom - effectiveAbsorptionOpacity >=
                         owner_.comptonData_[cellIndex].comptonOutRate[group];
                     MCParticle comptonParticle = particle;
+                    double const labWeightBeforeCompton = comptonParticle.weight;
+        #ifdef MONTECARLO_POLARIZATION
+                    if(owner_.polarizationEnabled())
+                    {
+                        polarization::initializeIfNeeded<PointT>(comptonParticle);
+                    }
+        #endif
                     if(useComovingTransportFrame)
                     {
                         if constexpr(radiation_imc_detail::has_member_velocity<CellT>::value)
@@ -920,6 +962,13 @@ public:
                             {
                                 owner_.lifecycleProcess_->clampFrequencyToBounds(comptonParticle.frequency);
                             }
+        #ifdef MONTECARLO_POLARIZATION
+                            if(owner_.polarizationEnabled())
+                            {
+                                comptonParticle.polarizationBasis = polarization::projectBasisToDirection(
+                                    comptonParticle.polarizationBasis, comptonParticle.velocity);
+                            }
+        #endif
                         }
                     }
                     PointT const comptonOldVelocity = comptonParticle.velocity;
@@ -935,6 +984,7 @@ public:
                             comptonOldVelocity,
                             comptonOldWeight,
                             inGroupCompton);
+                    double const comptonWorkCo = comptonParticle.weight - comptonOldWeight;
                     if(useComovingTransportFrame)
                     {
                         if constexpr(radiation_imc_detail::has_member_velocity<CellT>::value)
@@ -945,6 +995,26 @@ public:
                             {
                                 owner_.lifecycleProcess_->clampFrequencyToBounds(comptonParticle.frequency);
                             }
+        #ifdef MONTECARLO_POLARIZATION
+                            if(owner_.polarizationEnabled())
+                            {
+                                comptonParticle.polarizationBasis = polarization::projectBasisToDirection(
+                                    comptonParticle.polarizationBasis, comptonParticle.velocity);
+                            }
+        #endif
+                        }
+                    }
+                    if(owner_.parameters_.postProcess.enabled && owner_.observer_)
+                    {
+                        if(comptonWorkCo != 0.0)
+                        {
+                            owner_.observer_->addComptonWork(comptonWorkCo);
+                        }
+                        double const dopplerWork =
+                            (comptonParticle.weight - labWeightBeforeCompton) - comptonWorkCo;
+                        if(dopplerWork != 0.0)
+                        {
+                            owner_.observer_->addDopplerWork(dopplerWork);
                         }
                     }
                     Base::replaceWithEditedCopy(particle, comptonParticle);
@@ -1043,6 +1113,14 @@ public:
                                 particle.polarizationBasis, particle.velocity);
                         }
         #endif
+                        if(owner_.parameters_.postProcess.enabled && owner_.observer_)
+                        {
+                            double const dopplerWork = particle.weight - weightBefore;
+                            if(dopplerWork != 0.0)
+                            {
+                                owner_.observer_->addDopplerWork(dopplerWork);
+                            }
+                        }
                         if(not owner_.parameters_.noHydroFeedback and not owner_.parameters_.postProcess.enabled)
                         {
                             // Elastic in the comoving frame, so the lab weight
@@ -1081,7 +1159,7 @@ public:
         #ifdef MONTECARLO_POLARIZATION
                 if(owner_.polarizationEnabled())
                 {
-                    if(isEffectiveScatter or isComptonScatter)
+                    if(isEffectiveScatter)
                     {
                         polarization::resetUnpolarized<PointT>(particle);
                     }
@@ -1405,7 +1483,12 @@ private:
     // ONLY during postprocess Fleck=0 temperature relaxation.
     bool tryFleckZeroSubsetRandomWalkStep(MCParticle &particle, Functionality &functionality)
     {
-        if(!owner_.postProcessForceFleckZero_ ||
+        std::size_t const cellIndex = particle.cellIndex;
+        bool const cellFleckZero =
+            owner_.postProcessForceFleckZero_ ||
+            (cellIndex < owner_.postProcessFleckZeroMask_.size() &&
+             owner_.postProcessFleckZeroMask_[cellIndex] != 0);
+        if(!cellFleckZero ||
            particle.radiationState.isDDMC() ||
            !owner_.parameters_.withMultigroupOpacity ||
            owner_.parameters_.withCompton ||
@@ -1415,7 +1498,6 @@ private:
         {
             return false;
         }
-        std::size_t const cellIndex = particle.cellIndex;
         if(cellIndex >= owner_.cells_.size() ||
            cellIndex >= owner_.factorFleck_.size() ||
            owner_.factorFleck_[cellIndex] > 0.0)
@@ -1595,6 +1677,7 @@ private:
             return false;
         }
 
+        double const labWeightBeforeRW = particle.weight;
         double const wCo = particle.weight * dopplerShift;
         double const integratedEnergy = (gamma * wCo) * dtLab;
         owner_.lifecycleProcess_->tallyRadiationEnergy(cellIndex, integratedEnergy);
@@ -1734,6 +1817,14 @@ private:
             {
                 radiation_imc_detail::lorentzTransformToLab<PointT>(particle, cell, c);
                 owner_.lifecycleProcess_->clampFrequencyToBounds(particle.frequency);
+                if(owner_.parameters_.postProcess.enabled && owner_.observer_)
+                {
+                    double const dopplerWork = particle.weight - labWeightBeforeRW;
+                    if(dopplerWork != 0.0)
+                    {
+                        owner_.observer_->addDopplerWork(dopplerWork);
+                    }
+                }
             }
         }
 

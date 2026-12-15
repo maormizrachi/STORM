@@ -45,9 +45,21 @@ public:
         {
             std::vector<double> temperatures(owner_.cells_.size(), 0.0);
             std::vector<double> externalSourceTemperatures;
+            bool hasFaceSpectrumTemp = false;
+            if(owner_.postProcessExternalSourceMode_)
+            {
+                for(auto const &source : owner_.postProcessExternalSources_)
+                {
+                    if(source.spectrumTemperature > 0.0 && std::isfinite(source.spectrumTemperature))
+                    {
+                        hasFaceSpectrumTemp = true;
+                        break;
+                    }
+                }
+            }
             const bool hasCustomSourceTemp =
                 owner_.postProcessExternalSourceMode_ &&
-                !owner_.postProcessExternalSourceSpectrumTemperature_.empty();
+                (hasFaceSpectrumTemp || !owner_.postProcessExternalSourceSpectrumTemperature_.empty());
             if(hasCustomSourceTemp)
             {
                 externalSourceTemperatures.resize(owner_.cells_.size(), 0.0);
@@ -65,6 +77,33 @@ public:
                             : owner_.cells_[i].temperature;
                 }
             }
+            if(hasFaceSpectrumTemp &&
+               owner_.postProcessExternalSourceLocalCellIndices_.size() ==
+                   owner_.postProcessExternalSources_.size())
+            {
+                std::vector<double> faceTempNum(owner_.cells_.size(), 0.0);
+                std::vector<double> faceTempDen(owner_.cells_.size(), 0.0);
+                for(std::size_t s = 0; s < owner_.postProcessExternalSources_.size(); ++s)
+                {
+                    auto const &source = owner_.postProcessExternalSources_[s];
+                    std::size_t const ci = owner_.postProcessExternalSourceLocalCellIndices_[s];
+                    if(ci < owner_.cells_.size() &&
+                       source.spectrumTemperature > 0.0 &&
+                       std::isfinite(source.spectrumTemperature))
+                    {
+                        double const w = source.luminosity > 0.0 ? source.luminosity : 1.0;
+                        faceTempNum[ci] += w * source.spectrumTemperature;
+                        faceTempDen[ci] += w;
+                    }
+                }
+                for(std::size_t i = 0; i < owner_.cells_.size(); ++i)
+                {
+                    if(faceTempDen[i] > 0.0)
+                    {
+                        externalSourceTemperatures[i] = faceTempNum[i] / faceTempDen[i];
+                    }
+                }
+            }
             ddmcSnapshot_.Build(
                 owner_.ddmcCellData_, owner_.componentGrid(),
                 temperatures,
@@ -73,6 +112,8 @@ public:
                     owner_.parameters_.withMultigroupOpacity,
                 externalSourceTemperatures,
                 owner_.parameters_.postProcess.compressionMaxDynamicalTimes);
+            ddmcSnapshot_.externalSourceAbsorbInward =
+                owner_.postProcessExternalSourceAbsorbInward_;
             const auto &gridData = owner_.componentGridData();
             ddmcSnapshot_.BuildInterface(
                 owner_.componentGrid(),
@@ -301,8 +342,9 @@ public:
                 double timedOut = 0.0;
                 double cutoff = 0.0;
                 double compressionWork = 0.0;
+                double coreSink = 0.0;
                 waveData_->AddObserverDDMCEnergies(
-                    absorbed, timedOut, cutoff, compressionWork);
+                    absorbed, timedOut, cutoff, compressionWork, &coreSink);
                 if(absorbed != 0.0)
                     owner_.observer_->addAbsorbedEnergy(absorbed);
                 if(timedOut != 0.0)
@@ -311,6 +353,8 @@ public:
                     owner_.observer_->addCutoffEnergy(cutoff);
                 if(compressionWork != 0.0)
                     owner_.observer_->addCompressionWork(compressionWork);
+                if(coreSink != 0.0)
+                    owner_.observer_->addCoreSinkEnergy(coreSink);
             }
             if(owner_.postProcessSplitMaxWeight_ > 0.0)
             {
@@ -321,6 +365,7 @@ public:
                     NumGroups);
             }
         }
+        owner_.observerProcess_->flushPendingCoreSinkEnergy();
     }
 
     void addTallies(std::vector<double> &material,
@@ -589,6 +634,12 @@ public:
         return owner_.parameters_.withDDMC &&
                !owner_.parameters_.withCompton &&
                !owner_.polarizationEnabled() &&
+               !(owner_.parameters_.postProcess.enabled &&
+                 owner_.parameters_.postProcess.useCellVelocities &&
+                 owner_.observer_) &&
+               !(owner_.postProcessExternalSourceMode_ &&
+                 owner_.postProcessExternalSourceGroupSpectra_ &&
+                 !owner_.postProcessExternalSourceAbsorbInward_) &&
                ddmcThermalSamplingEligible_;
 #endif
     }

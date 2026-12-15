@@ -1,6 +1,8 @@
 #ifndef STORM_RADIATION_IMCOBSERVER_PROCESS_HPP
 #define STORM_RADIATION_IMCOBSERVER_PROCESS_HPP
 
+#include <atomic>
+
 #include "../imc/IMCComponentBase.hpp"
 #include "../../particle/PacketProvenance.hpp"
 #include "PlanckFrequencySampler.hpp"
@@ -102,6 +104,8 @@ public:
                 source.cellID == source.interiorCellID ||
                 !(source.luminosity >= 0.0) ||
                 !std::isfinite(source.luminosity) ||
+                !(source.spectrumTemperature >= 0.0) ||
+                !std::isfinite(source.spectrumTemperature) ||
                 !std::isfinite(source.location[0]) ||
                 !std::isfinite(source.location[1]) ||
                 !std::isfinite(source.location[2]))
@@ -174,11 +178,17 @@ public:
                 }
             }
         }
-        if(facesWithGroups > 0 && facesWithGroups != emittingFaces)
+        unsigned long long globalEmittingFaces = static_cast<unsigned long long>(emittingFaces);
+        unsigned long long globalFacesWithGroups = static_cast<unsigned long long>(facesWithGroups);
+    #ifdef STORM_WITH_MPI
+        MPI_Allreduce(MPI_IN_PLACE, &globalEmittingFaces, 1, MPI_UNSIGNED_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+        MPI_Allreduce(MPI_IN_PLACE, &globalFacesWithGroups, 1, MPI_UNSIGNED_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+    #endif
+        if(globalFacesWithGroups > 0 && globalFacesWithGroups != globalEmittingFaces)
         {
             throw StormError("Either every emitting external-source face carries group luminosities or none does");
         }
-        if(facesWithGroups > 0 && !owner_.parameters_.withMultigroupOpacity)
+        if(globalFacesWithGroups > 0 && !owner_.parameters_.withMultigroupOpacity)
         {
             throw StormError("External-source group luminosities require multigroup opacity");
         }
@@ -208,7 +218,7 @@ public:
         owner_.postProcessExternalSourceFaceIndex_ = std::move(faceIndex);
         owner_.postProcessExternalSourceInteriorCellIDs_ = std::move(globalInteriorIDs);
         owner_.postProcessExternalSourceMode_ = true;
-        owner_.postProcessExternalSourceGroupSpectra_ = facesWithGroups > 0;
+        owner_.postProcessExternalSourceGroupSpectra_ = globalFacesWithGroups > 0;
     }
 
     void clearPostProcessExternalSources()
@@ -246,10 +256,19 @@ public:
         return mu * normal + sinTheta * (std::cos(phi) * tangent1 + std::sin(phi) * tangent2);
     }
 
-    // Temperature of the Planck spectrum of a source face's packets
-    // (RadiationIMC::setPostProcessExternalSourceSpectrumTemperatures).
-    double postProcessExternalSourceSpectrumTemperature(const CellT &cell) const
+    // Temperature of the Planck spectrum of a source face's packets:
+    // prefers the face's frozen snapshot spectrumTemperature when positive,
+    // then the cell-level map (setPostProcessExternalSourceSpectrumTemperatures),
+    // then the cell gas temperature.
+    double postProcessExternalSourceSpectrumTemperature(
+        const CellT &cell,
+        const PostProcessExternalSource *source = nullptr) const
     {
+        if(source != nullptr && source->spectrumTemperature > 0.0 &&
+           std::isfinite(source->spectrumTemperature))
+        {
+            return source->spectrumTemperature;
+        }
         auto const &temperatures = owner_.postProcessExternalSourceSpectrumTemperature_;
         if(temperatures.empty())
         {
@@ -263,9 +282,11 @@ public:
         return it->second;
     }
 
-    typename Owner::GroupArray buildPostProcessExternalSourcePlanckPdf(const CellT &cell) const
+    typename Owner::GroupArray buildPostProcessExternalSourcePlanckPdf(
+        const CellT &cell,
+        const PostProcessExternalSource *source = nullptr) const
     {
-        double const kT = units::k_boltz * postProcessExternalSourceSpectrumTemperature(cell);
+        double const kT = units::k_boltz * postProcessExternalSourceSpectrumTemperature(cell, source);
         if(not (kT > 0.0) or not std::isfinite(kT))
         {
             throw StormError("External source Planck spectrum requires positive finite temperature");
@@ -273,17 +294,20 @@ public:
         return planck_sampling::computeGroupPlanckPdf<NumGroups>(owner_.energyBoundaries_, kT);
     }
 
-    double samplePostProcessExternalSourcePlanckFrequencyInGroup(const CellT &cell, std::size_t group)
+    double samplePostProcessExternalSourcePlanckFrequencyInGroupFromUnit(
+        const CellT &cell,
+        const PostProcessExternalSource *source,
+        std::size_t group,
+        double u) const
     {
         group = std::min(group, NumGroups - 1);
         double const left = owner_.energyBoundaries_[group];
         double const right = owner_.energyBoundaries_[group + 1];
-        double const kT = units::k_boltz * postProcessExternalSourceSpectrumTemperature(cell);
+        double const kT = units::k_boltz * postProcessExternalSourceSpectrumTemperature(cell, source);
         if(not (kT > 0.0) or not std::isfinite(kT))
         {
             throw StormError("External source Planck spectrum requires positive finite temperature");
         }
-        double const u = owner_.lifecycleProcess_->randomUnitOpen();
         bool valid = false;
         double const x = planck_sampling::sampleDimensionlessPlanckInRange(left / kT, right / kT, u, valid);
         if(not valid)
@@ -295,16 +319,34 @@ public:
         return frequency;
     }
 
-    double samplePostProcessExternalSourcePlanckFrequency(const CellT &cell)
+    double samplePostProcessExternalSourcePlanckFrequencyInGroup(const CellT &cell, std::size_t group)
     {
-        double const kT = units::k_boltz * postProcessExternalSourceSpectrumTemperature(cell);
+        return this->samplePostProcessExternalSourcePlanckFrequencyInGroupFromUnit(
+            cell, nullptr, group, owner_.lifecycleProcess_->randomUnitOpen());
+    }
+
+    double samplePostProcessExternalSourcePlanckFrequencyInGroup(
+        const CellT &cell,
+        const PostProcessExternalSource &source,
+        std::size_t group,
+        MCParticle &particle)
+    {
+        return this->samplePostProcessExternalSourcePlanckFrequencyInGroupFromUnit(
+            cell, &source, group, owner_.lifecycleProcess_->randomUnitOpen(particle));
+    }
+
+    double samplePostProcessExternalSourcePlanckFrequencyFromUnit(
+        const CellT &cell,
+        const PostProcessExternalSource *source,
+        double u) const
+    {
+        double const kT = units::k_boltz * postProcessExternalSourceSpectrumTemperature(cell, source);
         if(not (kT > 0.0) or not std::isfinite(kT))
         {
             throw StormError("External source Planck spectrum requires positive finite temperature");
         }
         double const left = owner_.energyBoundaries_[0];
         double const right = owner_.energyBoundaries_[NumGroups];
-        double const u = owner_.lifecycleProcess_->randomUnitOpen();
         bool valid = false;
         double const x = planck_sampling::sampleDimensionlessPlanckInRange(left / kT, right / kT, u, valid);
         if(valid)
@@ -326,6 +368,111 @@ public:
         return frequency;
     }
 
+    double samplePostProcessExternalSourcePlanckFrequency(const CellT &cell)
+    {
+        return this->samplePostProcessExternalSourcePlanckFrequencyFromUnit(
+            cell, nullptr, owner_.lifecycleProcess_->randomUnitOpen());
+    }
+
+    double samplePostProcessExternalSourcePlanckFrequency(
+        const CellT &cell,
+        const PostProcessExternalSource &source,
+        MCParticle &particle)
+    {
+        return this->samplePostProcessExternalSourcePlanckFrequencyFromUnit(
+            cell, &source, owner_.lifecycleProcess_->randomUnitOpen(particle));
+    }
+
+    // Reflective CER re-emission spectrum: honors normalized source.groupLuminosity
+    // PDF when HydroMultigroup face spectra are active, otherwise Planck at the
+    // face's frozen spectrumTemperature (with fallback to cell temperature map).
+    double samplePostProcessExternalSourceReflectionFrequency(
+        const CellT &cell,
+        const PostProcessExternalSource &source,
+        MCParticle &particle)
+    {
+        if(owner_.postProcessExternalSourceGroupSpectra_)
+        {
+            double groupTotal = 0.0;
+            std::size_t lastPositive = NumGroups;
+            for(std::size_t g = 0; g < NumGroups; ++g)
+            {
+                if(source.groupLuminosity[g] > 0.0 && std::isfinite(source.groupLuminosity[g]))
+                {
+                    groupTotal += source.groupLuminosity[g];
+                    lastPositive = g;
+                }
+            }
+            if(groupTotal > 0.0 && lastPositive < NumGroups)
+            {
+                double const target = owner_.lifecycleProcess_->randomUnitOpen(particle) * groupTotal;
+                double cumulative = 0.0;
+                std::size_t selectedGroup = lastPositive;
+                for(std::size_t g = 0; g < NumGroups; ++g)
+                {
+                    if(!(source.groupLuminosity[g] > 0.0))
+                    {
+                        continue;
+                    }
+                    cumulative += source.groupLuminosity[g];
+                    if(target <= cumulative)
+                    {
+                        selectedGroup = g;
+                        break;
+                    }
+                }
+                return this->samplePostProcessExternalSourcePlanckFrequencyInGroup(
+                    cell, source, selectedGroup, particle);
+            }
+        }
+        return this->samplePostProcessExternalSourcePlanckFrequency(cell, source, particle);
+    }
+
+    // Thread-safe host accumulation of Marshak inward core-sink energy;
+    // flushed outside parallel transport loops via flushPendingCoreSinkEnergy().
+    void addPendingCoreSinkEnergy(double energy)
+    {
+        if(!(energy != 0.0) || !std::isfinite(energy))
+        {
+            return;
+        }
+        double expected = pendingCoreSinkEnergy_.load(std::memory_order_relaxed);
+        while(!pendingCoreSinkEnergy_.compare_exchange_weak(
+            expected, expected + energy,
+            std::memory_order_acq_rel, std::memory_order_relaxed))
+        {}
+    }
+
+    void addPendingDopplerWork(double work)
+    {
+        if(work == 0.0 || !std::isfinite(work))
+        {
+            return;
+        }
+        double expected = pendingDopplerWork_.load(std::memory_order_relaxed);
+        while(!pendingDopplerWork_.compare_exchange_weak(
+            expected, expected + work,
+            std::memory_order_acq_rel, std::memory_order_relaxed))
+        {}
+    }
+
+    void flushPendingCoreSinkEnergy()
+    {
+        double const energy = pendingCoreSinkEnergy_.exchange(0.0, std::memory_order_acq_rel);
+        double const dopplerWork = pendingDopplerWork_.exchange(0.0, std::memory_order_acq_rel);
+        if(owner_.observer_)
+        {
+            if(energy != 0.0)
+            {
+                owner_.observer_->addCoreSinkEnergy(energy);
+            }
+            if(dopplerWork != 0.0)
+            {
+                owner_.observer_->addDopplerWork(dopplerWork);
+            }
+        }
+    }
+
     typename Owner::MCParticle generatePostProcessExternalSourceParticle(std::size_t cellIndex, const CellT &cell, const PostProcessExternalSource &source)
     {
         MCParticle particle;
@@ -343,10 +490,14 @@ public:
         }
         if constexpr(radiation_imc_detail::has_member_velocity<CellT>::value)
         {
-            if((owner_.parameters_.withHydro and !owner_.parameters_.MMC and
-                !owner_.parameters_.staticScatterers) or
+            // Marshak (absorbInward) emits half-range in the stationary lab
+            // frame across the Eulerian CER face; NetReflective / LegacyClipped
+            // emit in the comoving frame and boost to the lab frame.
+            if(!owner_.postProcessExternalSourceAbsorbInward_ &&
+               ((owner_.parameters_.withHydro and !owner_.parameters_.MMC and
+                 !owner_.parameters_.staticScatterers) or
                 (owner_.parameters_.postProcess.enabled and
-                owner_.parameters_.postProcess.useCellVelocities))
+                 owner_.parameters_.postProcess.useCellVelocities)))
             {
                 radiation_imc_detail::lorentzTransformToLab<PointT>(
                     particle, cell, owner_.lightSpeed());
@@ -380,6 +531,14 @@ public:
             throw StormError("Packet reached the external-source face while moving away from the interior");
         }
 
+        if(owner_.postProcessExternalSourceAbsorbInward_)
+        {
+            this->addPendingCoreSinkEnergy(particle.weight);
+            particle.radiationState.clearDDMC();
+            functionality.change = ParticleStatus::REMOVE;
+            return true;
+        }
+
         std::size_t const provenanceGroupBefore = owner_.postProcessProvenanceEnabled()
             ? owner_.postProcessLabGroup(particle.frequency) : 0;
         std::uint64_t const rngKeyBefore = particle.rngKey;
@@ -408,7 +567,8 @@ public:
             this->samplePostProcessExternalSourceDirection(normal, materialParticle);
         if(owner_.parameters_.withMultigroupOpacity)
         {
-            materialParticle.frequency = this->samplePostProcessExternalSourcePlanckFrequency(owner_.cells_[cellIndex]);
+            materialParticle.frequency = this->samplePostProcessExternalSourceReflectionFrequency(
+                owner_.cells_[cellIndex], source, materialParticle);
         }
     #ifdef MONTECARLO_POLARIZATION
         if(owner_.polarizationEnabled())
@@ -426,6 +586,14 @@ public:
                     materialParticle, owner_.cells_[cellIndex],
                     owner_.lightSpeed());
                 owner_.lifecycleProcess_->clampFrequencyToBounds(materialParticle.frequency);
+                if(owner_.parameters_.postProcess.enabled && owner_.observer_)
+                {
+                    double const work = materialParticle.weight - particle.weight;
+                    if(work != 0.0)
+                    {
+                        this->addPendingDopplerWork(work);
+                    }
+                }
             }
         }
         static constexpr double nudge = 1.0e-8;
@@ -499,6 +667,9 @@ public:
         }
     }
 
+private:
+    std::atomic<double> pendingCoreSinkEnergy_{0.0};
+    std::atomic<double> pendingDopplerWork_{0.0};
 };
 
 } // namespace STORM::radiation_imc_detail
