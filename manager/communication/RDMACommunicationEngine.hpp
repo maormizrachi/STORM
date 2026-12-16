@@ -13,7 +13,6 @@
 #include "VOLT/Config.hpp"
 #include <rma/DeviceMemory.hpp>
 #include "../../utils/GhostMap.hpp"
-#include "../../utils/RankSync.hpp"
 #include "../parallel/RankHandler.hpp"
 #include "../parallel/RegisteredSendBuffer.hpp"
 #include "../parallel/ReallocationAgent.hpp"
@@ -57,8 +56,7 @@ class RDMACommunicationEngine : public CommunicationEngine<T>
     MPI_Comm commWorld;
     rank_t rankWorld;
     rank_t sizeWorld;
-    std::vector<MPI_Comm> communicators;
-    std::vector<rank_t> ranksOrder, neighbors;
+    std::vector<rank_t> neighbors;
     // The ranks the next Prepare connects to besides the ghosts' owners (AddPeers)
     std::vector<rank_t> extraPeers;
     boost::container::flat_map<size_t, std::pair<rank_t, size_t>> ranksGhostMap;
@@ -86,8 +84,6 @@ public:
         // must therefore happen collectively before neighbor-specific handlers are built.
         RMAFactory::Initialize(this->rdmaType, this->commWorld);
 
-        this->ranksOrder = GetRanksOrder(this->commWorld);
-        this->communicators = std::vector<MPI_Comm>(this->sizeWorld, MPI_COMM_NULL);
 
         this->rankHandlers = std::vector<RankHandler_t *>(this->sizeWorld, nullptr);
         this->sendBuffers.resize(this->sizeWorld);
@@ -134,7 +130,6 @@ public:
             }
             ReleaseOutbox();
             FreeHandlers();
-            ClearCommunicator();
         }
     }
 
@@ -370,13 +365,13 @@ public:
     void ShrinkBuffers() override;
 
 private:
-    void ClearCommunicator();
     void FreeHandlers();
     bool UsesAsyncReallocation() const;
     void PumpRMAProgress();
     void ProgressReallocations();
     void MakeRDMAProgress();
     void PrepareHandlers();
+    void SymmetrizeNeighbors();
     void RetireStaleHandlers();
     //! \brief Ends the outbox's registration with a peer (before its handler goes, or the outbox does)
     void ReleaseOutboxRegistration(rank_t rank)
@@ -415,38 +410,12 @@ private:
         }
     }
 };
-template<typename T, typename Grid>
-void RDMACommunicationEngine<T, Grid>::ClearCommunicator()
-{
-    if(this->commWorld == MPI_COMM_NULL)
-    {
-        return;
-    }
-
-    if(this->communicators.size() < static_cast<size_t>(this->sizeWorld))
-    {
-        return;
-    }
-
-    auto clearRankComm = [this](rank_t rank)
-    {
-        MPI_Comm &comm = this->communicators[rank];
-        if(comm == MPI_COMM_NULL)
-        {
-            return;
-        }
-        MPI_Comm_free(&comm);
-    };
-
-    ForEachRankSync(this->commWorld, this->ranksOrder, clearRankComm);
-
-    this->commWorld = MPI_COMM_NULL;
-}
-
+// Handlers are pairs, created and destroyed collectively over their two ranks: every rank takes its peers in increasing
+// rank, which orders all pairs alike (by their lower, then higher, rank), so that no two ranks wait on each other
 template<typename T, typename Grid>
 void RDMACommunicationEngine<T, Grid>::FreeHandlers(void)
 {
-    auto freeHandler = [&](rank_t rank)
+    for(rank_t rank = 0; rank < static_cast<rank_t>(this->rankHandlers.size()); rank++)
     {
         RankHandler_t *handler = this->rankHandlers[rank];
         if(handler != nullptr)
@@ -455,9 +424,7 @@ void RDMACommunicationEngine<T, Grid>::FreeHandlers(void)
             delete handler;
         }
         this->rankHandlers[rank] = nullptr;
-    };
-
-    ForEachRankSync(this->commWorld, this->ranksOrder, freeHandler);
+    }
 }
 
 template<typename T, typename Grid>
@@ -683,44 +650,31 @@ void RDMACommunicationEngine<T, Grid>::RetireStaleHandlers(void)
     } while(globalPending != 0);
     MPI_Barrier(this->commWorld);
 
+    // Neighbors are symmetric (SymmetrizeNeighbors), and so are the candidates; a pair goes when both ranks are done
+    // with it
     size_t retiredHandlers = 0;
     size_t retiredParticleBytes = 0;
-    auto retirePair = [this, &currentNeighbors, &retiredHandlers,
-                       &retiredParticleBytes](rank_t rank, MPI_Comm coordinationComm)
+    for(rank_t rank : staleCandidates)
     {
         const size_t rankIndex = static_cast<size_t>(rank);
         RankHandler_t *handler = this->rankHandlers[rankIndex];
-        int localSafe =
-            handler != nullptr and
-            currentNeighbors.find(rank) == currentNeighbors.end() and
+        const bool localSafe =
             handler->LocalEmpty() and
             this->sendBuffers[rankIndex].empty() and
             not this->reallocationAgent->IsPendingReallocation(rank);
-        int pairSafe = 0;
-        MPI_Allreduce(&localSafe, &pairSafe, 1, MPI_INT, MPI_MIN,
-                      coordinationComm);
-
-        if(pairSafe)
+        if(not handler->AgreeWithPeer(localSafe))
         {
-            this->sendBuffers[rankIndex].ReleaseStorage();
-            this->ReleaseOutboxRegistration(rank);
-
-            retiredParticleBytes += handler->buffsize * sizeof(MCParticle);
-            handler->Destroy();
-            delete handler;
-            this->rankHandlers[rankIndex] = nullptr;
-
-            MPI_Comm &oldComm = this->communicators[rankIndex];
-            if(oldComm != MPI_COMM_NULL)
-            {
-                MPI_Comm_free(&oldComm);
-            }
-            retiredHandlers++;
+            continue;
         }
+        this->sendBuffers[rankIndex].ReleaseStorage();
+        this->ReleaseOutboxRegistration(rank);
 
-        MPI_Comm_free(&coordinationComm);
-    };
-    ForEachRankSyncByList(this->commWorld, staleCandidates, retirePair);
+        retiredParticleBytes += handler->buffsize * sizeof(MCParticle);
+        handler->Destroy();
+        delete handler;
+        this->rankHandlers[rankIndex] = nullptr;
+        retiredHandlers++;
+    }
 
     unsigned long long localRetiredHandlers =
         static_cast<unsigned long long>(retiredHandlers);
@@ -754,7 +708,7 @@ void RDMACommunicationEngine<T, Grid>::PrepareHandlers(void)
         }
     }
     this->extraPeers.clear();
-    std::sort(this->neighbors.begin(), this->neighbors.end());
+    this->SymmetrizeNeighbors();
 
     // Retire old peer state before allocating handlers for replacement
     // neighbors. The C++ allocator can reuse the released MCParticle[]
@@ -762,41 +716,51 @@ void RDMACommunicationEngine<T, Grid>::PrepareHandlers(void)
     // windows, addresses, keys, and mutexes.
     this->RetireStaleHandlers();
 
-    std::vector<rank_t> newNeighbors;
     for(rank_t rank : this->neighbors)
     {
-        if(this->rankHandlers[rank] == nullptr)
+        if(rank == this->rankWorld or this->rankHandlers[rank] != nullptr)
         {
-            newNeighbors.push_back(rank);
+            continue;
         }
-    }
-
-    int numNewNeighbors = newNeighbors.size();
-    MPI_Allreduce(MPI_IN_PLACE, &numNewNeighbors, 1, MPI_INT, MPI_SUM, this->commWorld);
-
-    if(numNewNeighbors > 0)
-    {
-        auto createHandler = [this](rank_t rank, MPI_Comm pairComm)
-        {
-            if(this->rankHandlers[rank] != nullptr)
-            {
-                return;
-            }
-
-            this->communicators[rank] = pairComm;
-            this->rankHandlers[rank] = new RankHandler_t(this->config.initialBufferSize, this->commWorld, pairComm, this->reallocationAgent, this->rdmaType, this->config.minimalBuffSize, this->QueueMemory());
-            if(this->rankHandlers[rank]->peer_rank_world != rank)
-            {
-                STORMError eo("Peer rank world does not match");
-                eo.addEntry("Rank", rank);
-                eo.addEntry("Peer Rank World", this->rankHandlers[rank]->peer_rank_world);
-                throw eo;
-            }
-        };
-        ForEachRankSyncByList(this->commWorld, newNeighbors, createHandler);
+        this->rankHandlers[rank] = new RankHandler_t(this->config.initialBufferSize, this->commWorld, rank,
+                                                     this->reallocationAgent, this->rdmaType,
+                                                     this->config.minimalBuffSize, this->QueueMemory());
     }
 
     this->ResetAllBuffers();
+}
+
+//! \brief Adds the ranks that list this one as a neighbor, and sorts: a pair's ranks then agree on its handler
+template<typename T, typename Grid>
+void RDMACommunicationEngine<T, Grid>::SymmetrizeNeighbors(void)
+{
+    constexpr int NEIGHBOR_TAG = 557;
+    std::vector<int> listed(static_cast<size_t>(this->sizeWorld), 0);
+    for(rank_t rank : this->neighbors)
+    {
+        listed[static_cast<size_t>(rank)] = 1;
+    }
+    int listedBy = 0;
+    MPI_Reduce_scatter_block(listed.data(), &listedBy, 1, MPI_INT, MPI_SUM, this->commWorld);
+
+    std::vector<rank_t> listing(static_cast<size_t>(listedBy));
+    std::vector<MPI_Request> requests;
+    requests.reserve(listing.size() + this->neighbors.size());
+    for(rank_t &source : listing)
+    {
+        requests.emplace_back();
+        MPI_Irecv(&source, 1, MPI_INT, MPI_ANY_SOURCE, NEIGHBOR_TAG, this->commWorld, &requests.back());
+    }
+    for(rank_t rank : this->neighbors)
+    {
+        requests.emplace_back();
+        MPI_Isend(&this->rankWorld, 1, MPI_INT, rank, NEIGHBOR_TAG, this->commWorld, &requests.back());
+    }
+    MPI_Waitall(static_cast<int>(requests.size()), requests.data(), MPI_STATUSES_IGNORE);
+
+    this->neighbors.insert(this->neighbors.end(), listing.begin(), listing.end());
+    std::sort(this->neighbors.begin(), this->neighbors.end());
+    this->neighbors.erase(std::unique(this->neighbors.begin(), this->neighbors.end()), this->neighbors.end());
 }
 
 } // namespace STORM

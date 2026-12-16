@@ -240,7 +240,6 @@ set(STORM_SOURCES "")
 
 if(STORM_WITH_MPI)
   list(APPEND STORM_SOURCES
-    utils/RankSync.cpp
     manager/parallel/ReallocationAgent.cpp
   )
   if(EXISTS "${_deps}/mpi_utils/AmountManager.cpp")

@@ -17,7 +17,7 @@
 #include <vector>
 #include <mpi.h>
 #include <mpi_utils/mpi_commands.hpp>
-#include <rma/DistributedMutex.hpp>
+#include <rma/RMAGroup.hpp>
 #include "../../particle/Particle.hpp"
 #include "ReallocationAgent.hpp"
 #include <rma/RMAFactory.hpp>
@@ -36,9 +36,10 @@ public:
     using index_t = uint32_t;
     using MCParticle = Particle<T>;
 
-    /*! space: where this rank's queue (the particles its peer sends it) lives, host or GPU memory; the particles
-        themselves are sent from, and detached into, host or GPU memory alike */
-    RankHandler(size_t buffsize, const MPI_Comm &comm_world, const MPI_Comm &private_comm,
+    /*! The queue of the particles peer (a rank of comm_world, perhaps this one) sends this rank; creating one is
+        collective over the two ranks. space: where the queue lives, host or GPU memory; the particles themselves are
+        sent from, and detached into, host or GPU memory alike */
+    RankHandler(size_t buffsize, const MPI_Comm &comm_world, rank_t peer,
                  std::shared_ptr<ReallocationAgent> &reallocationAgent,
                  RDMA_Type rdma_type = RDMA_Type::AUTO_RDMA,
                  size_t minimalBuffSize = 50, MemorySpace space = MemorySpace::Host());
@@ -86,7 +87,14 @@ public:
 
     void Destroy(void);
 
-    MPI_Comm comm_world, comm;
+    //! \brief Whether both this rank and its peer pass true (collective over the two)
+    bool AgreeWithPeer(bool mine) const
+    {
+        const int value = mine ? 1 : 0;
+        return mine and (this->size_internal <= 1 or this->ExchangeWithPeer(value) != 0);
+    }
+
+    MPI_Comm comm_world;
     rank_t rank_world, rank_internal;
     rank_t size_world, size_internal;
     rank_t other_rank, peer_rank_world;
@@ -155,6 +163,16 @@ public:
     size_t minimalBuffSize;
 
 private:
+    //! \brief The peer's value of what this rank passes as mine
+    template<typename V>
+    V ExchangeWithPeer(const V &mine) const
+    {
+        V both[2];
+        this->group->AllGather(&mine, sizeof(V), both);
+        return both[this->other_rank];
+    }
+
+    std::shared_ptr<RMAGroup> group; // this rank and its peer; outlives the agents and mutexes created from it
     std::unique_ptr<RemoteMemoryAgent<MCParticle>> particles_agent;
     std::unique_ptr<RemoteMemoryAgent<uint64_t>> lengths_agent;
     std::unique_ptr<MCParticle[]> local_particles_storage;
@@ -165,45 +183,40 @@ private:
 };
 
 template<typename T, typename Grid>
-RankHandler<T, Grid>::RankHandler(size_t buffsize, const MPI_Comm &comm_world, const MPI_Comm &private_comm,
+RankHandler<T, Grid>::RankHandler(size_t buffsize, const MPI_Comm &comm_world, rank_t peer,
                                     std::shared_ptr<ReallocationAgent> &reallocationAgent,
                                     RDMA_Type rdma_type, size_t minimalBuffSize, MemorySpace space):
-    comm_world(comm_world), comm(private_comm), buffsize(buffsize),
+    comm_world(comm_world), peer_rank_world(peer), buffsize(buffsize),
     particles(nullptr), queue_storage{}, buffer_generation(0),
     head(queue_storage[HEAD_INDEX]), tail(queue_storage[TAIL_INDEX]),
     reallocationAgent(reallocationAgent), rdma_type(rdma_type), destroyed(false),
     minimalBuffSize(minimalBuffSize)
 {
-
-    assert(private_comm != MPI_COMM_NULL);
-
     MPI_Comm_rank(this->comm_world, &this->rank_world);
     MPI_Comm_size(this->comm_world, &this->size_world);
-    MPI_Comm_rank(this->comm, &this->rank_internal);
-    MPI_Comm_size(this->comm, &this->size_internal);
-
-    assert(this->size_internal == 2 or this->size_internal == 1);
-    assert(this->rank_internal == 0 or this->rank_internal == 1);
+    this->size_internal = (peer == this->rank_world) ? 1 : 2;
+    this->rank_internal = (this->size_internal > 1 and peer < this->rank_world) ? 1 : 0;
 
     this->requestedFactor = 1;
 
     if(this->size_internal > 1)
     {
+        this->group = RMAGroup::Create(this->rdma_type, this->comm_world, {this->rank_world, peer});
+        this->rank_internal = this->group->MyIndex();
         this->other_rank = 1 - this->rank_internal;
 
-        this->particles_agent = RMAFactory::CreateResizable<MCParticle>(this->rdma_type, this->buffsize, this->comm, space);
-        this->lengths_agent = RMAFactory::CreateOver<uint64_t>(this->rdma_type, this->queue_storage,
-                                                               QUEUE_STORAGE_SIZE, this->comm);
+        this->particles_agent = this->group->CreateResizableWindow<MCParticle>(this->buffsize, space);
+        this->lengths_agent = this->group->CreateWindowOver<uint64_t>(this->queue_storage, QUEUE_STORAGE_SIZE);
 
         this->particles = this->particles_agent->GetLocalPointer();
         this->PublishLocalBufferInfo();
 
-        std::shared_ptr<DistributedMutex> rank0Mutex = std::make_shared<DistributedMutex>(comm, 0, this->rdma_type);
-        std::shared_ptr<DistributedMutex> rank1Mutex = std::make_shared<DistributedMutex>(comm, 1, this->rdma_type);
+        std::shared_ptr<DistributedMutex> rank0Mutex = this->group->CreateMutex();
+        std::shared_ptr<DistributedMutex> rank1Mutex = this->group->CreateMutex();
         this->localListMutex = (this->rank_internal == 0)? rank0Mutex : rank1Mutex;
         this->remoteListMutex = (this->rank_internal == 0)? rank1Mutex : rank0Mutex;
         this->Reset();
-        MPI_Barrier(this->comm);
+        this->group->Barrier();
     }
     else
     {
@@ -216,20 +229,13 @@ RankHandler<T, Grid>::RankHandler(size_t buffsize, const MPI_Comm &comm_world, c
 
     if(this->size_internal > 1)
     {
-        MPI_Sendrecv(&this->buffsize, 1, MPI_UNSIGNED_LONG_LONG, this->other_rank, 0,
-                     &this->peer_buffsize, 1, MPI_UNSIGNED_LONG_LONG, this->other_rank, 0,
-                     this->comm, MPI_STATUS_IGNORE);
-        MPI_Sendrecv(&this->rank_world, 1, MPI_INT, this->other_rank, 0,
-                     &this->peer_rank_world, 1, MPI_INT, this->other_rank, 0,
-                     this->comm, MPI_STATUS_IGNORE);
+        // the last exchange of the pair's creation: the peer, too, is ready when it returns
+        this->peer_buffsize = this->ExchangeWithPeer(this->buffsize);
     }
     else
     {
         this->peer_buffsize = this->buffsize;
-        this->peer_rank_world = this->rank_world;
     }
-
-    MPI_Barrier(this->comm);
 }
 
 template<typename T, typename Grid>
@@ -253,11 +259,11 @@ void RankHandler<T, Grid>::Destroy(void)
         // A handler may be retired and its storage reused for a different
         // peer after a rebalance. Complete every operation that can still
         // name this peer's memory before either endpoint unregisters it.
-        // The barrier is on the old pair communicator, so both OFI/IBV MRs
-        // and MPI windows remain valid until both endpoints have quiesced.
+        // The barrier is the pair's, so both OFI/IBV MRs and MPI windows
+        // remain valid until both endpoints have quiesced.
         this->particles_agent->QuiesceTarget(this->other_rank);
         this->lengths_agent->QuiesceTarget(this->other_rank);
-        MPI_Barrier(this->comm);
+        this->group->Barrier();
         this->particles_agent->Free();
         this->lengths_agent->Free();
         DistributedMutex *mutex1 = (this->rank_internal == 0)? this->localListMutex.get() : this->remoteListMutex.get();
@@ -480,11 +486,7 @@ void RankHandler<T, Grid>::Reallocate(double factor, size_t requiredBuffSize)
 
     if(this->size_internal > 1)
     {
-        double requestedFactorSelf;
-        MPI_Sendrecv(&this->requestedFactor, 1, MPI_DOUBLE, this->other_rank, 0,
-                     &requestedFactorSelf, 1, MPI_DOUBLE, this->other_rank, 0,
-                     this->comm, MPI_STATUS_IGNORE);
-        factor = std::max(factor, requestedFactorSelf);
+        factor = std::max(factor, this->ExchangeWithPeer(this->requestedFactor));
     }
 
     size_t oldBuffSize = this->buffsize;
@@ -512,10 +514,7 @@ void RankHandler<T, Grid>::Reallocate(double factor, size_t requiredBuffSize)
     if(this->size_internal > 1)
     {
         int localNoParticles = noParticles ? 1 : 0;
-        int peerNoParticles = 0;
-        MPI_Sendrecv(&localNoParticles, 1, MPI_INT, this->other_rank, 0,
-                     &peerNoParticles, 1, MPI_INT, this->other_rank, 0,
-                     this->comm, MPI_STATUS_IGNORE);
+        int peerNoParticles = this->ExchangeWithPeer(localNoParticles);
         bool bothEmpty = (localNoParticles and peerNoParticles);
 
         if(bothEmpty)
@@ -539,9 +538,7 @@ void RankHandler<T, Grid>::Reallocate(double factor, size_t requiredBuffSize)
             this->tail = static_cast<uint64_t>(localCount);
         }
 
-        MPI_Sendrecv(&this->buffsize, 1, MPI_UNSIGNED_LONG_LONG, this->other_rank, 0,
-                     &this->peer_buffsize, 1, MPI_UNSIGNED_LONG_LONG, this->other_rank, 0,
-                     this->comm, MPI_STATUS_IGNORE);
+        this->peer_buffsize = this->ExchangeWithPeer(this->buffsize);
         this->PublishLocalBufferInfo();
     }
     else
