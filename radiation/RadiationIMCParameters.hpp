@@ -10,6 +10,8 @@
 
 #include <units/units.hpp>
 
+#include "radiation/compton/ComptonMasterTable.hpp"
+
 namespace STORM {
 
 enum class ComptonInducedMode
@@ -176,11 +178,19 @@ struct RadiationIMCParameters
     bool comptonCorrectionBacktracking = false;
     std::size_t comptonMatrixSamples = 200000;
     ComptonTableSource comptonTableSource = ComptonTableSource::MACE;
-    // MACE tables: cache directory ("" = $STORM_COMPTON_TABLE_DIR, else the working directory), angle bins,
+    // MACE tables: mode (Auto collapses from the shipped/configured master HDF5
+    // table when compatible and falls back to building/caching a .tbl; Collapse
+    // requires the master HDF5 table; Build forces a fresh/cached MACE .tbl;
+    // overridden by $STORM_COMPTON_TABLE_MODE), master HDF5 path ("" =
+    // $STORM_COMPTON_MASTER_TABLE or shipped default), cache directory ("" =
+    // $STORM_COMPTON_TABLE_DIR, else the working directory), angle bins (0 =
+    // auto: master table's bins when collapsing, 32 when building fresh),
     // kernel solver, and OpenMP threads per rank while building (0: one per
     // rank under MPI with more than one rank, else the OpenMP default).
-    std::string comptonTableCacheDir;
-    std::size_t comptonTableAngleBins = 32;
+    ComptonTableMode comptonTableMode = ComptonTableMode::Auto;
+    std::string comptonMasterTablePath{};
+    std::string comptonTableCacheDir{};
+    std::size_t comptonTableAngleBins = 0;
     ComptonTableSolver comptonTableSolver = ComptonTableSolver::Exact;
     int comptonTableThreads = 0;
     std::array<double, NumGroups + 1> energyBoundaries{};
@@ -301,7 +311,18 @@ std::ostream &operator<<(std::ostream &os, const RadiationIMCParameters<NumGroup
            << (parameters.comptonTableSource == ComptonTableSource::MACE ? "MACE" : "CMMC") << '\n';
         if(parameters.comptonTableSource == ComptonTableSource::MACE)
         {
-            os << "\tCompton table angle bins: " << parameters.comptonTableAngleBins << '\n';
+            os << "\tCompton table mode: " << ComptonTableModeName(parameters.comptonTableMode) << '\n';
+            os << "\tCompton master table: "
+               << (parameters.comptonMasterTablePath.empty() ? "(default)" : parameters.comptonMasterTablePath) << '\n';
+            os << "\tCompton table angle bins: ";
+            if(parameters.comptonTableAngleBins == 0)
+            {
+                os << "auto\n";
+            }
+            else
+            {
+                os << parameters.comptonTableAngleBins << '\n';
+            }
             os << "\tCompton table solver: "
                << (parameters.comptonTableSolver == ComptonTableSolver::Exact ? "exact" : "approximate") << '\n';
             os << "\tCompton table cache dir: "

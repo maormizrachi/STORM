@@ -301,6 +301,8 @@ public:
                     throw StormError("comptonTopGroupTerm needs CMMC tables; MACE tables have no top-group term");
                 }
                 MACEComptonTableOptions options;
+                options.mode = owner_.parameters_.comptonTableMode;
+                options.masterTablePath = owner_.parameters_.comptonMasterTablePath;
                 options.cacheDir = owner_.parameters_.comptonTableCacheDir;
                 options.angleBins = owner_.parameters_.comptonTableAngleBins;
                 options.exactSolver = owner_.parameters_.comptonTableSolver == ComptonTableSolver::Exact;

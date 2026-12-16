@@ -439,6 +439,7 @@ if(STORM_WITH_COMPTON)
       CACHE FILEPATH "" FORCE)
   add_subdirectory("${STORM_MACE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/mace" EXCLUDE_FROM_ALL)
   add_library(storm_mace STATIC
+    radiation/compton/ComptonMasterTable.cpp
     radiation/compton/MACEComptonBackend.cpp)
   set_target_properties(storm_mace PROPERTIES CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON)
   target_include_directories(storm_mace PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
@@ -451,6 +452,77 @@ if(STORM_WITH_COMPTON)
   endif()
   # EnforceComptonDetailedBalance lives in storm_cmmc (CMMC's units and Planck integrals).
   target_link_libraries(storm_mace PRIVATE storm_cmmc)
+
+  # Optional C HDF5 support for collapsing the shipped master Compton HDF5 table.
+  # Parent projects (e.g. RICH) pass STORM_COMPTON_HDF5_INCLUDE_DIRS and
+  # STORM_COMPTON_HDF5_LIBRARIES; standalone STORM builds probe HDF5 C directly.
+  set(_storm_compton_hdf5_enabled OFF)
+  if(DEFINED STORM_COMPTON_HDF5_INCLUDE_DIRS AND DEFINED STORM_COMPTON_HDF5_LIBRARIES)
+    set(_storm_compton_hdf5_enabled ON)
+    target_include_directories(storm_mace PRIVATE ${STORM_COMPTON_HDF5_INCLUDE_DIRS})
+    target_link_libraries(storm_mace PRIVATE ${STORM_COMPTON_HDF5_LIBRARIES})
+  else()
+    find_package(HDF5 QUIET COMPONENTS C)
+    if(HDF5_FOUND)
+      set(_storm_compton_hdf5_enabled ON)
+      target_include_directories(storm_mace PRIVATE ${HDF5_INCLUDE_DIRS})
+      target_link_libraries(storm_mace PRIVATE ${HDF5_C_LIBRARIES})
+    endif()
+  endif()
+  if(_storm_compton_hdf5_enabled)
+    target_compile_definitions(storm_mace PRIVATE STORM_WITH_COMPTON_HDF5)
+    message(STATUS "STORM MACE Compton HDF5 master table support: enabled")
+  else()
+    message(STATUS "STORM MACE Compton HDF5 master table support: disabled (C HDF5 not found)")
+  endif()
+
+  if(NOT DEFINED STORM_DEFAULT_COMPTON_MASTER_TABLE)
+    get_filename_component(_storm_default_master_h5
+      "${CMAKE_CURRENT_SOURCE_DIR}/../../data/compton/mace_compton_master_128g_64T_12a.h5" ABSOLUTE)
+    set(STORM_DEFAULT_COMPTON_MASTER_TABLE "${_storm_default_master_h5}")
+  endif()
+  target_compile_definitions(storm_mace PRIVATE
+    "STORM_DEFAULT_COMPTON_MASTER_TABLE=\"${STORM_DEFAULT_COMPTON_MASTER_TABLE}\"")
+
+  # Utility & unit test for master Compton HDF5 conversion and collapse verification.
+  if(_storm_compton_hdf5_enabled)
+    add_executable(convert_compton_master_h5 EXCLUDE_FROM_ALL
+      tools/convert_compton_master_h5.cpp)
+    set_target_properties(convert_compton_master_h5 PROPERTIES CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON)
+    target_include_directories(convert_compton_master_h5 PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_link_libraries(convert_compton_master_h5 PRIVATE storm_mace mace_core)
+    if(OpenMP_CXX_FOUND)
+      target_link_libraries(convert_compton_master_h5 PRIVATE OpenMP::OpenMP_CXX)
+      target_link_options(convert_compton_master_h5 PRIVATE "SHELL:${OpenMP_CXX_FLAGS}")
+    endif()
+  endif()
+
+  add_executable(storm_compton_master_collapse_test EXCLUDE_FROM_ALL
+    tests/compton_master_collapse_test.cpp)
+  set_target_properties(storm_compton_master_collapse_test PROPERTIES CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON)
+  target_include_directories(storm_compton_master_collapse_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+  target_link_libraries(storm_compton_master_collapse_test PRIVATE storm_mace mace_core)
+  if(STORM_WITH_MPI)
+    target_compile_definitions(storm_compton_master_collapse_test PRIVATE STORM_WITH_MPI)
+    target_link_libraries(storm_compton_master_collapse_test PRIVATE MPI::MPI_CXX)
+  endif()
+  if(OpenMP_CXX_FOUND)
+    target_link_libraries(storm_compton_master_collapse_test PRIVATE OpenMP::OpenMP_CXX)
+    target_link_options(storm_compton_master_collapse_test PRIVATE "SHELL:${OpenMP_CXX_FLAGS}")
+  endif()
+  if(BUILD_TESTING)
+    if(STORM_WITH_MPI)
+      add_test(NAME storm_compton_master_collapse_test
+        COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 2
+                ${MPIEXEC_PREFLAGS} $<TARGET_FILE:storm_compton_master_collapse_test>
+                ${MPIEXEC_POSTFLAGS})
+      set_tests_properties(storm_compton_master_collapse_test PROPERTIES PROCESSORS 2 TIMEOUT 30)
+    else()
+      add_test(NAME storm_compton_master_collapse_test
+        COMMAND storm_compton_master_collapse_test)
+      set_tests_properties(storm_compton_master_collapse_test PROPERTIES TIMEOUT 30)
+    endif()
+  endif()
 else()
   message(STATUS "STORM Compton support disabled")
 endif()
