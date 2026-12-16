@@ -28,6 +28,8 @@ public:
 
     std::vector<Particle<T>> generateNewBoundaryParticles(double fullDt) override;
 
+    bool describeSurfaceSource(double fullDt, SurfaceSource<T> &source) override;
+
     DDMCBoundaryFaceBehavior getDDMCBoundaryFaceBehavior(
         size_t faceIdx,
         size_t insideCellIndex,
@@ -43,6 +45,18 @@ public:
             return DDMCBoundaryFaceBehavior::Unsupported;
 
         return DDMCBoundaryFaceBehavior::ReflectingRigid;
+    }
+
+    // Where the transport runs, as apply() does: packets leave through the source (-x) faces, the other faces reflect
+    DeviceBoundaryFaceBehavior getDeviceBoundaryFaceBehavior(
+        size_t faceIdx,
+        size_t insideCellIndex,
+        size_t outsidePointIndex) const override
+    {
+        T nOut;
+        if(!this->getDDMCOrientedOutwardNormal(faceIdx, insideCellIndex, outsidePointIndex, nOut))
+            return DeviceBoundaryFaceBehavior::HostOnly;
+        return (nOut.x < -0.99) ? DeviceBoundaryFaceBehavior::Absorbing : DeviceBoundaryFaceBehavior::ReflectingRigid;
     }
 
     void SetTemperature(double temp)
@@ -65,8 +79,7 @@ private:
     std::vector<double> energyBoundaries;
     std::vector<double> cumulativePlanckFunction;
     bool multigroup;
-    std::mt19937_64 rng_;
-    bool rngSeeded_ = false;
+    std::uint64_t hostEmissions_ = 0;
 };
 
 template<typename T, typename Grid>
@@ -138,21 +151,12 @@ ParticleStatus SideTemperature<T, Grid>::apply(Particle<T> &particle)
     exit(1);
 }
 
+// Every -x box face emits Npercell packets of sigma T^4 A dt / N each, cosine-weighted along +x, with Planck
+// frequencies when multigroup
 template<typename T, typename Grid>
-std::vector<Particle<T>> SideTemperature<T, Grid>::generateNewBoundaryParticles(double fullDt)
+bool SideTemperature<T, Grid>::describeSurfaceSource(double fullDt, SurfaceSource<T> &source)
 {
-    // Per-instance state: the temperature may change between steps
-    // (SetTemperature) and two sources must not share one stream.
     double const T4 = boost::math::pow<4>(this->temperature);
-    std::uniform_real_distribution<double> unif(0, 1);
-    if(!this->rngSeeded_)
-    {
-        this->rng_.seed(BoundarySourceSeed(0x5349444554454D50ULL));
-        this->rngSeeded_ = true;
-    }
-    std::mt19937_64 &re = this->rng_;
-
-    std::vector<Particle<T>> newParticles;
     size_t N = this->grid.GetPointNo();
     for(size_t i = 0; i < N; i++)
     {
@@ -167,33 +171,28 @@ std::vector<Particle<T>> SideTemperature<T, Grid>::generateNewBoundaryParticles(
                 if(normal.x < -0.99)
                 {
                     double energyToProduce = units::sigma_sb * T4 * this->grid.GetArea(faceIdx) * fullDt / this->Npercell;
-                    for(size_t j = 0; j < this->Npercell; j++)
-                    {
-                        newParticles.emplace_back();
-                        Particle<T> &newParticle = newParticles.back();
-                        newParticle.location = RandomPointOnFace<T, Grid>(this->grid, faceIdx);
-                        double mu = std::sqrt(unif(re));
-                        newParticle.velocity.x = mu;
-                        double _1mmu = std::sqrt(1 - mu * mu);
-                        double theta = 2 * M_PI * unif(re);
-                        newParticle.velocity.y = _1mmu * std::cos(theta);
-                        newParticle.velocity.z = _1mmu * std::sin(theta);
-                        newParticle.velocity *= units::clight;
-                        newParticle.frequency = 0;
-                        if(this->multigroup)
-                        {
-                            newParticle.frequency = LinearInterpolation(this->cumulativePlanckFunction, this->energyBoundaries, unif(re));
-                        }
-                        newParticle.weight = energyToProduce;
-                        newParticle.initialWeight = newParticle.weight;
-                        newParticle.timeLeft = fullDt * unif(re);
-                        newParticle.cellIndex = i;
-                    }
+                    this->addSurfaceSourceFace(source, faceIdx, i, T(1.0, 0.0, 0.0), this->Npercell, energyToProduce, 0.0);
                 }
             }
         }
     }
-    return newParticles;
+    source.frequency = 0.0;
+    if(this->multigroup)
+    {
+        source.spectrumCdf = this->cumulativePlanckFunction;
+        source.spectrumFrequency = this->energyBoundaries;
+    }
+    return true;
+}
+
+template<typename T, typename Grid>
+std::vector<Particle<T>> SideTemperature<T, Grid>::generateNewBoundaryParticles(double fullDt)
+{
+    // Per-instance stream: the temperature may change between steps (SetTemperature) and two sources must not share one
+    SurfaceSource<T> source;
+    this->describeSurfaceSource(fullDt, source);
+    return GenerateSurfacePackets(source, fullDt, CounterRNG::makeKey(BoundarySourceSeed(0x5349444554454D50ULL),
+                                                                      0, this->hostEmissions_++), units::clight);
 }
 
 } // namespace STORM

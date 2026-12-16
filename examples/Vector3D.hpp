@@ -2,6 +2,7 @@
 #define STORM_EXAMPLE_VECTOR3D_HPP
 
 #include <ostream>
+#include "VOLT/Macros.hpp"
 
 struct Vector3D
 {
@@ -9,9 +10,10 @@ struct Vector3D
 
     double x, y, z;
 
-    Vector3D() : x(0), y(0), z(0) {}
-    Vector3D(double v) : x(v), y(v), z(v) {}
-    Vector3D(double x, double y, double z) : x(x), y(y), z(z) {}
+    // VOLT_INLINE_FUNCTION: GPU code makes points (STORM's wave transport)
+    VOLT_INLINE_FUNCTION Vector3D() : x(0), y(0), z(0) {}
+    VOLT_INLINE_FUNCTION Vector3D(double v) : x(v), y(v), z(v) {}
+    VOLT_INLINE_FUNCTION Vector3D(double x, double y, double z) : x(x), y(y), z(z) {}
 
 	double& operator[](size_t index)
 	{

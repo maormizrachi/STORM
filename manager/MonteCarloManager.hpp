@@ -56,8 +56,6 @@ namespace STORM
 
 using namespace STORM::fallback;
 
-#define MC_PROGRESS_COUNTERS 6
-
 enum MCProgressCounterIndex : size_t
 {
     MC_PROGRESS_RW_STEPS = 0,
@@ -66,30 +64,10 @@ enum MCProgressCounterIndex : size_t
     MC_PROGRESS_DDMC_CENSUS,
     MC_PROGRESS_DDMC_UPSCATTER,
     MC_PROGRESS_DDMC_FALLBACK,
-    MC_PROGRESS_COUNTER_COUNT
+    MC_PROGRESS_COUNTERS
 };
 
-static_assert(MC_PROGRESS_COUNTER_COUNT == MC_PROGRESS_COUNTERS,
-              "Update MC_PROGRESS_COUNTERS when progress fields change");
-
-template<typename T>
-double MaxAxisRelativeDrift(const T &drift, const T &boxSize)
-{
-    double maxRelDrift = 0.0;
-    auto update = [&maxRelDrift](double delta, double size)
-    {
-        if(size > 0.0)
-        {
-            maxRelDrift = std::max(maxRelDrift, std::abs(delta) / size);
-        }
-    };
-
-    update(std::abs(drift.x), std::abs(boxSize.x));
-    update(std::abs(drift.y), std::abs(boxSize.y));
-    update(std::abs(drift.z), std::abs(boxSize.z));
-    return maxRelDrift;
-}
-
+//! \brief How far outside the box a location is: relative to the box's diagonal, and the most along any axis
 template<typename T>
 void ComputeBoxDriftDiagnostics(const T &location, const T &boxLL, const T &boxUR,
                                 double &relativeDrift, double &maxAxisRelativeDrift)
@@ -102,7 +80,14 @@ void ComputeBoxDriftDiagnostics(const T &location, const T &boxLL, const T &boxU
 
     T drift = location - clamped;
     relativeDrift = abs(drift) / abs(boxSize);
-    maxAxisRelativeDrift = MaxAxisRelativeDrift(drift, boxSize);
+    maxAxisRelativeDrift = 0.0;
+    for(const auto &[delta, size] : {std::pair(drift.x, boxSize.x), std::pair(drift.y, boxSize.y), std::pair(drift.z, boxSize.z)})
+    {
+        if(std::abs(size) > 0.0)
+        {
+            maxAxisRelativeDrift = std::max(maxAxisRelativeDrift, std::abs(delta) / std::abs(size));
+        }
+    }
 }
 
 template<typename T, typename Grid, typename Physics = MonteCarloPhysics<T, Grid>>
@@ -113,6 +98,8 @@ class MonteCarloManager
     using MCParticle = Particle<T>;
 
 public:
+    using CellDestination = wave::CellDestination;
+
     struct MonteCarloStepFinalData
     {
         std::vector<MCParticle> remaining;
@@ -126,11 +113,6 @@ public:
                           std::unique_ptr<CommunicationEngine<T>> engine = std::make_unique<SerialCommunicationEngine<T>>());
 
     ~MonteCarloManager() = default;
-
-    inline size_t GetStepCounter(void) const
-    {
-        return this->allStepsCounter;
-    }
 
     inline const std::vector<size_t> &GetCellsStepsCounters(void) const
     {
@@ -167,11 +149,6 @@ public:
         return this->preStepParticleCount;
     }
 
-    inline double GetPureComputeTime(void) const
-    {
-        return 0;
-    }
-
     inline const std::vector<size_t> &GetBeginningParticleCount(void) const
     {
         return this->beginningParticleCount;
@@ -206,6 +183,11 @@ public:
 
     std::vector<MCParticle> &getParticles(void)
     {
+        if(this->censusRemapPending)
+        {
+            STORMError eo("MonteCarloManager::getParticles: the census moves through a rebalance at the next step (RemapCensus)");
+            throw eo;
+        }
         this->MaterializeDeviceCensus();
         this->particlesChanged = true;
         // The host's particles are now the census: the next step stages them anew, so the transport's copy and
@@ -216,6 +198,45 @@ public:
             this->waveTransport->Release();
         }
         return this->ownedParticles;
+    }
+
+    /// Whether a rebalance can move the census where the transport keeps it, from GPU to GPU (RemapCensus), instead
+    /// of through getParticles() on the host
+    bool CanRemapCensus(void) const
+    {
+#ifdef STORM_DEBUG
+        return false; // the debug checks of the transport run on the host
+#else
+        return this->waveTransport and this->deviceCensusValid and not this->particlesChanged and
+               not this->censusRemapPending and this->engine->SendsInPlace();
+#endif
+    }
+
+    /// The census per cell, the cells numbered as at the end of the last step (CanRemapCensus)
+    std::vector<size_t> CensusCellCounts(void) const
+    {
+        std::vector<size_t> counts;
+        this->waveTransport->CopyPendingCensusCellCounts(this->nCells, counts);
+        return counts;
+    }
+
+    /// Whether a rebalance's move of the census waits for the next step (RemapCensus)
+    bool CensusRemapPending(void) const
+    {
+        return this->censusRemapPending;
+    }
+
+    /// After a rebalance (CanRemapCensus): at the start of the next step the census of each cell c, numbered as
+    /// before it, goes to destinations[c]. peers: the ranks this rank exchanged cells with, connected for that step;
+    /// cellCounts: the census per cell as numbered now.
+    void RemapCensus(std::vector<CellDestination> destinations, std::vector<rank_t> peers, std::vector<size_t> cellCounts)
+    {
+        this->censusDestinations = std::move(destinations);
+        this->censusPeers = std::move(peers);
+        this->remappedCensusCellCounts = std::move(cellCounts);
+        this->censusRemapPending = true;
+        this->ownedParticles.clear();
+        this->hostParticlesValid = false;
     }
 
 private:
@@ -229,7 +250,6 @@ private:
 #endif
     rank_t rankWorld, sizeWorld;
     size_t nCells;
-    // std::shared_ptr<ProgressCounter> progress;
     CompletionCounter localDecrementAmount;
     boost::container::flat_map<size_t, std::pair<rank_t, size_t>> ranksGhostMap;
     T ll, ur;
@@ -243,12 +263,6 @@ private:
     double lastProgressPrintTime = 0.0;
     int64_t progressStartParticles = 0;
     size_t progressRemovedCount = 0;
-
-public:
-    const void *progressCellsPtr = nullptr;
-    const void *progressOpacityPtr = nullptr;
-
-private:
     std::vector<rank_t> neighbors;
     std::vector<size_t> cellsStepsCounters;
     std::vector<size_t> cellsParticleCounters;
@@ -270,6 +284,11 @@ private:
     mutable bool hostParticlesValid = true;
     bool particlesChanged = false;
     bool deviceCensusValid = false;
+    // A rebalance's move of the census, done at the start of the next step (RemapCensus)
+    bool censusRemapPending = false;
+    std::vector<CellDestination> censusDestinations;
+    std::vector<rank_t> censusPeers;
+    std::vector<size_t> remappedCensusCellCounts;
     std::uint64_t populationActivationEpoch = 0;
 
     std::unique_ptr<CommunicationEngine<T>> engine;
@@ -279,11 +298,9 @@ private:
     CompletionCounter completionRemaining = 0;
     bool completionDone = false;
     std::vector<std::vector<MCParticle>> detachedRankParticles;
-    std::vector<rank_t> activeRanks, nextActiveRanks;
-    std::vector<unsigned char> activeRankListed;
+    std::vector<rank_t> transportRanks;
     size_t hostTransportVisit = 0;
-    size_t activeRankScanCursor = 0, activeRankScanRemaining = 0;
-    std::unique_ptr<wave::WaveTransport> waveTransport;
+    std::unique_ptr<wave::WaveTransport<T>> waveTransport;
     double gpuPackSeconds = 0.0;
     double gpuDeviceSeconds = 0.0;
     double gpuCopyBackSeconds = 0.0;
@@ -329,26 +346,17 @@ private:
         T beforeStepVelocity;
         dt_t beforeStepTimeLeft;
         T previousLocation;
+        size_t particleIndex = 0; // in the host's batch
 #endif // STORM_DEBUG
     };
 
     TransportEventAction ApplyTransportEvent(MCParticle &particle,
                                              const MonteCarloFunctionality &functionality,
-                                             rank_t bufferRank, size_t particleIndex,
                                              MonteCarloStepFinalData &stepData,
                                              const TransportStepContext &context);
 
-    bool HandleAll(MonteCarloStepFinalData &stepData, bool fullNeighborSweep = false);
-
-    bool HaveParticlesChanged(void) const
-    {
-        return this->particlesChanged;
-    }
-
-    void ClearParticlesChanged(void)
-    {
-        this->particlesChanged = false;
-    }
+    //! \brief One round of transport; true when this rank found nothing to transport
+    bool HandleAll(MonteCarloStepFinalData &stepData);
 
     void MaterializeDeviceCensus(void) const
     {
@@ -359,31 +367,22 @@ private:
         const std::size_t assigned = this->waveTransport->AssignPendingCensusIdentities(this->rankWorld, static_cast<particle_id_t>(this->myIDCounter));
         this->myIDCounter += assigned;
         const std::size_t d2hBefore = this->waveTransport->Metrics().d2hBytes;
-        wave::CompletedBatch census = this->waveTransport->SnapshotPendingCensus();
+        wave::CompletedBatch<T> census = this->waveTransport->SnapshotPendingCensus();
         this->gpuDeferredD2HBytes += this->waveTransport->Metrics().d2hBytes - d2hBefore;
-        this->ownedParticles.clear();
-        this->ownedParticles.reserve(census.census.size());
-        for(std::size_t i = 0; i < census.census.size(); ++i)
-        {
-            MCParticle particle;
-            wave::UnpackParticle(census.census.packets[i], census.census.cold[i], particle);
-            this->ownedParticles.push_back(std::move(particle));
-        }
+        this->ownedParticles.assign(census.census.packets.data(), census.census.packets.data() + census.census.size());
         this->hostParticlesValid = true;
     }
 
-    bool TransportWaveBatch(std::vector<MCParticle> &localParticles, rank_t bufferRank, MonteCarloStepFinalData &stepData, bool &isEmpty);
-
     //! \brief The wave transport, made on first use
-    wave::WaveTransport &WaveTransport();
+    wave::WaveTransport<T> &WaveTransport();
 
-    void IngestWaveParticles(std::vector<MCParticle> &arrivals);
+    void TransportOnDevice(MonteCarloStepFinalData &stepData);
 
-    void CollectHostParticlesForDevice(std::vector<MCParticle> &arrivals);
-
-    bool TransportResidentOnDevice(std::vector<MCParticle> &arrivals, MonteCarloStepFinalData &stepData, bool &isEmpty);
-
-    void ApplyWaveCompletions(wave::CompletedBatch &completed, MonteCarloStepFinalData &stepData);
+    void ApplyWaveCompletions(wave::CompletedBatch<T> &completed, MonteCarloStepFinalData &stepData);
+    //! \brief Gives the wave transport the routes of the ghost cells, when the engine sends from GPU memory
+    void UploadGhostRoutes();
+    //! \brief Sends the particles the last wave routed to other ranks, from where they are
+    void SendRoutedParticles();
 
     void DrainDeviceCensus(MonteCarloStepFinalData &stepData);
 
@@ -391,18 +390,9 @@ private:
 
     void StageLocalParticlesForDevice(std::vector<MCParticle> &&particles, bool assignNewIDs);
 
-    void AddParticles(const std::vector<MCParticle> &particles);
-
-    // Same as AddParticles, but stamps the packets in place and hands their
-    // storage to the engine instead of copying it (the step's generated
-    // packets are the largest allocation of a generation). Leaves particles
-    // empty with its memory freed.
+    /* Gives new particles this rank and ids, and hands them (their storage: the step's generated particles are its
+       largest allocation) to the engine's local queue; leaves particles empty with its memory freed */
     void AddParticles(std::vector<MCParticle> &&particles);
-
-    // Gives packets their owner rank and per-rank id, with debug checks.
-    void StampNewParticles(std::vector<MCParticle> &particles);
-
-    void PrintMemoryDiagnostics(size_t initialParticlesNum, size_t preStepParticlesNum);
     void TransportGenerated(std::vector<MCParticle> &&newParticles, std::size_t deviceEmitted,
                             MonteCarloStepFinalData &data, dt_t fullDt);
 };

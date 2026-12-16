@@ -31,6 +31,7 @@ struct FlatGridView
     const cell_index_t *nextCellIndices = nullptr;
     const std::uint8_t *boundaryCrossings = nullptr;
     const std::uint8_t *deviceBoundaryBehaviors = nullptr;
+    const std::uint8_t *deviceEscapeBins = nullptr; // per directed face: an Absorbing face's escape bin
     std::size_t cellCount = 0;
     std::uint8_t slabTransport = 0;
     double slabLowerY = 0.0, slabUpperY = 0.0;

@@ -238,6 +238,13 @@ void UpdateNewCellsAfterExchange(const Grid &grid, std::vector<Particle<PointT>>
     MeshMovement<PointT, Grid>::UpdateNewCellsAfterExchange(grid, particles);
 }
 
+//! \brief For a manager's census: moved where its transport keeps it when it can (see VoronoiMeshMovement)
+template<typename PointT, typename Grid, typename Manager>
+void UpdateNewCellsAfterExchange(const Grid &grid, Manager &manager)
+{
+    MeshMovement<PointT, Grid>::UpdateNewCellsAfterExchange(grid, manager);
+}
+
 #endif // STORM_WITH_MPI
 
 } // namespace STORM

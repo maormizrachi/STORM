@@ -2,12 +2,15 @@
 
 #include "VOLT/VOLT.hpp"
 
+#include STORM_POINT_HEADER
+
 namespace STORM
 {
 namespace wave
 {
 
-void GreyIMCData::ResetTally(const Tally tally, const std::size_t size)
+template<typename PointT>
+void GreyIMCData<PointT>::ResetTally(const Tally tally, const std::size_t size)
 {
     VOLT::Stage stage("storm.transport");
     const auto zero = [&stage, size](auto &values) {
@@ -23,19 +26,21 @@ void GreyIMCData::ResetTally(const Tally tally, const std::size_t size)
         case Tally::Census: zero(this->censusRadiationEnergy_); break;
         case Tally::GroupCensus: zero(this->censusGroupRadiationEnergy_); break;
         case Tally::DDMCFlux: zero(this->ddmcFluxRhs_); break;
+        case Tally::Escape: zero(this->escapeEnergy_); break;
     }
 }
 
-GreyIMCViews<WaveVec3> GreyIMCData::Views(const double speedOfLight, const bool depositMaterialEnergy,
-                                          const bool comovingTransport, const bool depositMomentum,
-                                          const bool staticScatterers,
-                                          const bool postProcessEnabled, const bool recordObserverEnergies)
+template<typename PointT>
+GreyIMCViews<PointT> GreyIMCData<PointT>::Views(const double speedOfLight, const bool depositMaterialEnergy,
+                                                const bool comovingTransport, const bool depositMomentum,
+                                                const bool staticScatterers,
+                                                const bool postProcessEnabled, const bool recordObserverEnergies)
 {
     VOLT::Stage stage("storm.transport");
     const auto in = [&stage](const auto &values) { return stage.Read(values).data(); };
     const auto out = [&stage](auto &values) { return stage.Write(values).data(); };
     const std::size_t cells = this->cellCount_;
-    GreyIMCViews<WaveVec3> result;
+    GreyIMCViews<PointT> result;
     result.grid.cellFaceOffsets = in(this->cellFaceOffsets_);
     result.grid.cellCenters = in(this->cellCenters_);
     result.grid.cellIDs = in(this->cellIDs_);
@@ -44,6 +49,7 @@ GreyIMCViews<WaveVec3> GreyIMCData::Views(const double speedOfLight, const bool 
     result.grid.nextCellIndices = in(this->nextCellIndices_);
     result.grid.boundaryCrossings = in(this->boundaryCrossings_);
     result.grid.deviceBoundaryBehaviors = in(this->deviceBoundaryBehaviors_);
+    result.grid.deviceEscapeBins = in(this->deviceEscapeBins_);
     result.grid.cellCount = cells;
     const double *tables = in(this->cellTables_);
     result.absorptionOpacities = tables;
@@ -52,9 +58,10 @@ GreyIMCViews<WaveVec3> GreyIMCData::Views(const double speedOfLight, const bool 
     result.cellVelocities = in(this->cellVelocities_);
     result.pendingMaterialEnergy = out(this->pendingMaterialEnergy_);
     result.pendingRadiationEnergy = out(this->pendingRadiationEnergy_);
+    result.escapeEnergy = this->escapeEnergy_.empty() ? nullptr : out(this->escapeEnergy_);
     result.pendingMomentum = out(this->pendingMomentum_);
 
-    ddmc::DeviceView<WaveVec3> &ddmc = result.ddmc;
+    ddmc::DeviceView<PointT> &ddmc = result.ddmc;
     ddmc.cellEligible = in(this->ddmcCellEligible_);
     ddmc.sigmaEnergyAbs = in(this->ddmcSigmaEnergyAbs_);
     ddmc.totalLeakRate = in(this->ddmcTotalLeakRate_);
@@ -199,6 +206,9 @@ GreyIMCViews<WaveVec3> GreyIMCData::Views(const double speedOfLight, const bool 
     }
     return result;
 }
+
+// The build's point type (see storm_add_wave_library)
+template class GreyIMCData<STORM_POINT_TYPE>;
 
 } // namespace wave
 } // namespace STORM

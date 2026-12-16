@@ -596,7 +596,7 @@ int main(int argc, char *argv[])
         setup.prolate = true;
         ok = RunPoint(setup, opt, rank, nprocs);
     }
-    if (!prolateOnly)
+    if(not prolateOnly)
     {
         // Same chi0, same mesh, same statistics: a difference between the two is
         // envelope shape and nothing else.
@@ -609,7 +609,7 @@ int main(int argc, char *argv[])
     // Most of that figure lies at tau_bar of order unity, far outside the thin
     // limit this test asserts against, so the extra points produce the reference
     // comparison and nothing else: they are explicitly not gating.
-    if (sweep)
+    if(sweep)
     {
         // Two decades in chi0, matching the span of Hillier's published figure.
         static constexpr struct { double chi0; const char *tag; } kSweep[] = {

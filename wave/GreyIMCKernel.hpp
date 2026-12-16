@@ -48,6 +48,8 @@ struct GreyIMCViews
     bool privateEnergyTallies = false;
     double *pendingMaterialEnergy = nullptr;
     double *pendingRadiationEnergy = nullptr;
+    // the weight that left through Absorbing faces, [bin * DeviceEscapeTallySpread + copy] (null: they are HostOnly)
+    double *escapeEnergy = nullptr;
     PointT *pendingMomentum = nullptr;
     ddmc::DeviceView<PointT> ddmc;
     transport::RandomWalkView randomWalk;
@@ -80,10 +82,7 @@ using TransportError = transport::TransportError;
 using TransportResult = transport::TransportResult;
 
 template<typename ParticleT, typename PointT>
-VOLT_INLINE_FUNCTION
-void AccumulateCensusEnergy(
-    const ParticleT &particle,
-    const GreyIMCViews<PointT> &views)
+VOLT_INLINE_FUNCTION void AccumulateCensusEnergy(const ParticleT &particle, const GreyIMCViews<PointT> &views)
 {
     const std::size_t cellIndex =
         static_cast<std::size_t>(particle.cellIndex);
@@ -105,10 +104,7 @@ void AccumulateCensusEnergy(
 }
 
 template<typename ParticleT, typename PointT>
-VOLT_INLINE_FUNCTION
-void NudgeTowardCellCenter(ParticleT &particle,
-                           const GreyIMCViews<PointT> &views,
-                           const std::size_t cellIndex)
+VOLT_INLINE_FUNCTION void NudgeTowardCellCenter(ParticleT &particle, const GreyIMCViews<PointT> &views, const std::size_t cellIndex)
 {
     const PointT &center = views.grid.cellCenters[cellIndex];
     constexpr double epsilon = 1.0e-8;
@@ -118,16 +114,10 @@ void NudgeTowardCellCenter(ParticleT &particle,
 }
 
 template<typename ParticleT, typename PointT>
-VOLT_INLINE_FUNCTION
-void ApplyDeviceReflect(ParticleT &particle,
-                        const GreyIMCViews<PointT> &views,
-                        const std::size_t directedFace)
+VOLT_INLINE_FUNCTION void ApplyDeviceReflect(ParticleT &particle, const GreyIMCViews<PointT> &views, const std::size_t directedFace)
 {
     const PointT &normal = views.grid.normals[directedFace];
-    const double normalVelocity =
-        particle.velocity.x * normal.x +
-        particle.velocity.y * normal.y +
-        particle.velocity.z * normal.z;
+    const double normalVelocity = particle.velocity.x * normal.x + particle.velocity.y * normal.y + particle.velocity.z * normal.z;
     particle.velocity.x -= 2.0 * normalVelocity * normal.x;
     particle.velocity.y -= 2.0 * normalVelocity * normal.y;
     particle.velocity.z -= 2.0 * normalVelocity * normal.z;
@@ -142,12 +132,9 @@ void ApplyDeviceReflect(ParticleT &particle,
 // transporting. DONE is a timestep terminal: it leaves the active wave but
 // stays on device until host Comb. REMOVE, HostOnly boundaries, and MPI rank
 // hops still leave the GCD during the loop.
-template<typename ParticleT, typename ColdParticleT, typename PointT>
+template<typename ParticleT, typename PointT>
 VOLT_INLINE_FUNCTION
-bool TryKeepPacketOnDevice(ParticleT &particle,
-                           ColdParticleT &cold,
-                           TransportResult &result,
-                           const GreyIMCViews<PointT> &views)
+bool TryKeepPacketOnDevice(ParticleT &particle, TransportResult &result, const GreyIMCViews<PointT> &views)
 {
     if(result.error != TransportError::None)
     {
@@ -168,9 +155,7 @@ bool TryKeepPacketOnDevice(ParticleT &particle,
         particle.cellIndex = nextCell;
         if(views.grid.cellIDs != nullptr)
         {
-            cold.cellID =
-                views.grid.cellIDs[
-                    static_cast<std::size_t>(nextCell)];
+            particle.cellID = views.grid.cellIDs[static_cast<std::size_t>(nextCell)];
         }
         NudgeTowardCellCenter(particle, views, static_cast<std::size_t>(nextCell));
         result.step.change = ParticleStatus::NO_CELL_MOVE;
@@ -192,11 +177,8 @@ bool TryKeepPacketOnDevice(ParticleT &particle,
         {
             continue;
         }
-        const bool reflecting =
-            views.grid.deviceBoundaryBehaviors != nullptr &&
-            views.grid.deviceBoundaryBehaviors[directedFace] ==
-                static_cast<std::uint8_t>(
-                    ::STORM::DeviceBoundaryFaceBehavior::ReflectingRigid);
+        const bool reflecting = views.grid.deviceBoundaryBehaviors != nullptr and
+                                views.grid.deviceBoundaryBehaviors[directedFace] == static_cast<std::uint8_t>(::STORM::DeviceBoundaryFaceBehavior::ReflectingRigid);
         if(reflecting)
         {
             ApplyDeviceReflect(particle, views, directedFace);
@@ -209,22 +191,15 @@ bool TryKeepPacketOnDevice(ParticleT &particle,
 }
 
 template<typename ParticleT>
-VOLT_INLINE_FUNCTION
-bool IsCensusTerminal(const ParticleT &,
-                      const TransportResult &result)
+VOLT_INLINE_FUNCTION bool IsCensusTerminal(const ParticleT &, const TransportResult &result)
 {
-    return result.error == TransportError::None &&
-           result.step.change == ParticleStatus::DONE;
+    return result.error == TransportError::None and result.step.change == ParticleStatus::DONE;
 }
 
 template<typename ParticleT, typename PointT>
-VOLT_INLINE_FUNCTION
-bool IsRankHopTerminal(const ParticleT &particle,
-                       const TransportResult &result,
-                       const GreyIMCViews<PointT> &views)
+VOLT_INLINE_FUNCTION bool IsRankHopTerminal(const ParticleT &particle, const TransportResult &result, const GreyIMCViews<PointT> &views)
 {
-    if(result.error != TransportError::None ||
-       result.step.change != ParticleStatus::CELL_MOVE)
+    if(result.error != TransportError::None or result.step.change != ParticleStatus::CELL_MOVE)
     {
         return false;
     }
@@ -234,9 +209,7 @@ bool IsRankHopTerminal(const ParticleT &particle,
         return false;
     }
     const std::size_t cellIndex = static_cast<std::size_t>(particle.cellIndex);
-    if(cellIndex >= views.grid.cellCount ||
-       views.grid.cellFaceOffsets == nullptr ||
-       views.grid.nextCellIndices == nullptr)
+    if(cellIndex >= views.grid.cellCount or views.grid.cellFaceOffsets == nullptr or views.grid.nextCellIndices == nullptr)
     {
         return true;
     }
@@ -248,18 +221,13 @@ bool IsRankHopTerminal(const ParticleT &particle,
         {
             continue;
         }
-        return views.grid.boundaryCrossings == nullptr ||
-               views.grid.boundaryCrossings[directedFace] == 0;
+        return views.grid.boundaryCrossings == nullptr or views.grid.boundaryCrossings[directedFace] == 0;
     }
     return true;
 }
 
-template<typename ParticleT, typename ColdT, typename PointT>
-VOLT_INLINE_FUNCTION
-ddmc::InterfaceResult ApplyDDMCInterface(ParticleT &particle,
-                                           ColdT &cold,
-                                           TransportResult &result,
-                                           const GreyIMCViews<PointT> &views)
+template<typename ParticleT, typename PointT>
+VOLT_INLINE_FUNCTION ddmc::InterfaceResult ApplyDDMCInterface(ParticleT &particle, TransportResult &result, const GreyIMCViews<PointT> &views)
 {
     ddmc::InterfaceResult interface;
     if(result.error != TransportError::None ||
@@ -268,47 +236,35 @@ ddmc::InterfaceResult ApplyDDMCInterface(ParticleT &particle,
     {
         return interface;
     }
-    const std::size_t sourceCell =
-        static_cast<std::size_t>(particle.cellIndex);
-    interface =
-        ddmc::TryIMCToDDMCInterface(
-            particle, cold, views, sourceCell,
-            result.step.nextCellIndex, result.directedFace);
+    const std::size_t sourceCell = static_cast<std::size_t>(particle.cellIndex);
+    interface = ddmc::TryIMCToDDMCInterface(particle, views, sourceCell, result.step.nextCellIndex, result.directedFace);
     if(interface.taken)
     {
         result.step = interface.step;
         result.ddmcExtraSplits = interface.extraSplitCount;
         return interface;
     }
-    if(sourceCell < views.ddmc.cellCount &&
-       views.ddmc.cellIDs != nullptr &&
-       ddmc::BypassCellID(particle, cold) ==
-           views.ddmc.cellIDs[sourceCell])
+    if(sourceCell < views.ddmc.cellCount and views.ddmc.cellIDs != nullptr and particle.radiationState.bypassCellID == views.ddmc.cellIDs[sourceCell])
     {
-        ddmc::SetBypassCellID(
-            particle, cold,
-            std::numeric_limits<cell_id_t>::max());
+        particle.radiationState.bypassCellID = std::numeric_limits<cell_id_t>::max();
     }
     return interface;
 }
 
-template<typename ParticleT, typename ColdT, typename PointT>
-VOLT_INLINE_FUNCTION
-bool NeedsPostProcessWeightSplitFallback(ParticleT &particle,
-                                         ColdT &cold,
-                                         const GreyIMCViews<PointT> &views)
+template<typename ParticleT, typename PointT>
+VOLT_INLINE_FUNCTION bool NeedsPostProcessWeightSplitFallback(ParticleT &particle, const GreyIMCViews<PointT> &views)
 {
     const PostProcessWindowView &win = views.postProcessWindow;
     if(!(win.scalarWindow > 0.0))
     {
         return false;
     }
-    const std::uint8_t flags = ddmc::RadiationFlags(particle);
+    const std::uint8_t flags = particle.radiationState.flags;
     const bool isResident = (flags & RadiationTransportState<PointT>::DDMCMode) != 0;
     const bool hasPending = (flags & RadiationTransportState<PointT>::PendingFlux) != 0;
     if(win.provenance != 0)
     {
-        std::uint8_t &p0 = ddmc::Provenance0(particle, cold);
+        std::uint8_t &p0 = particle.provenance0;
         if(isResident)
         {
             p0 = static_cast<std::uint8_t>(p0 | provenance::kEverDDMC);
@@ -319,20 +275,17 @@ bool NeedsPostProcessWeightSplitFallback(ParticleT &particle,
         }
     }
     const double smallestWindow = win.groupActive != 0 ? win.minMaxWeight : win.scalarWindow;
-    const bool shadow = win.provenance != 0 && win.shadowValid != 0 &&
-        win.shadowMaxWeight != nullptr && views.groupCount > 0;
-    const double rejectBelow = shadow
-        ? (smallestWindow < win.shadowMinMaxWeight ? smallestWindow : win.shadowMinMaxWeight)
-        : smallestWindow;
+    const bool shadow = win.provenance != 0 && win.shadowValid != 0 and win.shadowMaxWeight != nullptr && views.groupCount > 0;
+    const double rejectBelow = shadow? (smallestWindow < win.shadowMinMaxWeight ? smallestWindow : win.shadowMinMaxWeight) : smallestWindow;
     const double weight = VOLT::Abs(particle.weight);
-    if(!(weight > rejectBelow))
+    if(not (weight > rejectBelow))
     {
         return false;
     }
     const bool overSmallestWindow = weight > smallestWindow;
     if(isResident || hasPending)
     {
-        if(overSmallestWindow && win.skippedResident != nullptr)
+        if(overSmallestWindow and win.skippedResident != nullptr)
         {
             VOLT::AtomicAdd(&(*win.skippedResident), std::size_t(1));
         }
@@ -350,9 +303,7 @@ bool NeedsPostProcessWeightSplitFallback(ParticleT &particle,
         }
     }
     const bool byGroup = (win.groupActive != 0 || win.provenance != 0) && views.groupCount > 0;
-    const std::size_t group = byGroup
-        ? transport::SpectralTableOpacityPolicy{}.FindGroup(views, particle.frequency)
-        : 0;
+    const std::size_t group = byGroup? transport::SpectralTableOpacityPolicy{}.FindGroup(views, particle.frequency) : 0;
     if(shadow)
     {
         for(unsigned c = 0; c < provenance::kCandidates; ++c)
@@ -362,20 +313,18 @@ bool NeedsPostProcessWeightSplitFallback(ParticleT &particle,
             {
                 if(weight > candidate / importance)
                 {
-                    std::uint8_t &p1 = ddmc::Provenance1(particle, cold);
+                    std::uint8_t &p1 = particle.provenance1;
                     p1 = static_cast<std::uint8_t>(p1 | provenance::opportunityBit(c));
                 }
             }
             else if(validCell && weight > candidate)
             {
-                std::uint8_t &p0 = ddmc::Provenance0(particle, cold);
+                std::uint8_t &p0 = particle.provenance0;
                 p0 = static_cast<std::uint8_t>(p0 | provenance::zeroImportanceOverweightBit(c));
             }
         }
     }
-    const double maxWeight = (win.groupActive != 0 && win.groupMaxWeight != nullptr)
-        ? win.groupMaxWeight[group]
-        : win.scalarWindow;
+    const double maxWeight = (win.groupActive != 0 and win.groupMaxWeight != nullptr)? win.groupMaxWeight[group] : win.scalarWindow;
     if(!validCell || !(importance > 0.0))
     {
         if(overSmallestWindow && win.skippedNoImportance != nullptr)
@@ -389,38 +338,34 @@ bool NeedsPostProcessWeightSplitFallback(ParticleT &particle,
         return false;
     }
     const double window = maxWeight / importance;
-    if(!(weight > window) || !VOLT::IsFinite(weight))
+    if(not (weight > window) or not VOLT::IsFinite(weight))
     {
         return false;
     }
     return true;
 }
 
-template<typename ParticleT, typename ColdT, typename PointT>
-VOLT_INLINE_FUNCTION
-TransportResult AdvanceOne(ParticleT &particle, ColdT &cold,
-                           const GreyIMCViews<PointT> &views)
+template<typename ParticleT, typename PointT>
+VOLT_INLINE_FUNCTION TransportResult AdvanceOne(ParticleT &particle, const GreyIMCViews<PointT> &views)
 {
-    const std::uint8_t radiationFlags = ddmc::RadiationFlags(particle);
-    const bool packetInDDMC =
-        (radiationFlags & RadiationTransportState<PointT>::DDMCMode) != 0;
-    if(views.ddmcOnlyTransport && !packetInDDMC)
+    const std::uint8_t radiationFlags = particle.radiationState.flags;
+    const bool packetInDDMC = (radiationFlags & RadiationTransportState<PointT>::DDMCMode) != 0;
+    if(views.ddmcOnlyTransport and not packetInDDMC)
     {
         TransportResult result;
         result.error = TransportError::HostFallback;
         return result;
     }
-    if(NeedsPostProcessWeightSplitFallback(particle, cold, views))
+    if(NeedsPostProcessWeightSplitFallback(particle, views))
     {
         TransportResult result;
         result.error = TransportError::HostFallback;
         result.hostFallbackReason = ddmc::HostFallbackReason::PostProcessWeightSplit;
         return result;
     }
-    if(!packetInDDMC && views.randomWalk.enabled)
+    if(not packetInDDMC and views.randomWalk.enabled)
     {
-        const transport::RandomWalkResult randomWalk =
-            transport::TryAdvanceRandomWalk(particle, cold, views);
+        const transport::RandomWalkResult randomWalk = transport::TryAdvanceRandomWalk(particle, views);
         if(randomWalk.invalid)
         {
             TransportResult result;
@@ -428,10 +373,11 @@ TransportResult AdvanceOne(ParticleT &particle, ColdT &cold,
             return result;
         }
         if(randomWalk.taken)
+        {
             return TransportResult{randomWalk.step, TransportError::None};
+        }
     }
-    const ddmc::AdvanceResult<PointT> ddmcResult =
-        ddmc::AdvanceDDMC(particle, cold, views);
+    const ddmc::AdvanceResult<PointT> ddmcResult = ddmc::AdvanceDDMC(particle, views);
     if(ddmcResult.error == ddmc::AdvanceError::HostFallback)
     {
         TransportResult result;
@@ -458,8 +404,8 @@ TransportResult AdvanceOne(ParticleT &particle, ColdT &cold,
         result.error = TransportError::HostFallback;
         return result;
     }
-    TransportResult result = transport::AdvanceIMC(particle, cold, views);
-    ApplyDDMCInterface(particle, cold, result, views);
+    TransportResult result = transport::AdvanceIMC(particle, views);
+    ApplyDDMCInterface(particle, result, views);
     return result;
 }
 

@@ -7,9 +7,43 @@
 #include <random>
 #include <vector>
 
+#include "VOLT/Macros.hpp"
+
 #include "../elementary/PointOps.hpp"
-#include "../radiation/source/SourceCore.hpp"
 #include "CounterRNG.hpp"
+
+namespace STORM
+{
+//! \brief A point uniform in the tetrahedron (center, a, b, c), from three uniform numbers s, t, u
+template<typename PointT>
+VOLT_INLINE_FUNCTION PointT SampleTetrahedronPosition(const PointT &center, const PointT &a, const PointT &b, const PointT &c,
+                                                      double s, double t, double u)
+{
+    // Sorted, s <= t <= u
+    double swapped = s;
+    if(s > t)
+    {
+        s = t;
+        t = swapped;
+    }
+    if(t > u)
+    {
+        swapped = t;
+        t = u;
+        u = swapped;
+    }
+    if(s > t)
+    {
+        swapped = s;
+        s = t;
+        t = swapped;
+    }
+    const double oneMinusU = 1.0 - u;
+    return PointT(s * a.x + (t - s) * b.x + (u - t) * c.x + oneMinusU * center.x,
+                  s * a.y + (t - s) * b.y + (u - t) * c.y + oneMinusU * center.y,
+                  s * a.z + (t - s) * b.z + (u - t) * c.z + oneMinusU * center.z);
+}
+} // namespace STORM
 
 /// Volume-weighted tetrahedral decomposition of one cell, reusable across every
 /// particle emitted from that cell. Depends only on the grid geometry.
@@ -95,7 +129,7 @@ struct RandomInCellPositionSampler
         const double t = dist(rng);
         const double u = dist(rng);
         const auto &tv = decomp.tris[idx];
-        return STORM::source::SampleTetrahedronPosition(
+        return STORM::SampleTetrahedronPosition(
             center, verts[tv[0]], verts[tv[1]], verts[tv[2]], s, t, u);
     }
 
@@ -127,7 +161,7 @@ struct RandomInCellPositionSampler
         const double t = STORM::CounterRNG::unitOpen(rngKey, rngCounter++);
         const double u = STORM::CounterRNG::unitOpen(rngKey, rngCounter++);
         const auto &tv = decomp.tris[idx];
-        return STORM::source::SampleTetrahedronPosition(
+        return STORM::SampleTetrahedronPosition(
             center, verts[tv[0]], verts[tv[1]], verts[tv[2]], s, t, u);
     }
 

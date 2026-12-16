@@ -4,6 +4,8 @@
 
 #include "VOLT/VOLT.hpp"
 
+#include STORM_POINT_HEADER
+
 #include "../utils/CounterRNG.hpp"
 
 namespace STORM
@@ -11,7 +13,8 @@ namespace STORM
 namespace wave
 {
 
-void EmitWaveSources(WaveSourceContext &context)
+template<typename PointT>
+void EmitWaveSources(WaveSourceContext<PointT> &context)
 {
     if(context.transport == nullptr)
         throw std::logic_error("Wave source context has no transport");
@@ -27,7 +30,7 @@ void EmitWaveSources(WaveSourceContext &context)
     if(plan.totalPhotons == 0)
         return;
 
-    WaveTransport &transport = *context.transport;
+    WaveTransport<PointT> &transport = *context.transport;
     const std::size_t offset = transport.AllocateActiveSlots(plan.totalPhotons);
     const VOLT::vector<std::size_t> entryOffsets(plan.entryOffsets.begin(), plan.entryOffsets.begin() + entryCount + 1);
     const VOLT::vector<std::size_t> entryCell(plan.entryCell.begin(), plan.entryCell.begin() + entryCount);
@@ -38,9 +41,8 @@ void EmitWaveSources(WaveSourceContext &context)
                                               plan.fixedFrequency.begin() + (plan.fixedFrequencies ? entryCount : 0));
     const bool fixedFrequencies = plan.fixedFrequencies;
 
-    const GreyIMCViews<WaveVec3> views =
-        context.waveData->Views(context.speedOfLight, false, context.applyLabFrame != 0, false, false);
-    source::SampleViews<WaveVec3> sampleViews;
+    const GreyIMCViews<PointT> views = context.waveData->Views(context.speedOfLight, false, context.applyLabFrame != 0, false, false);
+    source::SampleViews<PointT> sampleViews;
     sampleViews.tetOffsets = views.ddmc.cellTetOffsets;
     sampleViews.tetCumVolumes = views.ddmc.cellTetCumVolumes;
     sampleViews.tetTris = views.ddmc.cellTetTris;
@@ -67,10 +69,9 @@ void EmitWaveSources(WaveSourceContext &context)
     const VOLT::Span<const double> energies = stage.Read(energyPerPhoton);
     const VOLT::Span<const std::uint64_t> rngKeys = stage.Read(entryRngKey);
     const VOLT::Span<const double> frequencies = stage.Read(fixedFrequency);
-    const VOLT::Span<WaveParticle> packets = stage.Write(transport.ActivePackets());
-    const VOLT::Span<WaveParticleCold> coldPackets = stage.Write(transport.ActiveColdPackets());
+    const VOLT::Span<Particle<PointT>> packets = stage.Write(transport.ActivePackets());
     const particle_id_t firstId = context.firstParticleId;
-    const rank_t rank = static_cast<rank_t>(context.rank);
+    [[maybe_unused]] const rank_t rank = static_cast<rank_t>(context.rank);
     // Each entry's four-momentum (energy, px, py, pz), which the material is debited
     VOLT::vector<double> fourMomentum(4 * entryCount);
     const VOLT::Span<double> sums = stage.Write(fourMomentum);
@@ -78,32 +79,17 @@ void EmitWaveSources(WaveSourceContext &context)
     stage.For(plan.totalPhotons, VOLT_LAMBDA(std::size_t slot) {
         const std::size_t entry = source::EntryFromPhotonSlot(offsets.data(), entryCount, slot);
         const std::uint64_t rngKey = source::PhotonRngKey(rngKeys[entry], slot - offsets[entry]);
-        WaveVec3 location{};
-        WaveVec3 velocity{};
-        source::EmittedScalars scalars;
+        Particle<PointT> particle;
         source::EmitSourcePacket(sampleViews, cells[entry], rngKey, energies[entry],
-                                 fixedFrequencies ? &frequencies[entry] : nullptr, location, velocity, scalars);
-        WaveParticle particle;
-        particle.location = location;
-        particle.velocity = velocity;
-        particle.cellIndex = scalars.cellIndex;
-        particle.timeLeft = scalars.timeLeft;
-        particle.weight = scalars.weight;
-        particle.initialWeight = scalars.initialWeight;
-        particle.frequency = scalars.frequency;
-        particle.rngKey = scalars.rngKey;
-        particle.rngCounter = scalars.rngCounter;
-        particle.steps = 0;
-        particle.radiationFlags = 0;
-        WaveParticleCold cold;
-        cold.id = firstId + static_cast<particle_id_t>(slot);
-        cold.rank = rank;
-        cold.cellID = scalars.cellID;
-        cold.sourceCellID = scalars.cellID;
+                                 fixedFrequencies ? &frequencies[entry] : nullptr, particle);
+        particle.id = firstId + static_cast<particle_id_t>(slot);
+        particle.sourceCellID = particle.cellID;
+#ifdef STORM_WITH_MPI
+        particle.rank = rank;
+#endif
         packets[offset + slot] = particle;
-        coldPackets[offset + slot] = cold;
         double energy = 0.0;
-        WaveVec3 momentum{};
+        PointT momentum{};
         source::AddPacketFourMomentum(particle.weight, particle.velocity, invClight2, energy, momentum);
         VOLT::AtomicAdd(&sums[4 * entry], energy);
         VOLT::AtomicAdd(&sums[4 * entry + 1], momentum.x);
@@ -113,6 +99,67 @@ void EmitWaveSources(WaveSourceContext &context)
     const VOLT::vector<double> &hostSums = fourMomentum;
     context.emittedFourMomentum.assign(hostSums.begin(), hostSums.end());
 }
+
+template<typename PointT>
+std::size_t EmitSurfaceSource(WaveTransport<PointT> &transport, const SurfaceSource<PointT> &source,
+                              const SurfaceEmission &emission)
+{
+    using Face = typename SurfaceSource<PointT>::Face;
+    const std::size_t faceCount = source.faces.size();
+    std::vector<std::size_t> faceOffsets(faceCount + 1, 0);
+    for(std::size_t face = 0; face < faceCount; ++face)
+        faceOffsets[face + 1] = faceOffsets[face] + source.faces[face].photons;
+    const std::size_t total = faceOffsets[faceCount];
+    if(total == 0)
+        return 0;
+
+    const std::size_t offset = transport.AllocateActiveSlots(total);
+    const VOLT::vector<Face> faceTable(source.faces.begin(), source.faces.end());
+    const VOLT::vector<std::size_t> offsetTable(faceOffsets.begin(), faceOffsets.end());
+    const VOLT::vector<PointT> vertexTable(source.vertices.begin(), source.vertices.end());
+    const VOLT::vector<double> cdfTable(source.spectrumCdf.begin(), source.spectrumCdf.end());
+    const VOLT::vector<double> frequencyTable(source.spectrumFrequency.begin(), source.spectrumFrequency.end());
+    const std::size_t spectrumSize = source.spectrumCdf.size();
+    const double frequency = source.frequency;
+    const SurfaceEmission start = emission;
+
+    VOLT::Stage stage("storm.transport");
+    const VOLT::Span<const Face> faces = stage.Read(faceTable);
+    const VOLT::Span<const std::size_t> offsets = stage.Read(offsetTable);
+    const VOLT::Span<const PointT> vertices = stage.Read(vertexTable);
+    const VOLT::Span<const double> cdf = stage.Read(cdfTable);
+    const VOLT::Span<const double> frequencies = stage.Read(frequencyTable);
+    const VOLT::Span<Particle<PointT>> packets = stage.Write(transport.ActivePackets());
+    stage.For(total, VOLT_LAMBDA(std::size_t slot) {
+        const Face &face = faces[source::EntryFromPhotonSlot(offsets.data(), faceCount, slot)];
+        const std::uint64_t key = CounterRNG::makeKey(start.seed, start.creationRank, start.firstStream + slot);
+        std::uint64_t counter = 0;
+        Particle<PointT> particle;
+        PointT direction{};
+        double birth = 0.0;
+        SampleSurfacePacket(face, vertices.data(), cdf.data(), frequencies.data(), spectrumSize, frequency, key, counter,
+                            particle.location, direction, particle.frequency, birth);
+        particle.velocity = PointT(direction.x * start.speed, direction.y * start.speed, direction.z * start.speed);
+        particle.id = start.firstParticleId + static_cast<particle_id_t>(slot);
+#ifdef STORM_WITH_MPI
+        particle.rank = static_cast<rank_t>(start.rank);
+#endif
+        particle.cellIndex = static_cast<cell_index_t>(face.cell);
+        particle.timeLeft = start.timeSpan * birth;
+        particle.weight = face.weight;
+        particle.initialWeight = VOLT::Abs(face.weight);
+        // The packet's transport continues the stream its sampling used
+        particle.rngKey = key;
+        particle.rngCounter = counter;
+        packets[offset + slot] = particle;
+    });
+    return total;
+}
+
+// The build's point type (see storm_add_wave_library)
+template void EmitWaveSources(WaveSourceContext<STORM_POINT_TYPE> &);
+template std::size_t EmitSurfaceSource(WaveTransport<STORM_POINT_TYPE> &, const SurfaceSource<STORM_POINT_TYPE> &,
+                                       const SurfaceEmission &);
 
 } // namespace wave
 } // namespace STORM

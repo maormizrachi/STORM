@@ -25,7 +25,7 @@ public:
         return true;
     }
 
-    void activateWave(wave::WavePopulationContext &context) const override
+    void activateWave(wave::WavePopulationContext<T> &context) const override
     {
         (void)context;
     }

@@ -19,16 +19,13 @@ public:
     }
 
     void Progress() override
-    {
-    }
+    {}
 
     void Flush(bool) override
-    {
-    }
+    {}
 
     void FlushAll() override
-    {
-    }
+    {}
 
     bool Pending() const override
     {
@@ -58,14 +55,6 @@ public:
     const std::vector<rank_t> &Neighbors() const override
     {
         return this->neighbors;
-    }
-
-    void VisitLocal(const std::function<void(MCParticle &)> &visit) override
-    {
-        for(MCParticle &particle : this->particles)
-        {
-            visit(particle);
-        }
     }
 
     size_t MemoryBytes() const override

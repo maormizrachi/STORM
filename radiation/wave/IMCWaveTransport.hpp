@@ -1,6 +1,7 @@
 #ifndef STORM_RADIATION_IMC_WAVE_TRANSPORT_HPP
 #define STORM_RADIATION_IMC_WAVE_TRANSPORT_HPP
 
+#include <type_traits>
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -115,7 +116,7 @@ public:
         }
         if(!waveData_)
         {
-            waveData_ = std::make_unique<wave::GreyIMCData>();
+            waveData_ = std::make_unique<wave::GreyIMCData<PointT>>();
         }
         const VOLT::Region uploadRegion("storm/upload");
 
@@ -142,7 +143,8 @@ public:
                 gridData.facePlaneOffsets,
                 gridData.nextCellIndices,
                 gridData.boundaryCrossings,
-                gridData.deviceBoundaryBehaviors);
+                gridData.deviceBoundaryBehaviors,
+                gridData.deviceEscapeBins);
             waveData_->UploadSourceTets(
                 gridData.tetOffsets,
                 gridData.tetCumVolumes,
@@ -268,82 +270,53 @@ public:
         return true;
     }
 
-    void addDDMCDiagnostics()
+    //! \brief Adds what the step's wave transport tallied (energy, momentum, counters) to the radiation's own
+    void addTallies()
     {
-        if(waveTransportEnabled_ && waveData_)
+        if(!waveTransportEnabled_)
         {
-            waveData_->AddDDMCDiagnostics(
-                owner_.ddmcInterfaceIncidentCount_,
-                owner_.ddmcInterfaceAdmittedCount_,
-                owner_.ddmcInterfaceReflectedCount_,
-                owner_.ddmcInterfaceGuAppliedCount_,
-                owner_.ddmcInterfaceGuFallbackCount_,
-                owner_.ddmcInterfaceBypassCount_,
-                owner_.ddmcInterfaceSplitPacketCount_,
-                owner_.ddmcFallbackCount_,
-                owner_.ddmcExternalSourceThermalizationCount_,
-                owner_.ddmcExternalSourceStayDDMCCount_,
-                owner_.ddmcExternalSourceToIMCCount_,
-                owner_.ddmcExternalSourceThermalizedEnergy_,
-                owner_.ddmcExternalSourceToIMCEnergy_);
-            waveData_->AddDDMCExtraDiagnostics(
-                owner_.ddmcAdvectiveLeakCount_,
-                owner_.ddmcUpscatterCount_,
-                owner_.ddmcCompressionCutoffCount_,
-                owner_.ddmcCompressionLimitedStepCount_,
-                owner_.ddmcCompressionMovingStepCount_,
-                owner_.ddmcCompressionCutoffEnergy_,
-                owner_.ddmcCompressionWorkGain_,
-                owner_.ddmcCompressionWorkLoss_);
-            if(owner_.parameters_.postProcess.enabled && owner_.observer_)
-            {
-                double absorbed = 0.0;
-                double timedOut = 0.0;
-                double cutoff = 0.0;
-                double compressionWork = 0.0;
-                waveData_->AddObserverDDMCEnergies(
-                    absorbed, timedOut, cutoff, compressionWork);
-                if(absorbed != 0.0)
-                    owner_.observer_->addAbsorbedEnergy(absorbed);
-                if(timedOut != 0.0)
-                    owner_.observer_->addTimedOutEnergy(timedOut);
-                if(cutoff != 0.0)
-                    owner_.observer_->addCutoffEnergy(cutoff);
-                if(compressionWork != 0.0)
-                    owner_.observer_->addCompressionWork(compressionWork);
-            }
-            if(owner_.postProcessSplitMaxWeight_ > 0.0)
-            {
-                waveData_->AddPostProcessSplitSkipped(
-                    owner_.postProcessSplitCounters_.skippedResident,
-                    owner_.postProcessSplitCounters_.skippedNoImportance,
-                    owner_.postProcessGroupSplitCounters_.skippedNoImportance.data(),
-                    NumGroups);
-            }
+            return;
         }
-    }
-
-    void addTallies(std::vector<double> &material,
-                    std::vector<double> &radiation,
-                    std::vector<double> &groupRadiation,
-                    std::vector<PointT> &momentum,
-                    std::vector<PointT> &ddmcFluxRhs,
-                    std::size_t &randomWalkSteps,
-                    std::size_t &ddmcSteps,
-                    std::size_t &ddmcLeaks,
-                    std::size_t &ddmcResidentLeaks,
-                    std::size_t &ddmcTransportLeaks,
-                    std::size_t &ddmcRemoteResidentLeaks,
-                    std::size_t &ddmcCensus)
-    {
-        if(waveTransportEnabled_)
+        waveData_->AddTallies(owner_.pendingMaterialEnergy_, owner_.pendingRadiationEnergy_,
+                              owner_.pendingGroupRadiationEnergy_, owner_.pendingMomentum_, owner_.ddmcFluxRhsIntegrated_,
+                              owner_.rwStepCount_);
+        waveData_->AddDDMCCounters(owner_.ddmcDiagnostics_);
+        if(owner_.parameters_.postProcess.enabled && owner_.observer_)
         {
-            waveData_->AddTallies(
-                material, radiation, groupRadiation, momentum,
-                ddmcFluxRhs,
-                randomWalkSteps, ddmcSteps, ddmcLeaks,
-                ddmcResidentLeaks, ddmcTransportLeaks,
-                ddmcRemoteResidentLeaks, ddmcCensus);
+            double absorbed = 0.0;
+            double timedOut = 0.0;
+            double cutoff = 0.0;
+            double compressionWork = 0.0;
+            waveData_->AddObserverDDMCEnergies(
+                absorbed, timedOut, cutoff, compressionWork);
+            if(absorbed != 0.0)
+                owner_.observer_->addAbsorbedEnergy(absorbed);
+            if(timedOut != 0.0)
+                owner_.observer_->addTimedOutEnergy(timedOut);
+            if(cutoff != 0.0)
+                owner_.observer_->addCutoffEnergy(cutoff);
+            if(compressionWork != 0.0)
+                owner_.observer_->addCompressionWork(compressionWork);
+        }
+        if(owner_.postProcessSplitMaxWeight_ > 0.0)
+        {
+            waveData_->AddPostProcessSplitSkipped(
+                owner_.postProcessSplitCounters_.skippedResident,
+                owner_.postProcessSplitCounters_.skippedNoImportance,
+                owner_.postProcessGroupSplitCounters_.skippedNoImportance.data(),
+                NumGroups);
+        }
+        // What left through Absorbing faces: the box escape energy, and the boundary's own bookkeeping
+        const std::vector<double> escapes = waveData_->EscapeTallies();
+        double escaped = 0.0;
+        for(const double weight : escapes)
+            escaped += weight;
+        if(escaped != 0.0)
+        {
+            if(owner_.observer_)
+                owner_.observer_->addBoxEscapeEnergy(escaped);
+            if(owner_.componentBoundary())
+                owner_.componentBoundary()->addDeviceEscapes(escapes);
         }
     }
 
@@ -352,7 +325,7 @@ public:
         return waveTransportEnabled_;
     }
 
-    wave::GreyIMCData *WaveData()
+    wave::GreyIMCData<PointT> *WaveData()
     {
         return waveData_.get();
     }
@@ -368,7 +341,7 @@ public:
                 this->WaveDDMCEligible());
     }
 
-    wave::GreyIMCViews<wave::WaveVec3> GetWaveTransportViews() const
+    wave::GreyIMCViews<PointT> GetWaveTransportViews() const
     {
         bool comovingTransport = false;
         bool depositMomentum = false;
@@ -390,7 +363,7 @@ public:
             !owner_.parameters_.noHydroFeedback && !owner_.parameters_.postProcess.enabled;
         const bool recordObserverEnergies =
             owner_.parameters_.postProcess.enabled && owner_.observer_ != nullptr;
-        wave::GreyIMCViews<wave::WaveVec3> result = waveData_->Views(
+        wave::GreyIMCViews<PointT> result = waveData_->Views(
             owner_.lightSpeed(), depositMaterialEnergy, comovingTransport,
             depositMomentum, owner_.parameters_.staticScatterers,
             owner_.parameters_.postProcess.enabled, recordObserverEnergies);
@@ -478,26 +451,26 @@ private:
         result.ddmc.cellTetTris = gridData.tetTris.data();
         result.ddmc.cellVertices = gridData.vertices.data();
         result.ddmc.fluxRhs = owner_.ddmcFluxRhsIntegrated_.empty() ? nullptr : owner_.ddmcFluxRhsIntegrated_.data();
-        result.ddmc.interfaceIncidentCount = &owner_.ddmcInterfaceIncidentCount_;
-        result.ddmc.interfaceAdmittedCount = &owner_.ddmcInterfaceAdmittedCount_;
-        result.ddmc.interfaceReflectedCount = &owner_.ddmcInterfaceReflectedCount_;
-        result.ddmc.interfaceGuAppliedCount = &owner_.ddmcInterfaceGuAppliedCount_;
-        result.ddmc.interfaceGuFallbackCount = &owner_.ddmcInterfaceGuFallbackCount_;
-        result.ddmc.interfaceBypassCount = &owner_.ddmcInterfaceBypassCount_;
-        result.ddmc.interfaceSplitPacketCount = &owner_.ddmcInterfaceSplitPacketCount_;
-        result.ddmc.hostFallbackCount = &owner_.ddmcFallbackCount_;
-        result.ddmc.externalSourceThermalizationCount = &owner_.ddmcExternalSourceThermalizationCount_;
-        result.ddmc.externalSourceStayDDMCCount = &owner_.ddmcExternalSourceStayDDMCCount_;
-        result.ddmc.externalSourceToIMCCount = &owner_.ddmcExternalSourceToIMCCount_;
-        result.ddmc.externalSourceThermalizedEnergy = &owner_.ddmcExternalSourceThermalizedEnergy_;
-        result.ddmc.externalSourceToIMCEnergy = &owner_.ddmcExternalSourceToIMCEnergy_;
-        result.ddmc.advectiveLeakCount = &owner_.ddmcAdvectiveLeakCount_;
-        result.ddmc.compressionCutoffCount = &owner_.ddmcCompressionCutoffCount_;
-        result.ddmc.compressionLimitedStepCount = &owner_.ddmcCompressionLimitedStepCount_;
-        result.ddmc.compressionMovingStepCount = &owner_.ddmcCompressionMovingStepCount_;
-        result.ddmc.compressionCutoffEnergy = &owner_.ddmcCompressionCutoffEnergy_;
-        result.ddmc.compressionWorkGain = &owner_.ddmcCompressionWorkGain_;
-        result.ddmc.compressionWorkLoss = &owner_.ddmcCompressionWorkLoss_;
+        result.ddmc.interfaceIncidentCount = &owner_.ddmcDiagnostics_.interfaceIncidentCount;
+        result.ddmc.interfaceAdmittedCount = &owner_.ddmcDiagnostics_.interfaceAdmittedCount;
+        result.ddmc.interfaceReflectedCount = &owner_.ddmcDiagnostics_.interfaceReflectedCount;
+        result.ddmc.interfaceGuAppliedCount = &owner_.ddmcDiagnostics_.interfaceGuAppliedCount;
+        result.ddmc.interfaceGuFallbackCount = &owner_.ddmcDiagnostics_.interfaceGuFallbackCount;
+        result.ddmc.interfaceBypassCount = &owner_.ddmcDiagnostics_.interfaceBypassCount;
+        result.ddmc.interfaceSplitPacketCount = &owner_.ddmcDiagnostics_.interfaceSplitPacketCount;
+        result.ddmc.hostFallbackCount = &owner_.ddmcDiagnostics_.fallbackCount;
+        result.ddmc.externalSourceThermalizationCount = &owner_.ddmcDiagnostics_.externalSourceThermalizationCount;
+        result.ddmc.externalSourceStayDDMCCount = &owner_.ddmcDiagnostics_.externalSourceStayDDMCCount;
+        result.ddmc.externalSourceToIMCCount = &owner_.ddmcDiagnostics_.externalSourceToIMCCount;
+        result.ddmc.externalSourceThermalizedEnergy = &owner_.ddmcDiagnostics_.externalSourceThermalizedEnergy;
+        result.ddmc.externalSourceToIMCEnergy = &owner_.ddmcDiagnostics_.externalSourceToIMCEnergy;
+        result.ddmc.advectiveLeakCount = &owner_.ddmcDiagnostics_.advectiveLeakCount;
+        result.ddmc.compressionCutoffCount = &owner_.ddmcDiagnostics_.compressionCutoffCount;
+        result.ddmc.compressionLimitedStepCount = &owner_.ddmcDiagnostics_.compressionLimitedStepCount;
+        result.ddmc.compressionMovingStepCount = &owner_.ddmcDiagnostics_.compressionMovingStepCount;
+        result.ddmc.compressionCutoffEnergy = &owner_.ddmcDiagnostics_.compressionCutoffEnergy;
+        result.ddmc.compressionWorkGain = &owner_.ddmcDiagnostics_.compressionWorkGain;
+        result.ddmc.compressionWorkLoss = &owner_.ddmcDiagnostics_.compressionWorkLoss;
         result.energyBoundaries = owner_.energyBoundaries_.data();
         result.spectralAbsorptionScale = owner_.spectralAbsorptionScale_.data();
         result.thermalEmissionCdf = owner_.thermalEmissionCdf_.data();
@@ -672,7 +645,7 @@ private:
     bool ddmcThermalSamplingEligible_ = true;
     bool slabTransport_ = false;
     double slabBounds_[4] = {};
-    std::unique_ptr<wave::GreyIMCData> waveData_;
+    std::unique_ptr<wave::GreyIMCData<PointT>> waveData_;
     bool waveTransportEnabled_ = false;
     std::size_t waveGridBuildGeneration_ = std::numeric_limits<std::size_t>::max();
 };

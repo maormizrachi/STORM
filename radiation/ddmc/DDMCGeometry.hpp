@@ -48,17 +48,6 @@ inline double TwoSidedConductance(double area, double sourceDistance, double sou
     return (std::isfinite(conductance) and conductance > 0.0)? conductance : 0.0;
 }
 
-inline double LeakageRate(double area, double volume, double sourceDistance, double sourceDiffusion, double targetDistance, double targetDiffusion)
-{
-    double const conductance = TwoSidedConductance(area, sourceDistance, sourceDiffusion, targetDistance, targetDiffusion);
-    if(not (volume > 0.0))
-    {
-        return 0.0;
-    }
-    double const rate = conductance / volume;
-    return std::isfinite(rate) && rate > 0.0 ? rate : 0.0;
-}
-
 inline double ReciprocityResidual(double sourceVolume, double sourceRate, double targetVolume, double targetRate)
 {
     double const lhs = sourceVolume * sourceRate;

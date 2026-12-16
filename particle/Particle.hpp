@@ -4,6 +4,8 @@
 #include <sstream>
 #include <vector>
 #include <limits>
+#include <type_traits>
+#include "VOLT/Macros.hpp"
 #ifdef STORM_WITH_MPI
     #include <mpi.h>
     #include <functional>
@@ -41,11 +43,13 @@ struct ParticleHistory
 };
 #endif // STORM_WITH_TRACING_HISTORY
 
-/*! \brief A Monte Carlo packet: one flat struct. It is trivially copyable, so ranks exchange it, and STORM copies it,
-    as raw bytes; on GPUs the wave transport keeps the same state split in two (wave/WaveParticle.hpp). */
+/*! \brief A Monte Carlo packet: one flat struct. It is trivially copyable, so ranks exchange it, and STORM copies it
+    (between host and GPU memory too), as raw bytes. */
 template<typename T>
 struct Particle
 {
+    static_assert(std::is_trivially_copyable_v<T>, "a particle's point type must be a plain struct (trivially copyable)");
+
     // ---- Identity and physics ----
     particle_id_t id = std::numeric_limits<particle_id_t>::max();
     cell_id_t cellID = std::numeric_limits<cell_id_t>::max();
@@ -159,6 +163,7 @@ struct Particle
         }
     #endif // STORM_WITH_TRACING_HISTORY
 
+    VOLT_INLINE_FUNCTION
     explicit Particle(particle_id_t id_ = std::numeric_limits<particle_id_t>::max(), const T &location_ = T(std::numeric_limits<double>::max()), const T &velocity_ = T(std::numeric_limits<double>::max()), dt_t timeLeft_ = dt_t(std::numeric_limits<double>::max())):
         id(id_), location(location_), velocity(velocity_), timeLeft(timeLeft_)
     {}

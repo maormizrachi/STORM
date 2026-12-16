@@ -457,12 +457,6 @@ struct HostSnapshot
 };
 
 template<typename PointT>
-struct ColdState
-{
-    PointT pendingFlux{};
-};
-
-template<typename PointT>
 struct AdvanceResult
 {
     StepResult step;
@@ -481,25 +475,6 @@ struct AdvanceResult
     std::uint8_t entered = 0;
     std::uint8_t remotePendingFlux = 0;
 };
-
-template<typename ParticleT, typename = void>
-struct HasFlatRadiationFlags : std::false_type
-{};
-
-template<typename ParticleT>
-struct HasFlatRadiationFlags<ParticleT, std::void_t<decltype(std::declval<ParticleT &>().radiationFlags)>>
-    : std::true_type
-{};
-
-template<typename ParticleT>
-VOLT_INLINE_FUNCTION
-std::uint8_t &RadiationFlags(ParticleT &particle)
-{
-    if constexpr(HasFlatRadiationFlags<ParticleT>::value)
-        return particle.radiationFlags;
-    else
-        return particle.radiationState.flags;
-}
 
 // Matches the default RadiationOpacityModel::getRandomVelocity path.  Custom
 // opacity models that override direction sampling must provide a host-built
@@ -621,127 +596,36 @@ void LorentzToLab(ParticleT &particle,
     LorentzBoost(particle, negV, views.speedOfLight);
 }
 
-template<typename ParticleT, typename ColdT>
+template<typename ParticleT, typename ViewsT>
 VOLT_INLINE_FUNCTION
-cell_id_t BypassCellID(const ParticleT &particle, const ColdT &cold)
-{
-    if constexpr(HasFlatRadiationFlags<ParticleT>::value)
-    {
-        return cold.bypassCellID;
-    }
-    else
-    {
-        (void) cold;
-        return particle.radiationState.bypassCellID;
-    }
-}
-
-template<typename ParticleT, typename ColdT>
-VOLT_INLINE_FUNCTION
-void SetBypassCellID(ParticleT &particle,
-                     ColdT &cold,
-                     const cell_id_t cellID)
-{
-    if constexpr(HasFlatRadiationFlags<ParticleT>::value)
-    {
-        cold.bypassCellID = cellID;
-    }
-    else
-    {
-        particle.radiationState.bypassCellID = cellID;
-    }
-}
-
-template<typename ParticleT, typename ColdT>
-VOLT_INLINE_FUNCTION
-double &CompressionClock(ParticleT &particle, ColdT &cold)
-{
-    if constexpr(HasFlatRadiationFlags<ParticleT>::value)
-    {
-        return cold.compressionClock;
-    }
-    else
-    {
-        (void) cold;
-        return particle.compressionClock;
-    }
-}
-
-template<typename ParticleT, typename ColdT>
-VOLT_INLINE_FUNCTION
-double ReadCompressionClock(const ParticleT &particle, const ColdT &cold)
-{
-    if constexpr(HasFlatRadiationFlags<ParticleT>::value)
-    {
-        return cold.compressionClock;
-    }
-    else
-    {
-        (void) cold;
-        return particle.compressionClock;
-    }
-}
-
-template<typename ParticleT, typename ColdT>
-VOLT_INLINE_FUNCTION
-std::uint8_t &Provenance0(ParticleT &particle, ColdT &cold)
-{
-    if constexpr(HasFlatRadiationFlags<ParticleT>::value)
-    {
-        return cold.provenance0;
-    }
-    else
-    {
-        (void) cold;
-        return particle.provenance0;
-    }
-}
-
-template<typename ParticleT, typename ColdT>
-VOLT_INLINE_FUNCTION
-std::uint8_t &Provenance1(ParticleT &particle, ColdT &cold)
-{
-    if constexpr(HasFlatRadiationFlags<ParticleT>::value)
-    {
-        return cold.provenance1;
-    }
-    else
-    {
-        (void) cold;
-        return particle.provenance1;
-    }
-}
-
-template<typename ParticleT, typename ColdT, typename ViewsT>
-VOLT_INLINE_FUNCTION
-void NotePostProcessStochastic(ParticleT &particle, ColdT &cold, const ViewsT &views)
+void NotePostProcessStochastic(ParticleT &particle, const ViewsT &views)
 {
     if(views.postProcessProvenance != 0)
     {
-        provenance::markStochastic(Provenance1(particle, cold));
+        provenance::markStochastic(particle.provenance1);
     }
 }
 
-template<typename ParticleT, typename ColdT, typename ViewsT>
+template<typename ParticleT, typename ViewsT>
 VOLT_INLINE_FUNCTION
-void NotePostProcessDDMCRedistribution(ParticleT &particle, ColdT &cold, const ViewsT &views)
+void NotePostProcessDDMCRedistribution(ParticleT &particle, const ViewsT &views)
 {
     if(views.postProcessProvenance != 0)
     {
-        std::uint8_t &p1 = Provenance1(particle, cold);
+        std::uint8_t &p1 = particle.provenance1;
         p1 = static_cast<std::uint8_t>(p1 | provenance::kChannelDDMC);
     }
 }
 
-template<typename ParticleT, typename ColdT, typename ViewsT>
+template<typename ParticleT, typename ViewsT>
 VOLT_INLINE_FUNCTION
-void NotePostProcessRepresentation(ParticleT &particle, ColdT &cold, const ViewsT &views)
+void NotePostProcessRepresentation(ParticleT &particle, const ViewsT &views)
 {
     if(views.postProcessProvenance != 0)
     {
         using PointT = typename ViewsT::point_type;
-        const std::uint8_t flags = RadiationFlags(particle);
-        std::uint8_t &p0 = Provenance0(particle, cold);
+        const std::uint8_t flags = particle.radiationState.flags;
+        std::uint8_t &p0 = particle.provenance0;
         if((flags & RadiationTransportState<PointT>::DDMCMode) != 0)
         {
             p0 = static_cast<std::uint8_t>(p0 | provenance::kEverDDMC);
@@ -753,16 +637,16 @@ void NotePostProcessRepresentation(ParticleT &particle, ColdT &cold, const Views
     }
 }
 
-template<typename ParticleT, typename ColdT, typename ViewsT>
+template<typename ParticleT, typename ViewsT>
 VOLT_INLINE_FUNCTION
-double CompressionAllowance(const ParticleT &particle, const ColdT &cold, const ViewsT &views, const double rate)
+double CompressionAllowance(const ParticleT &particle, const ViewsT &views, const double rate)
 {
     const double maxClock = views.ddmc.compressionMaxDynamicalTimes;
     if(views.postProcessEnabled == 0 || !VOLT::IsFinite(maxClock))
     {
         return DBL_MAX;
     }
-    const double remaining = maxClock - ReadCompressionClock(particle, cold);
+    const double remaining = maxClock - particle.compressionClock;
     if(!(remaining > 0.0))
     {
         return 0.0;
@@ -770,15 +654,15 @@ double CompressionAllowance(const ParticleT &particle, const ColdT &cold, const 
     return (rate > 0.0) ? remaining / rate : DBL_MAX;
 }
 
-template<typename ParticleT, typename ColdT, typename ViewsT>
+template<typename ParticleT, typename ViewsT>
 VOLT_INLINE_FUNCTION
-void AdvanceCompressionClock(ParticleT &particle, ColdT &cold, const ViewsT &views, const double rate, const double dt)
+void AdvanceCompressionClock(ParticleT &particle, const ViewsT &views, const double rate, const double dt)
 {
     if(views.postProcessEnabled == 0 || !(rate > 0.0) || !(dt > 0.0))
     {
         return;
     }
-    double &clock = CompressionClock(particle, cold);
+    double &clock = particle.compressionClock;
     const double next = clock + rate * dt;
     clock = next < 1.0e300 ? next : 1.0e300;
 }
@@ -800,11 +684,10 @@ struct InterfaceResult
     std::uint8_t taken = 0;
 };
 
-template<typename ParticleT, typename ColdT, typename ViewsT>
+template<typename ParticleT, typename ViewsT>
 VOLT_INLINE_FUNCTION
 InterfaceResult TryIMCToDDMCInterface(
     ParticleT &particle,
-    ColdT &cold,
     const ViewsT &views,
     const std::size_t sourceCellIndex,
     const cell_index_t targetCellIndex,
@@ -833,7 +716,7 @@ InterfaceResult TryIMCToDDMCInterface(
 
     const cell_id_t targetID =
         ddmc.interfaceTargetCellID[directedFace];
-    if(BypassCellID(particle, cold) == targetID)
+    if(particle.radiationState.bypassCellID == targetID)
     {
         return result;
     }
@@ -901,7 +784,7 @@ InterfaceResult TryIMCToDDMCInterface(
            VOLT::Abs(betaNormal) >
                ddmc.maximumInterfaceVelocityOverC)
         {
-            SetBypassCellID(particle, cold, targetID);
+            particle.radiationState.bypassCellID = targetID;
             result.taken = 1;
             result.event = InterfaceEvent::Bypass;
             AccumulateCounter(ddmc.interfaceGuFallbackCount);
@@ -916,7 +799,7 @@ InterfaceResult TryIMCToDDMCInterface(
            movingFactor >
                ddmc.maximumMovingInterfaceWeightCorrection)
         {
-            SetBypassCellID(particle, cold, targetID);
+            particle.radiationState.bypassCellID = targetID;
             result.taken = 1;
             result.event = InterfaceEvent::Bypass;
             AccumulateCounter(ddmc.interfaceGuFallbackCount);
@@ -953,7 +836,7 @@ InterfaceResult TryIMCToDDMCInterface(
             ? ddmc.maximumInterfaceSplits
             : std::size_t(1)))
     {
-        SetBypassCellID(particle, cold, targetID);
+        particle.radiationState.bypassCellID = targetID;
         result.taken = 1;
         result.event = InterfaceEvent::Bypass;
         AccumulateCounter(ddmc.interfaceBypassCount);
@@ -1032,7 +915,7 @@ InterfaceResult TryIMCToDDMCInterface(
             1.0e-10 * sourceCenter.z;
         result.taken = 1;
         result.event = InterfaceEvent::Reflected;
-        NotePostProcessStochastic(particle, cold, views);
+        NotePostProcessStochastic(particle, views);
         AccumulateCounter(ddmc.interfaceReflectedCount);
         result.step.change = ParticleStatus::NO_CELL_MOVE;
         return result;
@@ -1077,7 +960,7 @@ InterfaceResult TryIMCToDDMCInterface(
     // The moving-interface correction (movingFactor) and frame changes alter
     // the weight but not this reference, so w/w0 changes by those factors.
     particle.initialWeight /= static_cast<double>(splitCount);
-    std::uint8_t &radiationFlags = RadiationFlags(particle);
+    std::uint8_t &radiationFlags = particle.radiationState.flags;
     constexpr std::uint8_t ddmcFlags =
         RadiationTransportState<PointT>::DDMCMode |
         RadiationTransportState<PointT>::DDMCCellResident |
@@ -1085,7 +968,7 @@ InterfaceResult TryIMCToDDMCInterface(
     radiationFlags = static_cast<std::uint8_t>(
         (radiationFlags | ddmcFlags) &
         ~RadiationTransportState<PointT>::PendingFlux);
-    cold.pendingFlux = PointT{};
+    particle.radiationState.pendingFlux = PointT{};
 
     {
         // Energy entering the target counts as -E n_out in the face-flux
@@ -1097,17 +980,17 @@ InterfaceResult TryIMCToDDMCInterface(
         }
         else
         {
-            cold.pendingFlux = contribution;
+            particle.radiationState.pendingFlux = contribution;
             radiationFlags = static_cast<std::uint8_t>(
                 radiationFlags |
                 RadiationTransportState<PointT>::PendingFlux);
         }
     }
-    NotePostProcessRepresentation(particle, cold, views);
+    NotePostProcessRepresentation(particle, views);
     particle.location =
         ddmc.interfaceFaceCenters[directedFace];
     SampleRandomVelocity(particle, views.speedOfLight);
-    NotePostProcessStochastic(particle, cold, views);
+    NotePostProcessStochastic(particle, views);
     result.taken = 1;
     result.event = InterfaceEvent::Admitted;
     AccumulateCounter(ddmc.interfaceAdmittedCount);
@@ -1288,10 +1171,9 @@ typename ViewsT::point_type SampleCellPosition(
     return result;
 }
 
-template<typename ParticleT, typename ColdT, typename ViewsT>
+template<typename ParticleT, typename ViewsT>
 VOLT_INLINE_FUNCTION
 void ExitDDMCToTransport(ParticleT &particle,
-                         ColdT &cold,
                          std::uint8_t &radiationFlags,
                          const ViewsT &views,
                          const std::size_t cellIndex,
@@ -1312,7 +1194,7 @@ void ExitDDMCToTransport(ParticleT &particle,
         if(sampleDirection)
         {
             SampleRandomVelocity(particle, views.speedOfLight);
-            NotePostProcessStochastic(particle, cold, views);
+            NotePostProcessStochastic(particle, views);
         }
     }
     if((radiationFlags & RadiationTransportState<PointT>::DDMCComovingFrame) != 0 or convertedIncomingToComoving)
@@ -1323,9 +1205,9 @@ void ExitDDMCToTransport(ParticleT &particle,
     radiationFlags = static_cast<std::uint8_t>(radiationFlags & ~(ddmcFlags | pending));
 }
 
-template<typename ParticleT, typename ColdT, typename ViewsT>
+template<typename ParticleT, typename ViewsT>
 VOLT_INLINE_FUNCTION
-AdvanceResult<typename ViewsT::point_type> AdvanceDDMC(ParticleT &particle, ColdT &cold, const ViewsT &views)
+AdvanceResult<typename ViewsT::point_type> AdvanceDDMC(ParticleT &particle, const ViewsT &views)
 {
     using PointT = typename ViewsT::point_type;
     AdvanceResult<PointT> result;
@@ -1347,20 +1229,20 @@ AdvanceResult<typename ViewsT::point_type> AdvanceDDMC(ParticleT &particle, Cold
     constexpr std::uint8_t comoving = RadiationTransportState<PointT>::DDMCComovingFrame;
     constexpr std::uint8_t pending = RadiationTransportState<PointT>::PendingFlux;
     constexpr std::uint8_t ddmcFlags = mode | resident | comoving;
-    std::uint8_t &radiationFlags = RadiationFlags(particle);
+    std::uint8_t &radiationFlags = particle.radiationState.flags;
     const bool packetInDDMC = (radiationFlags & mode) != 0;
     bool convertedIncomingToComoving = false;
 
     if((radiationFlags & pending) != 0)
     {
-        AddFlux(views, cellIndex, cold.pendingFlux);
-        cold.pendingFlux = PointT{};
+        AddFlux(views, cellIndex, particle.radiationState.pendingFlux);
+        particle.radiationState.pendingFlux = PointT{};
         radiationFlags = static_cast<std::uint8_t>(radiationFlags & ~pending);
     }
 
     if(ddmc.cellEligible == nullptr || !ddmc.cellEligible[cellIndex])
     {
-        ExitDDMCToTransport(particle, cold, radiationFlags, views, cellIndex, true, convertedIncomingToComoving, ddmcFlags, pending);
+        ExitDDMCToTransport(particle, radiationFlags, views, cellIndex, true, convertedIncomingToComoving, ddmcFlags, pending);
         return result;
     }
     if(ddmc.totalLeakRate == nullptr || ddmc.sigmaEnergyAbs == nullptr ||
@@ -1375,7 +1257,7 @@ AdvanceResult<typename ViewsT::point_type> AdvanceDDMC(ParticleT &particle, Cold
 
     if(not packetInDDMC)
     {
-        const cell_id_t bypass = BypassCellID(particle, cold);
+        const cell_id_t bypass = particle.radiationState.bypassCellID;
         if(bypass != std::numeric_limits<cell_id_t>::max() and ddmc.cellIDs != nullptr and ddmc.cellIDs[cellIndex] == bypass)
         {
             return result;
@@ -1407,8 +1289,7 @@ AdvanceResult<typename ViewsT::point_type> AdvanceDDMC(ParticleT &particle, Cold
     {
         if(groupCutoff == 0 || groupCutoff > views.groupCount)
         {
-            ExitDDMCToTransport(
-                particle, cold, radiationFlags, views, cellIndex, true,
+            ExitDDMCToTransport(particle, radiationFlags, views, cellIndex, true,
                 convertedIncomingToComoving, ddmcFlags, pending);
             return result;
         }
@@ -1424,8 +1305,7 @@ AdvanceResult<typename ViewsT::point_type> AdvanceDDMC(ParticleT &particle, Cold
             views.energyBoundaries, views.groupCount, probeFrequency);
         if(probeFrequency >= views.energyBoundaries[groupCutoff])
         {
-            ExitDDMCToTransport(
-                particle, cold, radiationFlags, views, cellIndex, true,
+            ExitDDMCToTransport(particle, radiationFlags, views, cellIndex, true,
                 convertedIncomingToComoving, ddmcFlags, pending);
             return result;
         }
@@ -1450,8 +1330,7 @@ AdvanceResult<typename ViewsT::point_type> AdvanceDDMC(ParticleT &particle, Cold
     if(!(eventRate > 0.0) || leakBegin > leakEnd ||
        (totalLeakRate > 0.0 && leakBegin >= leakEnd))
     {
-        ExitDDMCToTransport(
-            particle, cold, radiationFlags, views, cellIndex, true,
+        ExitDDMCToTransport(particle, radiationFlags, views, cellIndex, true,
             convertedIncomingToComoving, ddmcFlags, pending);
         return result;
     }
@@ -1466,7 +1345,7 @@ AdvanceResult<typename ViewsT::point_type> AdvanceDDMC(ParticleT &particle, Cold
         ? ddmc.compressionClockRate[cellIndex]
         : 0.0;
     const double compressionAllowance =
-        CompressionAllowance(particle, cold, views, clockRate);
+        CompressionAllowance(particle, views, clockRate);
     // Compression only shifts frequencies in the comoving frame.
     if(views.comovingTransport && pgrw && groupCutoff > 0 && groupCutoff <= views.groupCount &&
        velocityDivergence < 0.0)
@@ -1496,7 +1375,7 @@ AdvanceResult<typename ViewsT::point_type> AdvanceDDMC(ParticleT &particle, Cold
             AccumulateCounter(ddmc.compressionLimitedStepCount);
         }
     }
-    AdvanceCompressionClock(particle, cold, views, clockRate, dt);
+    AdvanceCompressionClock(particle, views, clockRate, dt);
 
     if(views.comovingTransport && velocityDivergence != 0.0)
     {
@@ -1517,7 +1396,7 @@ AdvanceResult<typename ViewsT::point_type> AdvanceDDMC(ParticleT &particle, Cold
             particle.weight *= shift;
             particle.frequency = ClampFrequency(
                 views.energyBoundaries, views.groupCount, particle.frequency);
-            NotePostProcessDDMCRedistribution(particle, cold, views);
+            NotePostProcessDDMCRedistribution(particle, views);
             const double work = particle.weight - weightBeforeShift;
             result.compressionWork = work;
             if(work > 0.0)
@@ -1635,9 +1514,9 @@ AdvanceResult<typename ViewsT::point_type> AdvanceDDMC(ParticleT &particle, Cold
         particle.frequency = NextUp(views.energyBoundaries[groupCutoff]);
         particle.frequency = ClampFrequency(
             views.energyBoundaries, views.groupCount, particle.frequency);
-        NotePostProcessDDMCRedistribution(particle, cold, views);
+        NotePostProcessDDMCRedistribution(particle, views);
         SampleRandomVelocity(particle, views.speedOfLight);
-        NotePostProcessStochastic(particle, cold, views);
+        NotePostProcessStochastic(particle, views);
         LorentzToLab(particle, views, cellIndex);
         particle.frequency = ClampFrequency(
             views.energyBoundaries, views.groupCount, particle.frequency);
@@ -1653,10 +1532,10 @@ AdvanceResult<typename ViewsT::point_type> AdvanceDDMC(ParticleT &particle, Cold
         // Conversion inside the cell crosses no face, so it adds nothing to
         // the face-flux moment R = sum_f E_f n_f.
         radiationFlags = static_cast<std::uint8_t>(radiationFlags | ddmcFlags);
-        NotePostProcessRepresentation(particle, cold, views);
+        NotePostProcessRepresentation(particle, views);
         particle.location = views.grid.cellCenters[cellIndex];
         SampleRandomVelocity(particle, views.speedOfLight);
-        NotePostProcessStochastic(particle, cold, views);
+        NotePostProcessStochastic(particle, views);
         result.entered = 1;
         result.event = AdvanceEvent::Entry;
     }
@@ -1681,7 +1560,7 @@ AdvanceResult<typename ViewsT::point_type> AdvanceDDMC(ParticleT &particle, Cold
             }
             particle.frequency = ClampFrequency(
                 views.energyBoundaries, views.groupCount, particle.frequency);
-            NotePostProcessDDMCRedistribution(particle, cold, views);
+            NotePostProcessDDMCRedistribution(particle, views);
         }
         else if(views.spectralEnabled && views.thermalEmissionCdf != nullptr)
         {
@@ -1694,15 +1573,15 @@ AdvanceResult<typename ViewsT::point_type> AdvanceDDMC(ParticleT &particle, Cold
                 views.thermalFrequencyLaw, views.thermalKT ? views.thermalKT[cellIndex] : 0.0);
             particle.frequency = ClampFrequency(
                 views.energyBoundaries, views.groupCount, particle.frequency);
-            NotePostProcessDDMCRedistribution(particle, cold, views);
+            NotePostProcessDDMCRedistribution(particle, views);
         }
         SampleRandomVelocity(particle, views.speedOfLight);
-        NotePostProcessStochastic(particle, cold, views);
+        NotePostProcessStochastic(particle, views);
         LorentzToLab(particle, views, cellIndex);
         particle.frequency = ClampFrequency(
             views.energyBoundaries, views.groupCount, particle.frequency);
         radiationFlags = static_cast<std::uint8_t>(radiationFlags & ~(ddmcFlags | pending));
-        cold.pendingFlux = PointT{};
+        particle.radiationState.pendingFlux = PointT{};
         if(ddmc.observerTimedOutEnergy != nullptr)
         {
             VOLT::AtomicAdd(&(*ddmc.observerTimedOutEnergy), particle.weight);
@@ -1721,7 +1600,7 @@ AdvanceResult<typename ViewsT::point_type> AdvanceDDMC(ParticleT &particle, Cold
         if(not pgrw)
         {
             SampleRandomVelocity(particle, views.speedOfLight);
-            NotePostProcessStochastic(particle, cold, views);
+            NotePostProcessStochastic(particle, views);
             radiationFlags = static_cast<std::uint8_t>(radiationFlags & ~(ddmcFlags | pending));
             if(ddmc.observerTimedOutEnergy != nullptr)
             {
@@ -1752,12 +1631,12 @@ AdvanceResult<typename ViewsT::point_type> AdvanceDDMC(ParticleT &particle, Cold
             views.energyBoundaries, views.thermalEmissionCdf,
             views.groupCount, cellIndex, opacityCdfCoordinate, views.thermalFrequencyLaw, views.thermalKT ? views.thermalKT[cellIndex] : 0.0);
         particle.frequency = ClampFrequency(views.energyBoundaries, views.groupCount, particle.frequency);
-        NotePostProcessDDMCRedistribution(particle, cold, views);
+        NotePostProcessDDMCRedistribution(particle, views);
         // A resident packet may still sit on the face it entered through;
         // restart transport from the generating point, as the host does.
         particle.location = views.grid.cellCenters[cellIndex];
         SampleRandomVelocity(particle, views.speedOfLight);
-        NotePostProcessStochastic(particle, cold, views);
+        NotePostProcessStochastic(particle, views);
         LorentzToLab(particle, views, cellIndex);
         particle.frequency = ClampFrequency(views.energyBoundaries, views.groupCount, particle.frequency);
         radiationFlags = static_cast<std::uint8_t>(radiationFlags & ~(ddmcFlags | pending));
@@ -1804,7 +1683,7 @@ AdvanceResult<typename ViewsT::point_type> AdvanceDDMC(ParticleT &particle, Cold
             particle.frequency = ClampFrequency(
                 views.energyBoundaries, views.groupCount,
                 particle.frequency);
-            NotePostProcessDDMCRedistribution(particle, cold, views);
+            NotePostProcessDDMCRedistribution(particle, views);
         }
         const bool leaveDDMCBand =
             pgrw && groupCutoff < views.groupCount &&
@@ -1814,7 +1693,7 @@ AdvanceResult<typename ViewsT::point_type> AdvanceDDMC(ParticleT &particle, Cold
             const PointT direction =
                 SampleCosineDirection<ParticleT, PointT>(particle, normal);
             particle.velocity = Scale(direction, views.speedOfLight);
-            NotePostProcessStochastic(particle, cold, views);
+            NotePostProcessStochastic(particle, views);
             const PointT &sourceLocation = ddmc.faceCenters[chosen];
             const PointT &cellCenter = views.grid.cellCenters[cellIndex];
             constexpr double nudge = 1.0e-8;
@@ -1827,7 +1706,7 @@ AdvanceResult<typename ViewsT::point_type> AdvanceDDMC(ParticleT &particle, Cold
                 particle.frequency);
             radiationFlags = static_cast<std::uint8_t>(
                 radiationFlags & ~(ddmcFlags | pending));
-            cold.pendingFlux = PointT{};
+            particle.radiationState.pendingFlux = PointT{};
             result.event = AdvanceEvent::IMCLeak;
             AccumulateCounter(ddmc.externalSourceToIMCCount);
             if(ddmc.externalSourceToIMCEnergy != nullptr)
@@ -1840,10 +1719,10 @@ AdvanceResult<typename ViewsT::point_type> AdvanceDDMC(ParticleT &particle, Cold
         {
             particle.location = views.grid.cellCenters[cellIndex];
             SampleRandomVelocity(particle, views.speedOfLight);
-            NotePostProcessStochastic(particle, cold, views);
+            NotePostProcessStochastic(particle, views);
             radiationFlags = static_cast<std::uint8_t>(
                 radiationFlags | ddmcFlags);
-            NotePostProcessRepresentation(particle, cold, views);
+            NotePostProcessRepresentation(particle, views);
             result.event = AdvanceEvent::DDMCLeak;
             AccumulateCounter(ddmc.externalSourceStayDDMCCount);
             AccumulateCounter(ddmc.residentLeakCount);
@@ -1884,9 +1763,9 @@ AdvanceResult<typename ViewsT::point_type> AdvanceDDMC(ParticleT &particle, Cold
         // (it estimates the diffusive flux F0).
         particle.location = ddmc.faceCenters[chosen];
         SampleRandomVelocity(particle, views.speedOfLight);
-        NotePostProcessStochastic(particle, cold, views);
+        NotePostProcessStochastic(particle, views);
         radiationFlags = static_cast<std::uint8_t>(radiationFlags | ddmcFlags);
-        NotePostProcessRepresentation(particle, cold, views);
+        NotePostProcessRepresentation(particle, views);
         result.event = AdvanceEvent::DDMCLeak;
         AccumulateCounter(ddmc.leakCount);
         AccumulateCounter(ddmc.residentLeakCount);
@@ -1960,10 +1839,10 @@ AdvanceResult<typename ViewsT::point_type> AdvanceDDMC(ParticleT &particle, Cold
             views.groupCount, cellIndex, kT, beginGroup, groupCutoff, views.thermalFrequencyLaw);
         particle.frequency = ClampFrequency(
             views.energyBoundaries, views.groupCount, particle.frequency);
-        NotePostProcessDDMCRedistribution(particle, cold, views);
+        NotePostProcessDDMCRedistribution(particle, views);
     }
 
-    NotePostProcessStochastic(particle, cold, views);
+    NotePostProcessStochastic(particle, views);
 
     if(not targetDDMC and views.comovingTransport)
     {
@@ -1987,12 +1866,12 @@ AdvanceResult<typename ViewsT::point_type> AdvanceDDMC(ParticleT &particle, Cold
         }
         else
         {
-            cold.pendingFlux = fluxContribution;
+            particle.radiationState.pendingFlux = fluxContribution;
             radiationFlags = static_cast<std::uint8_t>(radiationFlags | pending);
             result.pendingFlux = fluxContribution;
             result.remotePendingFlux = 1;
         }
-        NotePostProcessRepresentation(particle, cold, views);
+        NotePostProcessRepresentation(particle, views);
         result.event = AdvanceEvent::DDMCLeak;
         if(ddmc.leakCount != nullptr)
         {
@@ -2010,7 +1889,7 @@ AdvanceResult<typename ViewsT::point_type> AdvanceDDMC(ParticleT &particle, Cold
     else
     {
         radiationFlags = static_cast<std::uint8_t>(radiationFlags & ~(ddmcFlags | pending));
-        cold.pendingFlux = PointT{};
+        particle.radiationState.pendingFlux = PointT{};
         result.event = AdvanceEvent::IMCLeak;
         if(ddmc.leakCount != nullptr)
         {

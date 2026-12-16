@@ -34,7 +34,7 @@ mpirun -np N ./moving_slab [newPhotonsPerCell]
 | `tO` | `main.cpp` | Observation time (default 10 ns) |
 | `zO` | `main.cpp` | Observer position (default 12 cm) |
 | `imcParams.withDDMC` | `main.cpp` | Enable/disable DDMC acceleration |
-| Manager type | `CreateMonteCarloManager()` call | `ManagerType::Legacy`, `RDMA`, or `P2P` |
+| Manager type | `CreateMonteCarloManager()` call | `ManagerType::RDMA` or `P2P` |
 
 The opacity table is defined in `MovingSlabOpacity.hpp` with 124 energy
 groups. The opacity model weights the Planck emission CDF by absorption

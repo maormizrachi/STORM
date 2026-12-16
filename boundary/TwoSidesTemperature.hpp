@@ -44,6 +44,21 @@ public:
         return DDMCBoundaryFaceBehavior::ReflectingRigid;
     }
 
+    // Where the transport runs, as apply() does: packets leave through the x faces, the other faces reflect
+    DeviceBoundaryFaceBehavior getDeviceBoundaryFaceBehavior(
+        size_t faceIdx,
+        size_t insideCellIndex,
+        size_t outsidePointIndex) const override
+    {
+        T nOut;
+        if(!this->getDDMCOrientedOutwardNormal(faceIdx, insideCellIndex, outsidePointIndex, nOut))
+            return DeviceBoundaryFaceBehavior::HostOnly;
+        return (std::abs(nOut.x) > 0.99) ? DeviceBoundaryFaceBehavior::Absorbing
+                                         : DeviceBoundaryFaceBehavior::ReflectingRigid;
+    }
+
+    bool describeSurfaceSource(double fullDt, SurfaceSource<T> &source) override;
+
 private:
     double temperatureLeft;
     double temperatureRight;
@@ -122,6 +137,45 @@ ParticleStatus TwoSidesTemperature<T, Grid>::apply(Particle<T> &particle)
     STORMError eo("Particle is not on any boundary");
     eo.addEntry("Particle", particle);
     throw eo;
+}
+
+// Every x box face emits Npercell packets of sigma T^4 A dt / N each (the temperature of its side), cosine-weighted
+// into the domain. A surface source has one spectrum, so a multigroup run with two temperatures emits on the host.
+template<typename T, typename Grid>
+bool TwoSidesTemperature<T, Grid>::describeSurfaceSource(double fullDt, SurfaceSource<T> &source)
+{
+    if(this->multigroup and this->temperatureLeft != this->temperatureRight)
+        return false;
+    double const T4_L = boost::math::pow<4>(this->temperatureLeft);
+    double const T4_R = boost::math::pow<4>(this->temperatureRight);
+    size_t N = this->grid.GetPointNo();
+    for(size_t i = 0; i < N; i++)
+    {
+        const T &point = this->grid.GetMeshPoint(i);
+        for(const size_t &faceIdx : this->grid.GetCellFaces(i))
+        {
+            const std::pair<size_t, size_t> &neighbors = this->grid.GetFaceNeighbors(faceIdx);
+            size_t neighborIdx = (neighbors.first == i) ? neighbors.second : neighbors.first;
+            if(neighborIdx >= N and this->grid.IsPointOutsideBox(neighborIdx))
+            {
+                T normal = normalize(this->grid.GetMeshPoint(neighborIdx) - point);
+                if(std::abs(normal.x) > 0.99)
+                {
+                    const bool isLeft = normal.x < 0;
+                    double energyToProduce = units::sigma_sb * (isLeft ? T4_L : T4_R) * this->grid.GetArea(faceIdx) * fullDt / this->Npercell;
+                    this->addSurfaceSourceFace(source, faceIdx, i, T(isLeft ? 1.0 : -1.0, 0.0, 0.0), this->Npercell,
+                                               energyToProduce, 0.0);
+                }
+            }
+        }
+    }
+    source.frequency = 0.0;
+    if(this->multigroup)
+    {
+        source.spectrumCdf = this->cumulativePlanckFunctionLeft;
+        source.spectrumFrequency = this->energyBoundaries;
+    }
+    return true;
 }
 
 template<typename T, typename Grid>

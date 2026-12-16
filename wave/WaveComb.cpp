@@ -7,6 +7,8 @@
 
 #include "VOLT/VOLT.hpp"
 
+#include STORM_POINT_HEADER
+
 #include "../utils/CounterRNG.hpp"
 
 namespace STORM
@@ -16,12 +18,11 @@ namespace wave
 namespace
 {
 // Writes a cell's comb survivors from its first output slot on
+template<typename PointT>
 struct WaveCombEmitter
 {
-    const WaveParticle *censusPackets = nullptr;
-    const WaveParticleCold *censusCold = nullptr;
-    WaveParticle *outputPackets = nullptr;
-    WaveParticleCold *outputCold = nullptr;
+    const Particle<PointT> *censusPackets = nullptr;
+    Particle<PointT> *outputPackets = nullptr;
     std::size_t *outputIndex = nullptr;
     std::uint64_t binRngKey = 0;
 
@@ -29,8 +30,7 @@ struct WaveCombEmitter
     void operator()(const std::size_t sourceIndex, const double weight, const double initialWeight,
                     const std::size_t cellIndex, const bool resetIdentity) const
     {
-        WaveParticle particle = this->censusPackets[sourceIndex];
-        WaveParticleCold cold = this->censusCold[sourceIndex];
+        Particle<PointT> particle = this->censusPackets[sourceIndex];
         particle.weight = weight;
         particle.initialWeight = initialWeight;
         particle.cellIndex = static_cast<cell_index_t>(cellIndex);
@@ -39,12 +39,12 @@ struct WaveCombEmitter
         if(resetIdentity)
         {
             comb::RekeyClone(particle, this->binRngKey, *this->outputIndex);
-            cold.id = std::numeric_limits<particle_id_t>::max();
-            cold.rank = std::numeric_limits<rank_t>::max();
+            particle.id = std::numeric_limits<particle_id_t>::max();
+#ifdef STORM_WITH_MPI
+            particle.rank = std::numeric_limits<rank_t>::max();
+#endif
         }
-        const std::size_t writeIndex = (*this->outputIndex)++;
-        this->outputPackets[writeIndex] = particle;
-        this->outputCold[writeIndex] = cold;
+        this->outputPackets[(*this->outputIndex)++] = particle;
     }
 };
 
@@ -66,12 +66,13 @@ void ShuffleCells(const std::size_t cellCount, const VOLT::vector<std::size_t> &
 }
 } // namespace
 
-void ActivateCombOnWaveCensus(WavePopulationContext &context)
+template<typename PointT>
+void ActivateCombOnWaveCensus(WavePopulationContext<PointT> &context)
 {
     VOLT::Region region("storm/comb");
     if(context.transport == nullptr)
         throw std::logic_error("Wave population control context has no transport");
-    WaveTransport &transport = *context.transport;
+    WaveTransport<PointT> &transport = *context.transport;
     const std::size_t censusCount = transport.PendingCensusCount();
 
     // Ranks with an empty census must still reach the reductions below: no early exit
@@ -80,8 +81,7 @@ void ActivateCombOnWaveCensus(WavePopulationContext &context)
     const std::uint64_t activationEpoch = context.activationEpoch;
 
     VOLT::Stage stage("storm.transport");
-    const VOLT::Span<const WaveParticle> census = stage.Read(transport.PendingCensusPackets());
-    const VOLT::Span<const WaveParticleCold> censusCold = stage.Read(transport.PendingCensusCold());
+    const VOLT::Span<const Particle<PointT>> census = stage.Read(transport.PendingCensusPackets());
 
     // Each cell's packets (counting is order-free), and where the cell's packets go: the counts become offsets, the
     // last element the total
@@ -178,24 +178,24 @@ void ActivateCombOnWaveCensus(WavePopulationContext &context)
     }
     const std::size_t outputCount = stage.ExclusiveScan(outputOffsets);
 
-    VOLT::vector<WaveParticle> outputPackets(outputCount, VOLT::uninitialized);
-    VOLT::vector<WaveParticleCold> outputCold(outputCount, VOLT::uninitialized);
+    VOLT::vector<Particle<PointT>> outputPackets(outputCount, VOLT::uninitialized);
     {
         const VOLT::Span<const double> packetWeights = stage.Read(particleWeights);
         const VOLT::Span<const std::size_t> firstOutput = stage.Read(outputOffsets);
-        WaveParticle *packetsOut = stage.Write(outputPackets).data();
-        WaveParticleCold *coldOut = stage.Write(outputCold).data();
+        Particle<PointT> *packetsOut = stage.Write(outputPackets).data();
         stage.For(cellCount, VOLT_LAMBDA(std::size_t cell) {
             std::size_t outputIndex = firstOutput[cell];
-            const WaveCombEmitter emitter{census.data(), censusCold.data(), packetsOut, coldOut, &outputIndex,
-                                          keys[cell]};
+            const WaveCombEmitter<PointT> emitter{census.data(), packetsOut, &outputIndex, keys[cell]};
             comb::EmitBin(indices.data() + offsets[cell], packetWeights.data(), offsets[cell + 1] - offsets[cell],
                           weights[cell], target[cell], cell, combOffset[cell], emitter);
         });
     }
     stage.Fence();
-    transport.ReplacePendingCensus(std::move(outputPackets), std::move(outputCold), outputCount);
+    transport.ReplacePendingCensus(std::move(outputPackets), outputCount);
 }
+
+// The build's point type (see storm_add_wave_library)
+template void ActivateCombOnWaveCensus(WavePopulationContext<STORM_POINT_TYPE> &);
 
 } // namespace wave
 } // namespace STORM

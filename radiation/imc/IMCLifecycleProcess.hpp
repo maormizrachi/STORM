@@ -903,23 +903,23 @@ public:
         if(owner_.parameters_.withDDMC)
         {
             owner_.ddmcFluxRhsIntegrated_.assign(Ncells, PointT{});
-            owner_.ddmcMomentumFeedbackCount_ = 0;
-            owner_.ddmcMomentumMatrixFallbackCount_ = 0;
+            owner_.ddmcDiagnostics_.momentumFeedbackCount = 0;
+            owner_.ddmcDiagnostics_.momentumMatrixFallbackCount = 0;
             owner_.ddmcEngine_->precomputeDDMCData();
-            owner_.ddmcStepCount_ = 0;
-            owner_.ddmcLeakCount_ = 0;
-            owner_.ddmcCensusCount_ = 0;
-            owner_.ddmcUpscatterCount_ = 0;
-            owner_.ddmcFallbackCount_ = 0;
-            owner_.ddmcMovingInterfaceBypassCount_ = 0;
-            owner_.ddmcMovingInterfaceMaxFactor_ = 0.0;
-            owner_.ddmcAdvectiveLeakCount_ = 0;
-            owner_.ddmcCompressionCutoffCount_ = 0;
-            owner_.ddmcCompressionCutoffEnergy_ = 0.0;
-            owner_.ddmcCompressionLimitedStepCount_ = 0;
-            owner_.ddmcCompressionMovingStepCount_ = 0;
-            owner_.ddmcCompressionWorkGain_ = 0.0;
-            owner_.ddmcCompressionWorkLoss_ = 0.0;
+            owner_.ddmcDiagnostics_.stepCount = 0;
+            owner_.ddmcDiagnostics_.leakCount = 0;
+            owner_.ddmcDiagnostics_.censusCount = 0;
+            owner_.ddmcDiagnostics_.upscatterCount = 0;
+            owner_.ddmcDiagnostics_.fallbackCount = 0;
+            owner_.ddmcDiagnostics_.movingInterfaceBypassCount = 0;
+            owner_.ddmcDiagnostics_.movingInterfaceMaxFactor = 0.0;
+            owner_.ddmcDiagnostics_.advectiveLeakCount = 0;
+            owner_.ddmcDiagnostics_.compressionCutoffCount = 0;
+            owner_.ddmcDiagnostics_.compressionCutoffEnergy = 0.0;
+            owner_.ddmcDiagnostics_.compressionLimitedStepCount = 0;
+            owner_.ddmcDiagnostics_.compressionMovingStepCount = 0;
+            owner_.ddmcDiagnostics_.compressionWorkGain = 0.0;
+            owner_.ddmcDiagnostics_.compressionWorkLoss = 0.0;
         }
         else
         {
@@ -1057,7 +1057,7 @@ void appendBoundaryParticles(std::vector<MCParticle> &newParticles, double fullD
         return newParticles;
     }
 
-    std::vector<typename Owner::MCParticle> preStepWave(wave::WaveSourceContext &context)
+    std::vector<typename Owner::MCParticle> preStepWave(wave::WaveSourceContext<PointT> &context)
     {
         double sourceDt = 0.0;
         {
@@ -1073,13 +1073,52 @@ void appendBoundaryParticles(std::vector<MCParticle> &newParticles, double fullD
             owner_.sourceProcess_->emitPlanToDevice(context, owner_.lastSourcePlan_);
         }
         std::vector<MCParticle> boundaryParticles;
+        double surfaceEnergy = 0.0;
         {
             const VOLT::Region profileRegion("storm/generation/boundary");
-            this->appendBoundaryParticles(boundaryParticles, context.fullDt, transportDt);
+            if(not this->emitSurfaceSource(context, transportDt, surfaceEnergy))
+            {
+                this->appendBoundaryParticles(boundaryParticles, context.fullDt, transportDt);
+            }
         }
-        this->recordEmittedEnergy(boundaryParticles, owner_.lastSourcePlan_.emittedEnergy);
+        this->recordEmittedEnergy(boundaryParticles, owner_.lastSourcePlan_.emittedEnergy + surfaceEnergy);
         owner_.preStepInitialized_ = true;
         return boundaryParticles;
+    }
+
+    /*! \brief Emits the boundary's surface source where the transport runs, when the boundary describes one (and DDMC,
+        whose boundary handling takes the packets on the host, is off); its energy in `energy` */
+    bool emitSurfaceSource(wave::WaveSourceContext<PointT> &context, const double transportDt, double &energy)
+    {
+        if(!owner_.componentBoundary() || owner_.parameters_.withDDMC)
+        {
+            return false;
+        }
+        SurfaceSource<PointT> source;
+        if(!owner_.componentBoundary()->describeSurfaceSource(context.fullDt, source))
+        {
+            return false;
+        }
+        wave::SurfaceEmission emission;
+        emission.rank = context.rank;
+        emission.firstParticleId = context.firstParticleId + static_cast<particle_id_t>(context.emittedCount);
+        emission.seed = owner_.particleRngSeed_;
+        emission.creationRank = owner_.CreationRank();
+        emission.firstStream = owner_.sourceRngStreamCounter_;
+        emission.timeSpan = owner_.parameters_.postProcess.enabled ? transportDt : context.fullDt;
+        emission.speed = owner_.lightSpeed();
+        const std::size_t emitted = wave::EmitSurfaceSource(*context.transport, source, emission);
+        owner_.sourceRngStreamCounter_ += emitted;
+        context.emittedCount += emitted;
+        // Each cell's packets, for the load balancer, as the volume sources'
+        std::vector<std::size_t> &perCell = owner_.lastSourcePhotonsPerCell_;
+        perCell.resize(std::max(perCell.size(), owner_.componentGrid().GetPointNo()), 0);
+        for(const typename SurfaceSource<PointT>::Face &face : source.faces)
+        {
+            perCell[face.cell] += face.photons;
+        }
+        energy = source.energy();
+        return true;
     }
 
 };

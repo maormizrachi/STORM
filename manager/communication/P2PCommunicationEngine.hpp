@@ -147,17 +147,6 @@ public:
         return neighbors;
     }
 
-    void VisitLocal(const std::function<void(MCParticle &)> &visit) override
-    {
-        for(std::vector<MCParticle> &queue : incoming)
-        {
-            for(MCParticle &particle : queue)
-            {
-                visit(particle);
-            }
-        }
-    }
-
     size_t MemoryBytes() const override
     {
         size_t bytes = this->buffers ? this->buffers->GetTotalMemoryBytes() : 0;

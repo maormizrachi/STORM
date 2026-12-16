@@ -165,8 +165,8 @@ VOLT_INLINE_FUNCTION void AddMomentum(const ViewsT &views, const std::size_t cel
 // code supplies device pointers through the same small Views value. Opacity
 // and frequency-changing scatter are isolated in a policy so spectral models
 // can be added without duplicating tracking, event selection, or tallies.
-template<typename ParticleT, typename ColdT, typename ViewsT, typename OpacityPolicyT>
-VOLT_INLINE_FUNCTION TransportResult AdvanceIMC(ParticleT &particle, ColdT &cold, const ViewsT &views, const OpacityPolicyT &opacity)
+template<typename ParticleT, typename ViewsT, typename OpacityPolicyT>
+VOLT_INLINE_FUNCTION TransportResult AdvanceIMC(ParticleT &particle, const ViewsT &views, const OpacityPolicyT &opacity)
 {
     TransportResult result;
     const std::size_t cellIndex = static_cast<std::size_t>(particle.cellIndex);
@@ -241,7 +241,7 @@ VOLT_INLINE_FUNCTION TransportResult AdvanceIMC(ParticleT &particle, ColdT &cold
     particle.timeLeft -= dt;
     if(views.postProcessEnabled != 0 && views.ddmc.compressionClockRate != nullptr && cellIndex < views.ddmc.cellCount)
     {
-        ddmc::AdvanceCompressionClock(particle, cold, views, views.ddmc.compressionClockRate[cellIndex], dt);
+        ddmc::AdvanceCompressionClock(particle, views, views.ddmc.compressionClockRate[cellIndex], dt);
     }
     // The laboratory weight decays at the comoving rate times the Doppler
     // factor D, and the path-length estimator integrates that same weight,
@@ -298,8 +298,19 @@ VOLT_INLINE_FUNCTION TransportResult AdvanceIMC(ParticleT &particle, ColdT &cold
     if(event == IntersectionEvent)
     {
         result.directedFace = intersection.directedFace;
-        const bool deviceReflect = intersection.boundaryCrossing and views.grid.deviceBoundaryBehaviors != nullptr and
-                                    views.grid.deviceBoundaryBehaviors[intersection.directedFace] == static_cast<std::uint8_t>(DeviceBoundaryFaceBehavior::ReflectingRigid);
+        const std::uint8_t behavior = intersection.boundaryCrossing and views.grid.deviceBoundaryBehaviors != nullptr ?
+            views.grid.deviceBoundaryBehaviors[intersection.directedFace] : static_cast<std::uint8_t>(DeviceBoundaryFaceBehavior::HostOnly);
+        if(behavior == static_cast<std::uint8_t>(DeviceBoundaryFaceBehavior::Absorbing) and views.escapeEnergy != nullptr)
+        {
+            // The packet leaves the domain: its weight goes to the face's escape bin, in the copy its stream picks
+            const std::size_t bin = views.grid.deviceEscapeBins[intersection.directedFace];
+            const std::size_t copy = static_cast<std::size_t>(particle.rngKey % DeviceEscapeTallySpread);
+            VOLT::AtomicAdd(&views.escapeEnergy[bin * DeviceEscapeTallySpread + copy], particle.weight);
+            result.step.change = ParticleStatus::REMOVE;
+            result.step.boundaryCrossing = true;
+            return result;
+        }
+        const bool deviceReflect = behavior == static_cast<std::uint8_t>(DeviceBoundaryFaceBehavior::ReflectingRigid);
         if(deviceReflect)
         {
             const auto &normal = views.grid.normals[intersection.directedFace];
@@ -365,11 +376,11 @@ VOLT_INLINE_FUNCTION TransportResult AdvanceIMC(ParticleT &particle, ColdT &cold
         }
         if(views.postProcessProvenance != 0)
         {
-            ddmc::NotePostProcessStochastic(particle, cold, views);
+            ddmc::NotePostProcessStochastic(particle, views);
             if(views.groupCount > 0 &&
                SpectralTableOpacityPolicy{}.FindGroup(views, particle.frequency) != provenanceGroupBefore)
             {
-                std::uint8_t &p1 = ddmc::Provenance1(particle, cold);
+                std::uint8_t &p1 = particle.provenance1;
                 p1 = static_cast<std::uint8_t>(
                     p1 | (effectiveScatter ? provenance::kChannelThermal : provenance::kChannelElastic));
             }
@@ -384,32 +395,17 @@ VOLT_INLINE_FUNCTION TransportResult AdvanceIMC(ParticleT &particle, ColdT &cold
     return result;
 }
 
-template<typename ParticleT, typename ColdT, typename ViewsT>
-VOLT_INLINE_FUNCTION
-TransportResult AdvanceIMC(ParticleT &particle, ColdT &cold, const ViewsT &views)
-{
-    if(views.spectralEnabled)
-    {
-        return AdvanceIMC(particle, cold, views, SpectralTableOpacityPolicy{});
-    }
-    return AdvanceIMC(particle, cold, views, GreyOpacityPolicy{});
-}
-
-template<typename ParticleT, typename ViewsT, typename OpacityPolicyT>
-VOLT_INLINE_FUNCTION
-TransportResult AdvanceIMC(ParticleT &particle, const ViewsT &views, const OpacityPolicyT &opacity)
-{
-    ddmc::ColdState<typename ViewsT::point_type> cold;
-    return AdvanceIMC(particle, cold, views, opacity);
-}
-
 template<typename ParticleT, typename ViewsT>
 VOLT_INLINE_FUNCTION
 TransportResult AdvanceIMC(ParticleT &particle, const ViewsT &views)
 {
-    ddmc::ColdState<typename ViewsT::point_type> cold;
-    return AdvanceIMC(particle, cold, views);
+    if(views.spectralEnabled)
+    {
+        return AdvanceIMC(particle, views, SpectralTableOpacityPolicy{});
+    }
+    return AdvanceIMC(particle, views, GreyOpacityPolicy{});
 }
+
 
 } // namespace transport
 } // namespace STORM

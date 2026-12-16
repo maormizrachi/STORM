@@ -36,35 +36,51 @@ public:
     using index_t = uint32_t;
     using MCParticle = Particle<T>;
 
+    /*! space: where this rank's queue (the particles its peer sends it) lives, host or GPU memory; the particles
+        themselves are sent from, and detached into, host or GPU memory alike */
     RankHandler(size_t buffsize, const MPI_Comm &comm_world, const MPI_Comm &private_comm,
                  std::shared_ptr<ReallocationAgent> &reallocationAgent,
                  RDMA_Type rdma_type = RDMA_Type::AUTO_RDMA,
-                 size_t minimalBuffSize = 50);
+                 size_t minimalBuffSize = 50, MemorySpace space = MemorySpace::Host());
 
     ~RankHandler();
 
-    bool TransferParticles(const std::vector<MCParticle> &particles);
-
     bool TransferParticles(const MCParticle *particles, size_t particlesNum, uint32_t source_lkey = 0);
-
-    void BeginFixedStep();
-    void EndFixedStep();
-    size_t TransferParticlePrefix(const MCParticle *particles, size_t count, uint32_t source_lkey = 0);
-    size_t NextPeerCapacity() const { return nextPeerCapacity; }
 
     size_t LocalSize(void) const;
 
     bool LocalEmpty(void) const;
 
+    //! \brief Moves the queued particles into result (on the host), emptying the queue
     void DetachLocalParticles(std::vector<MCParticle> &result);
 
-    void AppendLocalParticles(const MCParticle *particles, size_t particlesNum);
+    //! \brief Whether the queue is in GPU memory (or memory GPUs address), so that GPU stages read it in place
+    bool QueueOnDevice(void) const
+    {
+        return this->size_internal > 1 and this->particles_agent->GetMemorySpace().IsDevice();
+    }
 
-    template<typename Writer>
-    void AppendLocalParticles(size_t particlesNum, const Writer &writer);
-
-    template<typename Func>
-    void ForEachLocalParticle(const Func &func);
+    /*! \brief Hands the queued particles, where they are, to consume(particles, count): in at most two runs, since
+        the ring wraps. The queue is emptied when consume returns, so consume must be done with them by then. */
+    template<typename Consume>
+    void ConsumeLocalParticles(const Consume &consume)
+    {
+        const size_t count = this->LocalSize();
+        if(count == 0)
+        {
+            return;
+        }
+        this->SynchronizeLocalParticlesForRead();
+        const size_t start = static_cast<size_t>(this->head % this->buffsize);
+        const size_t first = std::min(count, this->buffsize - start);
+        consume(static_cast<const MCParticle*>(this->particles + start), first);
+        if(first < count)
+        {
+            consume(static_cast<const MCParticle*>(this->particles), count - first);
+        }
+        this->head = this->head + count;
+        this->PublishLocalQueueCounter();
+    }
 
     void Reset(void);
 
@@ -88,9 +104,6 @@ private:
     static constexpr size_t QUEUE_STORAGE_SIZE = 6;
     uint64_t queue_storage[QUEUE_STORAGE_SIZE];
     uint64_t buffer_generation;
-    bool fixedStepActive = false;
-    uint64_t producerTail = 0, cachedHead = 0;
-    size_t nextPeerCapacity = 0;
 
     void SynchronizeLocalQueueForRead(void) const;
     void SynchronizeLocalParticlesForRead(void) const;
@@ -98,6 +111,7 @@ private:
     void PublishLocalBufferInfo(void);
     void RefreshPeerBufferInfo(void);
     void LinearizeLocalParticles(size_t localCount, size_t oldBuffSize);
+    void CopyRing(uint64_t position, size_t count, size_t capacity, MCParticle *linear, bool toRing);
 
 public:
     volatile uint64_t &head;
@@ -153,7 +167,7 @@ private:
 template<typename T, typename Grid>
 RankHandler<T, Grid>::RankHandler(size_t buffsize, const MPI_Comm &comm_world, const MPI_Comm &private_comm,
                                     std::shared_ptr<ReallocationAgent> &reallocationAgent,
-                                    RDMA_Type rdma_type, size_t minimalBuffSize):
+                                    RDMA_Type rdma_type, size_t minimalBuffSize, MemorySpace space):
     comm_world(comm_world), comm(private_comm), buffsize(buffsize),
     particles(nullptr), queue_storage{}, buffer_generation(0),
     head(queue_storage[HEAD_INDEX]), tail(queue_storage[TAIL_INDEX]),
@@ -177,7 +191,7 @@ RankHandler<T, Grid>::RankHandler(size_t buffsize, const MPI_Comm &comm_world, c
     {
         this->other_rank = 1 - this->rank_internal;
 
-        this->particles_agent = RMAFactory::CreateResizable<MCParticle>(this->rdma_type, this->buffsize, this->comm);
+        this->particles_agent = RMAFactory::CreateResizable<MCParticle>(this->rdma_type, this->buffsize, this->comm, space);
         this->lengths_agent = RMAFactory::CreateOver<uint64_t>(this->rdma_type, this->queue_storage,
                                                                QUEUE_STORAGE_SIZE, this->comm);
 
@@ -221,10 +235,6 @@ RankHandler<T, Grid>::RankHandler(size_t buffsize, const MPI_Comm &comm_world, c
 template<typename T, typename Grid>
 void RankHandler<T, Grid>::Reset(void)
 {
-    if(this->fixedStepActive)
-    {
-        throw std::runtime_error("RankHandler::Reset during fixed transport step");
-    }
     this->head = 0;
     this->tail = 0;
     this->PublishLocalQueueCounter();
@@ -233,10 +243,6 @@ void RankHandler<T, Grid>::Reset(void)
 template<typename T, typename Grid>
 void RankHandler<T, Grid>::Destroy(void)
 {
-    if(this->fixedStepActive)
-    {
-        throw std::runtime_error("RankHandler::Destroy during fixed transport step");
-    }
     if(this->destroyed)
     {
         return;
@@ -370,23 +376,45 @@ void RankHandler<T, Grid>::LinearizeLocalParticles(size_t localCount, size_t old
         return;
     }
 
-    this->SynchronizeLocalParticlesForRead();
-    const size_t start = static_cast<size_t>(this->head % oldBuffSize);
-    if(start == 0)
+    if(this->head % oldBuffSize == 0)
     {
         return;
     }
+    this->SynchronizeLocalParticlesForRead();
+    std::vector<MCParticle> queued(localCount);
+    this->CopyRing(this->head, localCount, oldBuffSize, queued.data(), false);
+    this->CopyRing(0, localCount, oldBuffSize, queued.data(), true);
+}
 
-    std::vector<MCParticle> activeParticles;
-    activeParticles.reserve(localCount);
-    for(size_t i = 0; i < localCount; i++)
+/* Copies count particles between this rank's ring, from its position (a head or tail counter; the ring wraps at
+   capacity), and the linear array linear: into the ring (toRing), or out of it. The ring may be in host or GPU memory:
+   the agent's operations on its own rank are local copies, from and to either. */
+template<typename T, typename Grid>
+void RankHandler<T, Grid>::CopyRing(uint64_t position, size_t count, size_t capacity, MCParticle *linear, bool toRing)
+{
+    const size_t start = static_cast<size_t>(position % capacity);
+    const size_t first = std::min(count, capacity - start);
+    auto copy = [&](size_t ringIndex, MCParticle *data, size_t n)
     {
-        activeParticles.push_back(this->particles[(start + i) % oldBuffSize]);
-    }
-    for(size_t i = 0; i < localCount; i++)
-    {
-        this->particles[i] = activeParticles[i];
-    }
+        if(n == 0)
+        {
+            return;
+        }
+        if(this->size_internal <= 1) // no agent: the ring is host memory
+        {
+            toRing ? std::copy_n(data, n, this->particles + ringIndex) : std::copy_n(this->particles + ringIndex, n, data);
+        }
+        else if(toRing)
+        {
+            this->particles_agent->Put(data, n, this->rank_internal, ringIndex);
+        }
+        else
+        {
+            this->particles_agent->Get(data, n, this->rank_internal, ringIndex);
+        }
+    };
+    copy(start, linear, first);
+    copy(0, linear + first, count - first);
 }
 
 template<typename T, typename Grid>
@@ -415,121 +443,23 @@ bool RankHandler<T, Grid>::LocalEmpty(void) const
 }
 
 template<typename T, typename Grid>
-template<typename Func>
-void RankHandler<T, Grid>::ForEachLocalParticle(const Func &func)
-{
-    size_t count = this->LocalSize();
-    size_t start = static_cast<size_t>(this->head % this->buffsize);
-    size_t first = std::min(count, this->buffsize - start);
-    for(size_t i = 0; i < first; i++)
-    {
-        func(this->particles[start + i], i);
-    }
-    for(size_t i = first; i < count; i++)
-    {
-        func(this->particles[i - first], i);
-    }
-}
-
-template<typename T, typename Grid>
 void RankHandler<T, Grid>::DetachLocalParticles(std::vector<MCParticle> &result)
 {
-    this->SynchronizeLocalQueueForRead();
-    uint64_t localHead = this->head;
-    uint64_t localTail = this->tail;
-    if(localTail < localHead or localTail - localHead > this->buffsize)
-    {
-        STORMError eo("RankHandler::DetachLocalParticles: invalid SPSC queue counters");
-        eo.addEntry("My Rank", this->rank_world);
-        eo.addEntry("Peer Rank", this->peer_rank_world);
-        eo.addEntry("Head", static_cast<size_t>(localHead));
-        eo.addEntry("Tail", static_cast<size_t>(localTail));
-        eo.addEntry("Buffer Size", this->buffsize);
-        throw eo;
-    }
-
-    size_t count = static_cast<size_t>(localTail - localHead);
-    result.clear();
+    const size_t count = this->LocalSize();
+    result.resize(count);
     if(count == 0)
     {
         return;
     }
-
     this->SynchronizeLocalParticlesForRead();
-    size_t start = static_cast<size_t>(localHead % this->buffsize);
-    size_t first = std::min(count, this->buffsize - start);
-    // Construct directly from the received packets instead of initializing
-    // every field and then immediately overwriting it with copy assignment.
-    result.reserve(count);
-    result.insert(result.end(), this->particles + start, this->particles + start + first);
-    if(first < count)
-    {
-        result.insert(result.end(), this->particles, this->particles + (count - first));
-    }
-    this->head = localTail;
+    this->CopyRing(this->head, count, this->buffsize, result.data(), false);
+    this->head = this->head + count;
     this->PublishLocalQueueCounter();
-}
-
-template<typename T, typename Grid>
-template<typename Writer>
-void RankHandler<T, Grid>::AppendLocalParticles(size_t particlesNum, const Writer &writer)
-{
-    if(this->fixedStepActive)
-        throw std::runtime_error("RankHandler: local append would violate the fixed queue's single producer");
-    if(particlesNum == 0)
-    {
-        return;
-    }
-
-    size_t currentSize = this->LocalSize();
-    if(particlesNum > std::numeric_limits<size_t>::max() - currentSize)
-    {
-        STORMError eo("RankHandler::AppendLocalParticles: particle count overflow");
-        eo.addEntry("Current Particles", currentSize);
-        eo.addEntry("Particles To Append", particlesNum);
-        eo.addEntry("My Rank", this->rank_world);
-        eo.addEntry("Peer Rank", this->peer_rank_world);
-        throw eo;
-    }
-
-    size_t requiredSize = currentSize + particlesNum;
-    if(requiredSize > this->buffsize)
-    {
-        this->Reallocate(1.5, requiredSize);
-        currentSize = this->LocalSize();
-        assert(particlesNum <= this->buffsize - currentSize);
-    }
-
-    uint64_t localTail = this->tail;
-    size_t start = static_cast<size_t>(localTail % this->buffsize);
-    size_t first = std::min(particlesNum, this->buffsize - start);
-    for(size_t i = 0; i < first; i++)
-    {
-        writer(this->particles[start + i], i);
-    }
-    for(size_t i = first; i < particlesNum; i++)
-    {
-        writer(this->particles[i - first], i);
-    }
-    std::atomic_thread_fence(std::memory_order_release);
-    this->tail = localTail + particlesNum;
-    this->PublishLocalQueueCounter();
-}
-
-template<typename T, typename Grid>
-void RankHandler<T, Grid>::AppendLocalParticles(const MCParticle *particles, size_t particlesNum)
-{
-    this->AppendLocalParticles(particlesNum, [particles](MCParticle &destination, size_t index)
-    {
-        destination = particles[index];
-    });
 }
 
 template<typename T, typename Grid>
 void RankHandler<T, Grid>::Reallocate(double factor, size_t requiredBuffSize)
 {
-    if(this->fixedStepActive)
-        throw std::runtime_error("RankHandler::Reallocate during fixed transport step");
 #ifdef MEMORY_DEBUG
     memory_debug::check_system_memory("RankHandler::Reallocate");
 #endif
@@ -648,8 +578,6 @@ bool RankHandler<T, Grid>::UsesAsyncReallocation(void) const
 template<typename T, typename Grid>
 ReallocationMetadata RankHandler<T, Grid>::LocalReallocate(double factor)
 {
-    if(this->fixedStepActive)
-        throw std::runtime_error("RankHandler::LocalReallocate during fixed transport step");
     if(not this->UsesAsyncReallocation())
     {
         throw std::runtime_error("RankHandler::LocalReallocate is only supported for native RDMA backends");
@@ -706,8 +634,6 @@ ReallocationMetadata RankHandler<T, Grid>::LocalReallocate(double factor)
 template<typename T, typename Grid>
 void RankHandler<T, Grid>::UpdatePeerRemoteInfo(const ReallocationMetadata &metadata)
 {
-    if(this->fixedStepActive)
-        throw std::runtime_error("RankHandler: late resize metadata during fixed transport step");
     if(this->size_internal <= 1)
     {
         return;
@@ -748,105 +674,8 @@ void RankHandler<T, Grid>::DeregisterSendSource(uint64_t handle)
 }
 
 template<typename T, typename Grid>
-void RankHandler<T, Grid>::BeginFixedStep()
-{
-    if(this->fixedStepActive or this->size_internal != 2 or
-       this->reallocationAgent->IsPendingReallocation(this->peer_rank_world) or
-       not this->LocalEmpty())
-    {
-        throw std::runtime_error("RankHandler: invalid fixed-step entry");
-    }
-    this->RefreshPeerBufferInfo();
-    uint64_t counters[2] = {};
-    this->lengths_agent->Get(counters, 2, this->other_rank, HEAD_INDEX);
-    // No rank can send yet, so the entire snapshot is stable.
-    if(counters[0] != 0 or counters[1] != 0 or this->peer_buffsize == 0)
-    {
-        throw std::runtime_error("RankHandler: fixed step requires a reset peer queue");
-    }
-    this->producerTail = this->cachedHead = 0;
-    this->nextPeerCapacity = this->peer_buffsize;
-    this->fixedStepActive = true;
-}
-
-template<typename T, typename Grid>
-void RankHandler<T, Grid>::EndFixedStep()
-{
-    if(not this->fixedStepActive or not this->LocalEmpty())
-    {
-        throw std::runtime_error("RankHandler: fixed step ended with pending receives");
-    }
-    // Every prefix transfer completes payload and tail remotely before return.
-    this->fixedStepActive = false;
-}
-
-template<typename T, typename Grid>
-size_t RankHandler<T, Grid>::TransferParticlePrefix(const MCParticle *particles, size_t count,
-                                                    uint32_t source_lkey)
-{
-    if(not this->fixedStepActive)
-    {
-        throw std::runtime_error("RankHandler: prefix transfer outside fixed step");
-    }
-    if(count == 0) return 0;
-    if(particles == nullptr) throw std::runtime_error("RankHandler: null prefix source");
-    size_t available = this->peer_buffsize - static_cast<size_t>(this->producerTail - this->cachedHead);
-    if(count > available)
-    {
-        this->lengths_agent->Get(&this->cachedHead, 1, this->other_rank, HEAD_INDEX);
-        if(this->cachedHead > this->producerTail or
-           this->producerTail - this->cachedHead > this->peer_buffsize)
-            throw std::runtime_error("RankHandler: invalid fixed queue credits");
-        available = this->peer_buffsize - static_cast<size_t>(this->producerTail - this->cachedHead);
-        if(count > available)
-        {
-            // Bound the demand sample to twice the current capacity; the
-            // engine applies a configurable allocation ceiling next step.
-            const size_t extra = std::min(count - available, this->peer_buffsize);
-            if(extra <= std::numeric_limits<size_t>::max() - this->peer_buffsize)
-                this->nextPeerCapacity = std::max(this->nextPeerCapacity, this->peer_buffsize + extra);
-        }
-    }
-    const size_t sent = std::min(count, available);
-    if(sent == 0) return 0;
-#ifdef STORM_DEBUG
-    for(size_t i = 0; i < sent; ++i)
-        if(particles[i].nextRank != this->peer_rank_world)
-            throw std::runtime_error("RankHandler: fixed prefix has the wrong destination");
-#endif
-    if(sent > std::numeric_limits<uint64_t>::max() - this->producerTail)
-    {
-        throw std::runtime_error("RankHandler: fixed queue tail overflow");
-    }
-    const size_t start = static_cast<size_t>(this->producerTail % this->peer_buffsize);
-    const size_t first = std::min(sent, this->peer_buffsize - start);
-    this->particles_agent->Put(particles, first, this->other_rank, start, false, source_lkey);
-    if(first < sent)
-    {
-        this->particles_agent->Put(particles + first, sent - first, this->other_rank, 0, false, source_lkey);
-    }
-    // Retain the conservative publication protocol on all providers. The
-    // source registration and allocation remain owned until this returns.
-    this->particles_agent->QuiesceTarget(this->other_rank);
-    const uint64_t newTail = this->producerTail + sent;
-    this->lengths_agent->Put(&newTail, 1, this->other_rank, TAIL_INDEX, true);
-    this->producerTail = newTail;
-    return sent;
-}
-
-template<typename T, typename Grid>
-bool RankHandler<T, Grid>::TransferParticles(const std::vector<MCParticle> &particles)
-{
-    return this->TransferParticles(particles.data(), particles.size(), 0);
-}
-
-template<typename T, typename Grid>
 bool RankHandler<T, Grid>::TransferParticles(const MCParticle *particles, size_t particlesNum, uint32_t source_lkey)
 {
-    if(this->fixedStepActive)
-    {
-        throw std::runtime_error("RankHandler: legacy transfer during fixed transport step");
-    }
     size_t Np = particlesNum;
     if(particles == nullptr or particlesNum == 0)
     {
@@ -983,9 +812,17 @@ bool RankHandler<T, Grid>::TransferParticles(const MCParticle *particles, size_t
         this->lengths_agent->Put(&newTail, 1, this->other_rank, TAIL_INDEX, true);
         this->remoteListMutex->Unlock();
     }
-    else
+    else // a pair of one rank: append to the own queue
     {
-        this->AppendLocalParticles(particles, Np);
+        const size_t queued = this->LocalSize();
+        if(queued + Np > this->buffsize)
+        {
+            this->Reallocate(1.5, queued + Np);
+        }
+        this->CopyRing(this->tail, Np, this->buffsize, const_cast<MCParticle*>(particles), true);
+        std::atomic_thread_fence(std::memory_order_release);
+        this->tail = this->tail + Np;
+        this->PublishLocalQueueCounter();
     }
     return true;
 }

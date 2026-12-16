@@ -28,6 +28,12 @@ public:
         (void)outsidePointIndex;
         return DDMCBoundaryFaceBehavior::ReflectingRigid;
     }
+
+    // Every face reflects where the transport runs, as apply() does
+    DeviceBoundaryFaceBehavior getDeviceBoundaryFaceBehavior(size_t, size_t, size_t) const override
+    {
+        return DeviceBoundaryFaceBehavior::ReflectingRigid;
+    }
 };
 
 template<typename T, typename Grid>

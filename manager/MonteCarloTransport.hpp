@@ -23,17 +23,6 @@ MonteCarloManager<T, Grid, Physics>::MonteCarloManager(
 }
 
 template<typename T, typename Grid, typename Physics>
-void MonteCarloManager<T, Grid, Physics>::AddParticles(const std::vector<MCParticle> &particles)
-{
-    if(particles.empty())
-    {
-        return;
-    }
-    std::vector<MCParticle> initialized(particles);
-    this->AddParticles(std::move(initialized));
-}
-
-template<typename T, typename Grid, typename Physics>
 void MonteCarloManager<T, Grid, Physics>::AddParticles(std::vector<MCParticle> &&particles)
 {
     if(particles.empty())
@@ -41,16 +30,6 @@ void MonteCarloManager<T, Grid, Physics>::AddParticles(std::vector<MCParticle> &
         return;
     }
     size_t const particlesNum = particles.size();
-    this->StampNewParticles(particles);
-    this->engine->AppendLocal(std::move(particles));
-
-    this->localDecrementAmount -= static_cast<CompletionCounter>(particlesNum);
-}
-
-template<typename T, typename Grid, typename Physics>
-void MonteCarloManager<T, Grid, Physics>::StampNewParticles(std::vector<MCParticle> &particles)
-{
-    size_t particlesNum = particles.size();
     size_t firstID = this->myIDCounter;
     this->myIDCounter += particles.size();
 
@@ -92,6 +71,8 @@ void MonteCarloManager<T, Grid, Physics>::StampNewParticles(std::vector<MCPartic
         }
 #endif // STORM_DEBUG
     }
+    this->engine->AppendLocal(std::move(particles));
+    this->localDecrementAmount -= static_cast<CompletionCounter>(particlesNum);
 }
 
 template<typename T, typename Grid, typename Physics>
@@ -162,16 +143,6 @@ void MonteCarloManager<T, Grid, Physics>::StageLocalParticlesForDevice(std::vect
     }
     std::vector<MCParticle>().swap(particles);
 }
-template<typename T, typename Grid, typename Physics>
-void MonteCarloManager<T, Grid, Physics>::PrintMemoryDiagnostics(size_t initial, size_t generated)
-{
-    if(rankWorld == 0)
-    {
-        std::cout << "Communication memory on rank 0: " << engine->MemoryBytes()
-                  << " bytes; starting local particles: " << initial + generated << std::endl;
-    }
-}
-
 // Applies one physics event to a particle. This is the single copy of the
 // transport/communication policy used by both host and device completion
 // paths.
@@ -179,14 +150,9 @@ template<typename T, typename Grid, typename Physics>
 typename MonteCarloManager<T, Grid, Physics>::TransportEventAction
 MonteCarloManager<T, Grid, Physics>::ApplyTransportEvent(MCParticle &particle,
                                                              const MonteCarloFunctionality &functionality,
-                                                             rank_t bufferRank, size_t particleIndex,
                                                              MonteCarloStepFinalData &stepData,
-                                                             const TransportStepContext &context)
+                                                             [[maybe_unused]] const TransportStepContext &context)
 {
-    (void)bufferRank;
-    (void)particleIndex;
-    (void)context;
-
     if(functionality.change == MonteCarloParticleStatus::CELL_MOVE)
     {
         size_t nextCellIndex = functionality.nextCellIndex;
@@ -346,8 +312,8 @@ MonteCarloManager<T, Grid, Physics>::ApplyTransportEvent(MCParticle &particle,
             particle.sentByRank = this->rankWorld;
             particle.ghostIndex = nextCellIndex;
             particle.newCellValue = this->grid.GetMeshPoint(nextCellIndex);
-            particle.particleIndexInLastRank = particleIndex;
-            particle.particleTHInLastRank = particleIndex;
+            particle.particleIndexInLastRank = context.particleIndex;
+            particle.particleTHInLastRank = context.particleIndex;
             particle.nextRank = otherRank;
             if(particle.nextRank == this->rankWorld)
             {
@@ -360,9 +326,7 @@ MonteCarloManager<T, Grid, Physics>::ApplyTransportEvent(MCParticle &particle,
             }
 #endif // STORM_DEBUG
 
-            particle.sent = true;
             particle.cellIndex = neighborIndexInRank;
-            particle.sent = false;
             this->engine->Send(otherRank, particle);
             return TransportEventAction::Finished;
         }
@@ -392,114 +356,152 @@ MonteCarloManager<T, Grid, Physics>::ApplyTransportEvent(MCParticle &particle,
 }
 
 template<typename T, typename Grid, typename Physics>
-wave::WaveTransport &MonteCarloManager<T, Grid, Physics>::WaveTransport()
+wave::WaveTransport<T> &MonteCarloManager<T, Grid, Physics>::WaveTransport()
 {
     if(not this->waveTransport)
     {
-        this->waveTransport = std::make_unique<wave::WaveTransport>(
+        this->waveTransport = std::make_unique<wave::WaveTransport<T>>(
             this->config.waveMaxInnerSteps, this->config.localTransportBatchSize);
     }
     return *this->waveTransport;
 }
 
+/* One round of the wave transport: the particles that arrived join the pool (those queued in GPU memory are read
+   there; the others, detached on the host, are uploaded), a wave advances the pool, and the particles that left the
+   wave are counted, handled by the host, or sent to their ranks. Census particles stay in the pool's census until Comb;
+   survivors keep transporting. */
 template<typename T, typename Grid, typename Physics>
-void MonteCarloManager<T, Grid, Physics>::IngestWaveParticles(std::vector<MCParticle> &arrivals)
+void MonteCarloManager<T, Grid, Physics>::TransportOnDevice(MonteCarloStepFinalData &stepData)
 {
-    this->WaveTransport();
-    for(MCParticle &particle : arrivals)
-    {
-        if(particle.sent)
-        {
-            particle.location = (1 - MONTECARLO_EPSILON) * particle.location + MONTECARLO_EPSILON * this->grid.GetMeshPoint(particle.cellIndex);
-            particle.sent = false;
-        }
-    }
+    wave::WaveTransport<T> &transport = this->WaveTransport();
+    transport.EnablePrivateEnergyTallies();
+    // A rebalance's census leaving for its cells' ranks (RemapPendingCensus) goes in the first round
+    this->SendRoutedParticles();
 
-    this->waveTransport->EnablePrivateEnergyTallies();
-    const std::size_t incoming = arrivals.size();
-    const std::chrono::steady_clock::time_point packStart = std::chrono::steady_clock::now();
-    this->gpuIngestCount += incoming;
-    this->waveTransport->Ingest(arrivals);
-    this->gpuPackSeconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - packStart).count();
+    const std::chrono::steady_clock::time_point mergeStart = std::chrono::steady_clock::now();
+    std::vector<MCParticle> &arrivals = this->mergedParticleBuffer;
     arrivals.clear();
-}
-
-template<typename T, typename Grid, typename Physics>
-void MonteCarloManager<T, Grid, Physics>::CollectHostParticlesForDevice(std::vector<MCParticle> &arrivals)
-{
-    arrivals.clear();
-    const size_t handlerCount = static_cast<size_t>(this->sizeWorld);
-    for(size_t rank = 0; rank < handlerCount; ++rank)
+    // The first batch keeps its storage; the others are appended to it
+    const auto append = [&arrivals](std::vector<MCParticle> &batch)
     {
-        std::vector<MCParticle> &deferred = this->detachedRankParticles[rank];
-        if(not deferred.empty())
-        {
-            if(arrivals.empty())
-                arrivals.swap(deferred);
-            else
-                arrivals.insert(arrivals.end(), std::make_move_iterator(deferred.begin()), std::make_move_iterator(deferred.end()));
-            deferred.clear();
-        }
-
-        if(this->engine->LocalSize(rank) == 0)
-        {
-            continue;
-        }
-        // Detach transfers ownership. Keep the first queue's storage directly;
-        // only additional queues need to be merged into the arrival array.
         if(arrivals.empty())
+            arrivals.swap(batch);
+        else
+            arrivals.insert(arrivals.end(), batch.begin(), batch.end());
+        batch.clear();
+    };
+    for(size_t rank = 0; rank < static_cast<size_t>(this->sizeWorld); ++rank)
+    {
+        append(this->detachedRankParticles[rank]);
+        const auto ingestInPlace = [this, &transport](const MCParticle *queued, size_t count)
         {
-            this->engine->Detach(rank, arrivals);
+            this->gpuIngestCount += count;
+            transport.IngestQueued(queued, count);
+        };
+        if(this->engine->LocalSize(rank) == 0 or this->engine->ConsumeInPlace(static_cast<rank_t>(rank), ingestInPlace))
+        {
             continue;
         }
-        this->mergeScratchBuffer.clear();
         this->engine->Detach(rank, this->mergeScratchBuffer);
-        arrivals.insert(arrivals.end(), std::make_move_iterator(this->mergeScratchBuffer.begin()), std::make_move_iterator(this->mergeScratchBuffer.end()));
-        this->mergeScratchBuffer.clear();
+        append(this->mergeScratchBuffer);
     }
+    this->loopMergeSeconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - mergeStart).count();
+
+    const std::chrono::steady_clock::time_point packStart = std::chrono::steady_clock::now();
+    this->gpuIngestCount += arrivals.size();
+    transport.Ingest(arrivals);
+    arrivals.clear();
+    this->gpuPackSeconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - packStart).count();
+    if(transport.ActiveCount() == 0)
+    {
+        return;
+    }
+
+    wave::CompletedBatch<T> completed = transport.AdvanceWave(this->physics->GetWaveTransportViews());
+    this->gpuDeviceSeconds += completed.deviceSeconds;
+    this->gpuCopyBackSeconds += completed.copyBackSeconds;
+    this->gpuLaunchCount += completed.launchCount;
+    this->gpuParticleCount += completed.launchedParticles;
+    this->gpuPhysicsStepCount += completed.physicsSteps;
+    // Census and removed particles end their transport this step; split copies begin theirs
+    this->localDecrementAmount += static_cast<CompletionCounter>(completed.censusCount + completed.removedCount);
+    this->localDecrementAmount -= static_cast<CompletionCounter>(completed.createdParticles);
+    this->dynamicallyAdded += completed.createdParticles;
+    this->allStepsCounter += completed.censusSteps + completed.removedSteps;
+    this->gpuElidedRemovalCount += completed.removedCount;
+    stepData.leavingCount += completed.escapedCount;
+    this->progressRemovedCount += completed.escapedCount;
+    this->ApplyWaveCompletions(completed, stepData);
+    this->SendRoutedParticles();
 }
 
-// Ingest host arrivals into the resident device pool, advance one wave, and
-// apply host policy only to packets that left the GCD (rank hops, HostOnly,
-// REMOVE). DONE stays on device until Comb; survivors keep transporting.
 template<typename T, typename Grid, typename Physics>
-bool MonteCarloManager<T, Grid, Physics>::TransportResidentOnDevice(std::vector<MCParticle> &arrivals, MonteCarloStepFinalData &stepData, bool &isEmpty)
+void MonteCarloManager<T, Grid, Physics>::UploadGhostRoutes()
 {
-    if constexpr(not wave::HasWaveTransport<Physics>::value)
-    {
-        return false;
-    }
-    else
+    if constexpr(wave::HasWaveTransport<Physics>::value)
     {
         if(not this->physics->UsesWaveTransport())
         {
-            return false;
+            return;
         }
-        this->IngestWaveParticles(arrivals);
-
-        if(this->waveTransport->ActiveCount() == 0)
+        // Debug builds (whose checks run on the host) keep the host's routing, and so do the ghosts beyond a periodic
+        // boundary (the host wraps what crosses it)
+        std::vector<wave::GhostRoute<T>> routes;
+        std::vector<rank_t> ranks;
+#ifndef STORM_DEBUG
+        if(this->engine->SendsInPlace() and not this->ranksGhostMap.empty())
         {
-            return true;
+            routes.resize(this->ranksGhostMap.rbegin()->first + 1 - this->nCells);
+            std::vector<std::uint32_t> neighborOf(static_cast<size_t>(this->sizeWorld), wave::GhostRoute<T>::none);
+            for(const auto &[ghost, owner] : this->ranksGhostMap)
+            {
+                const auto [rank, cellIndex] = owner;
+                T wrapped = this->grid.GetMeshPoint(ghost);
+                this->grid.WrapPeriodicPoint(wrapped);
+                if(abs(wrapped - this->grid.GetMeshPoint(ghost)) > 0.0)
+                {
+                    continue;
+                }
+                std::uint32_t &neighbor = neighborOf[static_cast<size_t>(rank)];
+                if(neighbor == wave::GhostRoute<T>::none)
+                {
+                    neighbor = static_cast<std::uint32_t>(ranks.size());
+                    ranks.push_back(rank);
+                }
+                wave::GhostRoute<T> &route = routes[ghost - this->nCells];
+                route.neighbor = neighbor;
+                route.cellIndex = static_cast<cell_index_t>(cellIndex);
+                route.meshPoint = this->grid.GetMeshPoint(ghost);
+            }
         }
-
-        isEmpty = false;
-        wave::CompletedBatch completed = this->waveTransport->AdvanceWave(this->physics->GetWaveTransportViews());
-        this->gpuDeviceSeconds += completed.deviceSeconds;
-        this->gpuCopyBackSeconds += completed.copyBackSeconds;
-        this->gpuLaunchCount += completed.launchCount;
-        this->gpuParticleCount += completed.launchedParticles;
-        this->gpuPhysicsStepCount += completed.physicsSteps;
-        this->localDecrementAmount += static_cast<CompletionCounter>(completed.censusCount);
-        this->localDecrementAmount -= static_cast<CompletionCounter>(completed.createdParticles);
-        this->dynamicallyAdded += completed.createdParticles;
-        this->allStepsCounter += completed.censusSteps;
-        this->ApplyWaveCompletions(completed, stepData);
-        return true;
+#endif // STORM_DEBUG
+        this->WaveTransport().SetGhostRoutes(routes, std::move(ranks));
     }
 }
 
 template<typename T, typename Grid, typename Physics>
-void MonteCarloManager<T, Grid, Physics>::ApplyWaveCompletions(wave::CompletedBatch &completed, MonteCarloStepFinalData &stepData)
+void MonteCarloManager<T, Grid, Physics>::SendRoutedParticles()
+{
+    const size_t routed = this->waveTransport->RoutedCount();
+    if(routed == 0)
+    {
+        return;
+    }
+    const wave::OutboundBatch outbound = this->waveTransport->GroupOutbound(
+        this->rankWorld, static_cast<particle_id_t>(this->myIDCounter), this->engine->Outbox(routed));
+    this->myIDCounter += outbound.assignedIDs;
+    const std::vector<rank_t> &ranks = this->waveTransport->RouteRanks();
+    for(size_t k = 0; k < ranks.size(); ++k)
+    {
+        if(outbound.offsets[k + 1] > outbound.offsets[k])
+        {
+            this->engine->SendOutbox(ranks[k], outbound.offsets[k], outbound.offsets[k + 1] - outbound.offsets[k]);
+        }
+    }
+}
+
+template<typename T, typename Grid, typename Physics>
+void MonteCarloManager<T, Grid, Physics>::ApplyWaveCompletions(wave::CompletedBatch<T> &completed, MonteCarloStepFinalData &stepData)
 {
     const VOLT::Region profileRegion("storm/host_events");
     if(completed.terminals.empty() and completed.fallbacks.empty() and completed.remotes.empty())
@@ -507,7 +509,7 @@ void MonteCarloManager<T, Grid, Physics>::ApplyWaveCompletions(wave::CompletedBa
         return;
     }
 
-    const TransportStepContext context;
+    const TransportStepContext context{};
     std::vector<MCParticle> bounced;
     const std::chrono::steady_clock::time_point hostEventStart = std::chrono::steady_clock::now();
     auto ensureHostIdentity = [this](MCParticle &particle)
@@ -521,9 +523,9 @@ void MonteCarloManager<T, Grid, Physics>::ApplyWaveCompletions(wave::CompletedBa
         }
     };
 
-    auto processFallbacks = [this, &stepData, &context, &bounced, &ensureHostIdentity](const wave::CompletedTransportSpan span)
+    auto processFallbacks = [this, &stepData, &context, &bounced, &ensureHostIdentity](const wave::CompletedTransportSpan<T> span)
     {
-        for(const wave::CompletedTransport &transported : span)
+        for(const wave::CompletedTransport<T> &transported : span)
         {
             if(transported.result.error != wave::TransportError::HostFallback)
             {
@@ -532,13 +534,12 @@ void MonteCarloManager<T, Grid, Physics>::ApplyWaveCompletions(wave::CompletedBa
                 eo.addEntry("Transport error", static_cast<int>(transported.result.error));
                 throw eo;
             }
-            MCParticle particle;
-            wave::UnpackParticle(transported.particle, transported.cold, particle);
+            MCParticle particle = transported.particle;
             ensureHostIdentity(particle);
             std::vector<MCParticle> particlesToAdd;
             MonteCarloFunctionality functionality = this->physics->step(particle, particlesToAdd);
             if(functionality.change == MonteCarloParticleStatus::NO_CELL_MOVE or
-               this->ApplyTransportEvent(particle, functionality, this->rankWorld, 0, stepData, context) == TransportEventAction::Continue)
+               this->ApplyTransportEvent(particle, functionality, stepData, context) == TransportEventAction::Continue)
             {
                 bounced.push_back(std::move(particle));
             }
@@ -552,9 +553,9 @@ void MonteCarloManager<T, Grid, Physics>::ApplyWaveCompletions(wave::CompletedBa
         }
     };
 
-    auto processOrdinary = [this, &stepData, &context, &bounced, &ensureHostIdentity](const wave::CompletedTransportSpan span)
+    auto processOrdinary = [this, &stepData, &context, &bounced, &ensureHostIdentity](const wave::CompletedTransportSpan<T> span)
     {
-        for(const wave::CompletedTransport &transported : span)
+        for(const wave::CompletedTransport<T> &transported : span)
         {
             if(transported.result.error != wave::TransportError::None)
             {
@@ -565,19 +566,10 @@ void MonteCarloManager<T, Grid, Physics>::ApplyWaveCompletions(wave::CompletedBa
                 throw eo;
             }
 
-            if(transported.result.step.change == MonteCarloParticleStatus::REMOVE)
-            {
-                this->allStepsCounter += transported.particle.steps;
-                this->localDecrementAmount += 1;
-                ++this->gpuElidedRemovalCount;
-                continue;
-            }
-
-            MCParticle particle;
-            wave::UnpackParticle(transported.particle, transported.cold, particle);
+            MCParticle particle = transported.particle;
             ensureHostIdentity(particle);
             if(transported.result.step.change == MonteCarloParticleStatus::NO_CELL_MOVE or
-               this->ApplyTransportEvent(particle, transported.result.step, this->rankWorld, 0, stepData, context) == TransportEventAction::Continue)
+               this->ApplyTransportEvent(particle, transported.result.step, stepData, context) == TransportEventAction::Continue)
             {
                 bounced.push_back(std::move(particle));
             }
@@ -603,7 +595,7 @@ void MonteCarloManager<T, Grid, Physics>::DrainDeviceCensus(MonteCarloStepFinalD
     {
         return;
     }
-    wave::CompletedBatch census = this->waveTransport->FlushPendingCensus();
+    wave::CompletedBatch<T> census = this->waveTransport->FlushPendingCensus();
     if(census.census.empty())
     {
         return;
@@ -611,8 +603,7 @@ void MonteCarloManager<T, Grid, Physics>::DrainDeviceCensus(MonteCarloStepFinalD
     stepData.remaining.reserve(stepData.remaining.size() + census.census.size());
     for(std::size_t i = 0; i < census.census.size(); ++i)
     {
-        MCParticle particle;
-        wave::UnpackParticle(census.census.packets[i], census.census.cold[i], particle);
+        MCParticle particle = census.census.packets[i];
         if(particle.id == std::numeric_limits<particle_id_t>::max())
         {
 #ifdef STORM_WITH_MPI
@@ -625,453 +616,296 @@ void MonteCarloManager<T, Grid, Physics>::DrainDeviceCensus(MonteCarloStepFinalD
 }
 
 template<typename T, typename Grid, typename Physics>
-bool MonteCarloManager<T, Grid, Physics>::TransportWaveBatch(std::vector<MCParticle> &localParticles,
-                                                                     rank_t bufferRank,
-                                                                     MonteCarloStepFinalData &stepData,
-                                                                     bool &isEmpty)
+bool MonteCarloManager<T, Grid, Physics>::HandleAll(MonteCarloStepFinalData &stepData)
 {
-    return this->TransportResidentOnDevice(localParticles, stepData, isEmpty);
-}
+    if constexpr(wave::HasWaveTransport<Physics>::value)
+    {
+        if(this->physics->UsesWaveTransport())
+        {
+            this->TransportOnDevice(stepData);
+            return not this->waveTransport->Busy();
+        }
+    }
 
-template<typename T, typename Grid, typename Physics>
-bool MonteCarloManager<T, Grid, Physics>::HandleAll(MonteCarloStepFinalData &stepData, bool fullNeighborSweep)
-{
     std::vector<MCParticle> &particlesToAdd = this->particlesToAdd;
     size_t &progressStepCounter = this->progressStepCounter;
-    std::vector<rank_t> &currentActiveRanks = this->activeRanks;
-    std::vector<rank_t> &nextActiveRankList = this->nextActiveRanks;
-
-    nextActiveRankList.clear();
 #if defined(STORM_DEBUG) && defined(STORM_WITH_MPI)
     ++this->hostTransportVisit;
 #endif
-    bool completedNeighborSweep = true;
-    auto hasDetachedParticles = [this](rank_t rank)
-    {
-        return rank >= 0 and rank < static_cast<rank_t>(this->detachedRankParticles.size()) and
-               not this->detachedRankParticles[static_cast<size_t>(rank)].empty();
-    };
-
-    bool scanForHostTransport = true;
-    if constexpr(wave::HasWaveTransport<Physics>::value)
-    {
-        if(this->physics->UsesWaveTransport())
-        {
-            scanForHostTransport = false;
-        }
-    }
-
-    if((currentActiveRanks.empty() or this->config.fairReceiveScheduling) and scanForHostTransport)
-    {
-        this->activeRankListed.assign(this->sizeWorld, 0);
-        for(rank_t rank : currentActiveRanks) this->activeRankListed[rank] = 1;
-        auto activate = [&](rank_t rank)
-        {
-            if(not this->activeRankListed[rank])
-            {
-                this->activeRankListed[rank] = 1;
-                currentActiveRanks.push_back(rank);
-            }
-        };
-        size_t neighborsNum = this->neighbors.size();
-        if(neighborsNum > 0 and (fullNeighborSweep or this->activeRankScanRemaining == 0))
-        {
-            this->activeRankScanRemaining = neighborsNum;
-            this->activeRankScanCursor %= neighborsNum;
-        }
-        const size_t scanLimit = fullNeighborSweep ? neighborsNum : std::max<size_t>(1, this->config.activeRankScanChunk);
-        size_t scanCount = (neighborsNum == 0) ? 0 : std::min(this->activeRankScanRemaining, std::min(neighborsNum, scanLimit));
-
-        for(size_t scanOffset = 0; scanOffset < scanCount; ++scanOffset)
-        {
-            size_t i = (this->activeRankScanCursor + scanOffset) % neighborsNum;
-            rank_t rank = this->neighbors[i];
-            if(hasDetachedParticles(rank))
-            {
-                activate(rank);
-                continue;
-            }
-            size_t len = this->engine->LocalSize(rank);
-            if(len)
-            {
-                activate(rank);
-            }
-        }
-        if(neighborsNum > 0)
-        {
-            this->activeRankScanCursor = (this->activeRankScanCursor + scanCount) % neighborsNum;
-            assert(this->activeRankScanRemaining >= scanCount);
-            this->activeRankScanRemaining -= scanCount;
-            completedNeighborSweep = (this->activeRankScanRemaining == 0);
-        }
-        {
-            if(hasDetachedParticles(this->rankWorld) or this->engine->LocalSize(this->rankWorld) != 0)
-            {
-                activate(this->rankWorld);
-            }
-        }
-    }
-
-    if(this->config.fairReceiveScheduling and currentActiveRanks.size() > 1)
-        std::rotate(currentActiveRanks.begin(), currentActiveRanks.begin() + 1, currentActiveRanks.end());
     bool isEmpty = true;
-    size_t activeRanksNum = currentActiveRanks.size();
-
-    bool handledDeviceSweep = false;
-    if constexpr(wave::HasWaveTransport<Physics>::value)
+    // The ranks whose particles (this rank's own, or those a neighbor sent) are transported, a batch of each per round,
+    // until none has any left; only then are the queues looked at again (fewer, larger batches)
+    const auto hasParticles = [this](rank_t rank)
     {
-        if(this->physics->UsesWaveTransport())
+        return not this->detachedRankParticles[static_cast<size_t>(rank)].empty() or this->engine->LocalSize(rank) != 0;
+    };
+    if(this->transportRanks.empty())
+    {
+        for(const rank_t rank : this->neighbors)
         {
-            const std::chrono::steady_clock::time_point mergeStart = std::chrono::steady_clock::now();
-            std::vector<MCParticle> &arrivals = this->mergedParticleBuffer;
-            this->CollectHostParticlesForDevice(arrivals);
-            this->loopMergeSeconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - mergeStart).count();
-
-            if(this->TransportResidentOnDevice(arrivals, stepData, isEmpty))
+            if(hasParticles(rank))
             {
-                handledDeviceSweep = true;
-                completedNeighborSweep = true;
-                currentActiveRanks.clear();
-                nextActiveRankList.clear();
+                this->transportRanks.push_back(rank);
             }
         }
-    }
-
-    if(not handledDeviceSweep)
-    {
-        for(size_t index = 0; index < activeRanksNum; index++)
+        if(hasParticles(this->rankWorld))
         {
-            rank_t rank = currentActiveRanks[index];
-            std::vector<MCParticle> &deferredParticles = this->detachedRankParticles[static_cast<size_t>(rank)];
-            std::vector<MCParticle> localParticles;
+            this->transportRanks.push_back(this->rankWorld);
+        }
+    }
+    for(const rank_t rank : this->transportRanks)
+    {
+        std::vector<MCParticle> &localParticles = this->detachedRankParticles[static_cast<size_t>(rank)];
+        if(localParticles.empty())
+        {
+            this->engine->Detach(rank, localParticles);
+        }
 
-            if(not deferredParticles.empty())
+        // Transports a particle until it leaves this rank's loop (censused, removed, or sent)
+        auto processParticle = [&](MCParticle &particle, [[maybe_unused]] size_t particleIndex)
+        {
+            try
             {
-                localParticles.swap(deferredParticles);
-            }
-            else
-            {
-                this->engine->Detach(rank, localParticles);
-            }
-
-            if(this->TransportWaveBatch(localParticles, rank, stepData, isEmpty))
-            {
-                if(not localParticles.empty())
-                {
-                    assert(deferredParticles.empty());
-                    deferredParticles.swap(localParticles);
-                }
-                continue;
-            }
-
-            size_t eventsRemaining = this->config.fairReceiveScheduling ?
-                std::max<size_t>(1, this->config.localTransportEventBudget) : std::numeric_limits<size_t>::max();
-            auto processParticle = [&](MCParticle &particle, size_t particleIndex)
-            {
-                bool removeCurrent = false;
-                bool debug = false;
-
-                try
-                {
 #if defined(STORM_DEBUG) && defined(STORM_WITH_MPI)
-                    if(particle.lastSeen == this->hostTransportVisit and particle.lastSeenRank == this->rankWorld)
+                if(particle.lastSeen == this->hostTransportVisit and particle.lastSeenRank == this->rankWorld)
+                {
+                    STORMError eo("Particle was already handled in this transport pass");
+                    eo.addEntry("My Rank", this->rankWorld);
+                    eo.addEntry("Particle", particle);
+                    eo.addEntry("Iteration", this->iteration);
+                    eo.addEntry("In Rank Buffer (1)", particle.lastSeenRankBuf);
+                    eo.addEntry("In List Index (1)", particle.lastSeenIndex);
+                    eo.addEntry("In Rank Buffer (2)", rank);
+                    eo.addEntry("In List Index (2)", particleIndex);
+                    throw eo;
+                }
+                particle.lastSeen = this->hostTransportVisit;
+                particle.lastSeenRankBuf = rank;
+                particle.lastSeenRank = this->rankWorld;
+                particle.lastSeenIndex = particleIndex;
+#endif // STORM_DEBUG
+
+                isEmpty = false;
+                constexpr size_t communicationProgressInterval = 1024;
+                constexpr size_t stuckParticleWarnInterval = 256 * 1024;
+                while(true)
+                {
+                    ++progressStepCounter;
+                    if((progressStepCounter % communicationProgressInterval) == 0)
                     {
-                        STORMError eo("Particle was already handled in this transport pass");
-                        eo.addEntry("My Rank", this->rankWorld);
+                        // Histories in opaque material can outlast an entire
+                        // batch. Progress queued sends and reallocations as
+                        // well as completion queues while they are running.
+                        this->engine->Progress();
+                        this->engine->Flush(false);
+                    }
+                    if((progressStepCounter % stuckParticleWarnInterval) == 0 && particle.steps > 100000)
+                    {
+                        std::cerr << "[StuckParticle] rank=" << this->rankWorld
+                                  << " localPts=" << this->grid.GetPointNo()
+                                  << " " << particle
+                                  << " freq=" << particle.frequency
+                                  << " w/w0=" << (particle.initialWeight > 0 ? particle.weight / particle.initialWeight : 0.0) << std::endl;
+                        std::string accelInfo = this->physics->getAccelerationDebugInfo(particle.cellIndex, particle.frequency);
+                        if(!accelInfo.empty())
+                        {
+                            std::cerr << accelInfo << std::endl;
+                        }
+                        std::cerr << std::endl;
+                    }
+
+                    particle.steps++;
+                    this->cellsStepsCounters[particle.cellIndex]++;
+
+#if defined(STORM_DEBUG) && defined(STORM_WITH_MPI)
+                    if(particle.cellIndex >= this->nCells)
+                    {
+                        STORMError eo("Particle has invalid cell index (ghost)");
                         eo.addEntry("Particle", particle);
-                        eo.addEntry("Iteration", this->iteration);
-                        eo.addEntry("In Rank Buffer (1)", particle.lastSeenRankBuf);
-                        eo.addEntry("In List Index (1)", particle.lastSeenIndex);
-                        eo.addEntry("In Rank Buffer (2)", rank);
-                        eo.addEntry("In List Index (2)", particleIndex);
+                        eo.addEntry("Cell Index", particle.cellIndex);
+                        eo.addEntry("Rank", this->rankWorld);
+                        eo.addEntry("Buffer of Rank", rank);
                         throw eo;
                     }
-                    particle.lastSeen = this->hostTransportVisit;
-                    particle.lastSeenRankBuf = rank;
-                    particle.lastSeenRank = this->rankWorld;
-                    particle.lastSeenIndex = particleIndex;
-#endif // STORM_DEBUG
-
-                    isEmpty = false;
-                    constexpr size_t communicationProgressInterval = 1024;
-                    constexpr size_t stuckParticleWarnInterval = 256 * 1024;
-                    while(true)
+                    if(particle.removedFromRank)
                     {
-                        // Suspend only between complete physics/events. Keep
-                        // the particle, RNG state and remaining time in place.
-                        if(eventsRemaining == 0) return false;
-                        --eventsRemaining;
-                        ++progressStepCounter;
-                        if((progressStepCounter % communicationProgressInterval) == 0)
+                        STORMError eo("Particle was removed from rank, but still in the list");
+                        eo.addEntry("Particle", particle);
+                        eo.addEntry("Rank", this->rankWorld);
+                        eo.addEntry("Buffer of Rank", rank);
+                        throw eo;
+                    }
+                    if(not particle.checkedHere)
+                    {
+                        if(particle.nextRank != this->rankWorld)
                         {
-                            // Histories in opaque material can outlast an entire
-                            // batch. Progress queued sends and reallocations as
-                            // well as completion queues while they are running.
-                            this->engine->Progress();
-                            this->engine->Flush(false);
-                        }
-                        if((progressStepCounter % stuckParticleWarnInterval) == 0 && particle.steps > 100000)
-                        {
-                            std::cerr << "[StuckParticle] rank=" << this->rankWorld
-                                      << " localPts=" << this->grid.GetPointNo()
-                                      << " " << particle
-                                      << " freq=" << particle.frequency
-                                      << " w/w0=" << (particle.initialWeight > 0 ? particle.weight / particle.initialWeight : 0.0) << std::endl;
-                            if(this->progressCellsPtr && particle.cellIndex < this->nCells)
-                            {
-                                std::cerr << " cellIndex=" << particle.cellIndex << std::endl;
-                            }
-                            std::string accelInfo = this->physics->getAccelerationDebugInfo(particle.cellIndex, particle.frequency);
-                            if(!accelInfo.empty())
-                            {
-                                std::cerr << accelInfo << std::endl;
-                            }
-                            std::cerr << std::endl;
-                        }
-
-                        particle.steps++;
-                        this->cellsStepsCounters[particle.cellIndex]++;
-
-#if defined(STORM_DEBUG) && defined(STORM_WITH_MPI)
-                        if(particle.cellIndex >= this->nCells)
-                        {
-                            STORMError eo("Particle has invalid cell index (ghost)");
+                            STORMError eo("Particle Arrived to a Wrong Rank After Transfer");
                             eo.addEntry("Particle", particle);
-                            eo.addEntry("Cell Index", particle.cellIndex);
-                            eo.addEntry("Rank", this->rankWorld);
-                            eo.addEntry("Buffer of Rank", rank);
+                            eo.addEntry("Origin", particle.sentByRank);
+                            eo.addEntry("Particle Previous Location", particle.previousLocation);
+                            eo.addEntry("Cell Index In Origin (Before Movement)", particle.cellIndexInPrevRank);
+                            eo.addEntry("Expected", particle.nextRank);
+                            eo.addEntry("Got (me)", this->rankWorld);
+                            eo.addEntry("The Particle Index In Last Rank", particle.particleIndexInLastRank);
+                            eo.addEntry("Particle Index In This Rank", particleIndex);
+                            eo.addEntry("The Particle TH In Last Rank", particle.particleTHInLastRank);
+                            eo.addEntry("Particle TH In This Rank", particleIndex);
+                            eo.addEntry("New Cell Index Should Be", particle.cellIndex);
+                            eo.addEntry("New Cell Value Should Be", particle.newCellValue);
                             throw eo;
                         }
-                        if(particle.removedFromRank)
+                        particle.checkedHere = true;
+                        particle.nextRank = std::numeric_limits<rank_t>::max();
+                        particle.removedFromRank = false;
+                        particle.sentByRank = std::numeric_limits<rank_t>::max();
+                    }
+                    if(not this->grid.IsPointInCell(particle.location, particle.cellIndex))
+                    {
+                        const T &declaredCell = this->grid.GetMeshPoint(particle.cellIndex);
+                        size_t containingIdx = this->grid.GetContainingCell(particle.location);
+                        const T &containingCell = this->grid.GetMeshPoint(containingIdx);
+                        if(containingIdx != particle.cellIndex and
+                           not this->grid.IsPointInCell(particle.location, containingIdx))
                         {
-                            STORMError eo("Particle was removed from rank, but still in the list");
+                            STORMError eo("Particle Arrived to a Wrong Rank After Transfer");
+                            eo.addEntry("My Rank", this->rankWorld);
+                            eo.addEntry("Transferred From Rank", rank);
                             eo.addEntry("Particle", particle);
-                            eo.addEntry("Rank", this->rankWorld);
-                            eo.addEntry("Buffer of Rank", rank);
+                            eo.addEntry("Cell Index Transffered From Previous Rank", particle.cellIndexInPrevRank);
+                            eo.addEntry("Ghost Index In Previous Rank", particle.ghostIndex);
+                            eo.addEntry("New Cell Value Should Be", particle.newCellValue);
+                            eo.addEntry("Declared Cell Index", particle.cellIndex);
+                            eo.addEntry("Declared Cell", declaredCell);
+                            eo.addEntry("Declared Cell - Distance", abs(declaredCell - particle.location));
+                            eo.addEntry("Real Containing Cell Index", containingIdx);
+                            eo.addEntry("Real Containing Cell", containingCell);
+                            eo.addEntry("Real Cell - Distance", abs(containingCell - particle.location));
+                            eo.addEntry("Particle Previous Location", particle.previousLocation);
+                            eo.addEntry("Particle Previous Cell Index", particle.cellIndexInPrevRank);
                             throw eo;
                         }
-                        if(not particle.checkedHere)
-                        {
-                            if(particle.nextRank != this->rankWorld)
-                            {
-                                STORMError eo("Particle Arrived to a Wrong Rank After Transfer");
-                                eo.addEntry("Particle", particle);
-                                eo.addEntry("Origin", particle.sentByRank);
-                                eo.addEntry("Particle Previous Location", particle.previousLocation);
-                                eo.addEntry("Cell Index In Origin (Before Movement)", particle.cellIndexInPrevRank);
-                                eo.addEntry("Expected", particle.nextRank);
-                                eo.addEntry("Got (me)", this->rankWorld);
-                                eo.addEntry("The Particle Index In Last Rank", particle.particleIndexInLastRank);
-                                eo.addEntry("Particle Index In This Rank", particleIndex);
-                                eo.addEntry("The Particle TH In Last Rank", particle.particleTHInLastRank);
-                                eo.addEntry("Particle TH In This Rank", particleIndex);
-                                eo.addEntry("New Cell Index Should Be", particle.cellIndex);
-                                eo.addEntry("New Cell Value Should Be", particle.newCellValue);
-                                throw eo;
-                            }
-                            particle.checkedHere = true;
-                            particle.nextRank = std::numeric_limits<rank_t>::max();
-                            particle.removedFromRank = false;
-                            particle.sentByRank = std::numeric_limits<rank_t>::max();
-                        }
-                        if(not this->grid.IsPointInCell(particle.location, particle.cellIndex))
-                        {
-                            const T &declaredCell = this->grid.GetMeshPoint(particle.cellIndex);
-                            size_t containingIdx = this->grid.GetContainingCell(particle.location);
-                            const T &containingCell = this->grid.GetMeshPoint(containingIdx);
-                            if(containingIdx != particle.cellIndex and
-                               not this->grid.IsPointInCell(particle.location, containingIdx))
-                            {
-                                STORMError eo("Particle Arrived to a Wrong Rank After Transfer");
-                                eo.addEntry("My Rank", this->rankWorld);
-                                eo.addEntry("Transferred From Rank", rank);
-                                eo.addEntry("Particle", particle);
-                                eo.addEntry("Cell Index Transffered From Previous Rank", particle.cellIndexInPrevRank);
-                                eo.addEntry("Ghost Index In Previous Rank", particle.ghostIndex);
-                                eo.addEntry("New Cell Value Should Be", particle.newCellValue);
-                                eo.addEntry("Declared Cell Index", particle.cellIndex);
-                                eo.addEntry("Declared Cell", declaredCell);
-                                eo.addEntry("Declared Cell - Distance", abs(declaredCell - particle.location));
-                                eo.addEntry("Real Containing Cell Index", containingIdx);
-                                eo.addEntry("Real Containing Cell", containingCell);
-                                eo.addEntry("Real Cell - Distance", abs(containingCell - particle.location));
-                                eo.addEntry("Particle Previous Location", particle.previousLocation);
-                                eo.addEntry("Particle Previous Cell Index", particle.cellIndexInPrevRank);
-                                throw eo;
-                            }
-                        }
+                    }
 #endif // STORM_DEBUG
-
-                        if(particle.sent)
-                        {
-                            particle.location = (1 - MONTECARLO_EPSILON) * particle.location +
-                                                MONTECARLO_EPSILON * this->grid.GetMeshPoint(particle.cellIndex);
-                            particle.sent = false;
-                        }
 
 #ifdef STORM_DEBUG
-                        T prevLoc = particle.location;
+                    T prevLoc = particle.location;
 #ifdef STORM_WITH_MPI
-                        particle.previousLocation = particle.location;
+                    particle.previousLocation = particle.location;
 #endif
 #endif // STORM_DEBUG
 
-                        if(debug)
-                        {
-                            std::cout << "Before running particle step, particle is " << particle << std::endl;
-                        }
-
 #ifdef STORM_DEBUG
-                        const T beforeStepLocation = particle.location;
-                        const T beforeStepVelocity = particle.velocity;
-                        const dt_t beforeStepTimeLeft = particle.timeLeft;
-                        if(__builtin_expect(this->grid.IsPointOutsideBox(particle.location), 0))
-                        {
-                            auto const [boxLL, boxUR] = this->grid.GetBoxCoordinates();
-                            double relDrift = 0.0;
-                            double maxAxisRelDrift = 0.0;
-                            ComputeBoxDriftDiagnostics(particle.location, boxLL, boxUR, relDrift, maxAxisRelDrift);
+                    const T beforeStepLocation = particle.location;
+                    const T beforeStepVelocity = particle.velocity;
+                    const dt_t beforeStepTimeLeft = particle.timeLeft;
+                    if(__builtin_expect(this->grid.IsPointOutsideBox(particle.location), 0))
+                    {
+                        auto const [boxLL, boxUR] = this->grid.GetBoxCoordinates();
+                        double relDrift = 0.0;
+                        double maxAxisRelDrift = 0.0;
+                        ComputeBoxDriftDiagnostics(particle.location, boxLL, boxUR, relDrift, maxAxisRelDrift);
 
-                            STORMError eo("MonteCarloManager: particle outside box before physics step");
-                            eo.addEntry("Rank", this->rankWorld);
-                            eo.addEntry("Particle before step", particle);
-                            eo.addEntry("Location before step", beforeStepLocation);
-                            eo.addEntry("Velocity before step", beforeStepVelocity);
-                            eo.addEntry("Time left before step", beforeStepTimeLeft);
-                            eo.addEntry("Box lower", boxLL);
-                            eo.addEntry("Box upper", boxUR);
-                            eo.addEntry("Relative drift", relDrift);
-                            eo.addEntry("Max axis relative drift", maxAxisRelDrift);
-                            eo.addEntry("Cell count", this->nCells);
-                            if(particle.cellIndex < this->nCells)
-                            {
-                                eo.addEntry("Cell index", particle.cellIndex);
-                                eo.addEntry("Cell center", this->grid.GetMeshPoint(particle.cellIndex));
-                                eo.addEntry("Inside declared cell before step", this->grid.IsPointInCell(particle.location, particle.cellIndex));
-                            }
-                            throw eo;
+                        STORMError eo("MonteCarloManager: particle outside box before physics step");
+                        eo.addEntry("Rank", this->rankWorld);
+                        eo.addEntry("Particle before step", particle);
+                        eo.addEntry("Location before step", beforeStepLocation);
+                        eo.addEntry("Velocity before step", beforeStepVelocity);
+                        eo.addEntry("Time left before step", beforeStepTimeLeft);
+                        eo.addEntry("Box lower", boxLL);
+                        eo.addEntry("Box upper", boxUR);
+                        eo.addEntry("Relative drift", relDrift);
+                        eo.addEntry("Max axis relative drift", maxAxisRelDrift);
+                        eo.addEntry("Cell count", this->nCells);
+                        if(particle.cellIndex < this->nCells)
+                        {
+                            eo.addEntry("Cell index", particle.cellIndex);
+                            eo.addEntry("Cell center", this->grid.GetMeshPoint(particle.cellIndex));
+                            eo.addEntry("Inside declared cell before step", this->grid.IsPointInCell(particle.location, particle.cellIndex));
                         }
+                        throw eo;
+                    }
 #endif // STORM_DEBUG
 
-                        MonteCarloFunctionality functionality = this->physics->step(particle, particlesToAdd);
+                    MonteCarloFunctionality functionality = this->physics->step(particle, particlesToAdd);
 
 #ifdef STORM_DEBUG
-                        if(__builtin_expect(functionality.change != MonteCarloParticleStatus::REMOVE &&
-                                                functionality.change != MonteCarloParticleStatus::CELL_MOVE &&
-                                                this->grid.IsPointOutsideBox(particle.location),
-                                            0))
-                        {
-                            auto const [boxLL, boxUR] = this->grid.GetBoxCoordinates();
-                            double relDrift = 0.0;
-                            double maxAxisRelDrift = 0.0;
-                            ComputeBoxDriftDiagnostics(particle.location, boxLL, boxUR, relDrift, maxAxisRelDrift);
+                    if(__builtin_expect(functionality.change != MonteCarloParticleStatus::REMOVE &&
+                                            functionality.change != MonteCarloParticleStatus::CELL_MOVE &&
+                                            this->grid.IsPointOutsideBox(particle.location),
+                                        0))
+                    {
+                        auto const [boxLL, boxUR] = this->grid.GetBoxCoordinates();
+                        double relDrift = 0.0;
+                        double maxAxisRelDrift = 0.0;
+                        ComputeBoxDriftDiagnostics(particle.location, boxLL, boxUR, relDrift, maxAxisRelDrift);
 
-                            STORMError eo("MonteCarloManager: physics step moved particle outside the box");
-                            eo.addEntry("Rank", this->rankWorld);
-                            eo.addEntry("Particle after step", particle);
-                            eo.addEntry("Functionality", MonteCarloParticleStatusToString(functionality.change));
-                            eo.addEntry("Next cell index", functionality.nextCellIndex);
-                            eo.addEntry("Location before step", beforeStepLocation);
-                            eo.addEntry("Velocity before step", beforeStepVelocity);
-                            eo.addEntry("Time left before step", beforeStepTimeLeft);
-                            eo.addEntry("Box lower", boxLL);
-                            eo.addEntry("Box upper", boxUR);
-                            eo.addEntry("Relative drift", relDrift);
-                            eo.addEntry("Max axis relative drift", maxAxisRelDrift);
-                            eo.addEntry("Cell count", this->nCells);
-                            if(particle.cellIndex < this->nCells)
-                            {
-                                eo.addEntry("Cell index", particle.cellIndex);
-                                eo.addEntry("Cell center", this->grid.GetMeshPoint(particle.cellIndex));
-                                eo.addEntry("Inside declared cell after step", this->grid.IsPointInCell(particle.location, particle.cellIndex));
-                            }
-                            throw eo;
+                        STORMError eo("MonteCarloManager: physics step moved particle outside the box");
+                        eo.addEntry("Rank", this->rankWorld);
+                        eo.addEntry("Particle after step", particle);
+                        eo.addEntry("Functionality", MonteCarloParticleStatusToString(functionality.change));
+                        eo.addEntry("Next cell index", functionality.nextCellIndex);
+                        eo.addEntry("Location before step", beforeStepLocation);
+                        eo.addEntry("Velocity before step", beforeStepVelocity);
+                        eo.addEntry("Time left before step", beforeStepTimeLeft);
+                        eo.addEntry("Box lower", boxLL);
+                        eo.addEntry("Box upper", boxUR);
+                        eo.addEntry("Relative drift", relDrift);
+                        eo.addEntry("Max axis relative drift", maxAxisRelDrift);
+                        eo.addEntry("Cell count", this->nCells);
+                        if(particle.cellIndex < this->nCells)
+                        {
+                            eo.addEntry("Cell index", particle.cellIndex);
+                            eo.addEntry("Cell center", this->grid.GetMeshPoint(particle.cellIndex));
+                            eo.addEntry("Inside declared cell after step", this->grid.IsPointInCell(particle.location, particle.cellIndex));
                         }
+                        throw eo;
+                    }
 #endif // STORM_DEBUG
 
 #ifdef STORM_WITH_TRACING_HISTORY
-                        particle.recordHistory(particle.cellIndex, static_cast<int>(this->rankWorld), static_cast<int>(functionality.change));
+                    particle.recordHistory(particle.cellIndex, static_cast<int>(this->rankWorld), static_cast<int>(functionality.change));
 #endif // STORM_WITH_TRACING_HISTORY
 
-                        TransportStepContext context;
+                    TransportStepContext context;
 #ifdef STORM_DEBUG
-                        context.beforeStepLocation = beforeStepLocation;
-                        context.beforeStepVelocity = beforeStepVelocity;
-                        context.beforeStepTimeLeft = beforeStepTimeLeft;
-                        context.previousLocation = prevLoc;
+                    context.beforeStepLocation = beforeStepLocation;
+                    context.beforeStepVelocity = beforeStepVelocity;
+                    context.beforeStepTimeLeft = beforeStepTimeLeft;
+                    context.previousLocation = prevLoc;
+                    context.particleIndex = particleIndex;
 #endif // STORM_DEBUG
 
-                        if(this->ApplyTransportEvent(particle, functionality, rank, particleIndex,
-                                                     stepData, context) == TransportEventAction::Finished)
-                        {
-                            removeCurrent = true;
-                            break;
-                        }
+                    if(this->ApplyTransportEvent(particle, functionality, stepData, context) == TransportEventAction::Finished)
+                    {
+                        break;
                     }
                 }
-                catch(STORMError &eo)
-                {
-                    eo.addEntry("Particle list index", particleIndex);
-                    eo.addEntry("Handler rank buffer", rank);
-                    throw eo;
-                }
-
-                assert(removeCurrent);
-                return removeCurrent;
-            };
-            const size_t particleCount = std::min(std::max<size_t>(1, this->config.localTransportBatchSize), localParticles.size());
-            for(size_t processed = 0; processed < particleCount; ++processed)
-            {
-                const size_t particleIndex = localParticles.size() - 1;
-                if(not processParticle(localParticles.back(), particleIndex)) break;
-                localParticles.pop_back();
-                if(eventsRemaining == 0) break;
             }
-
-            if(not localParticles.empty())
+            catch(STORMError &eo)
             {
-                assert(deferredParticles.empty());
-                deferredParticles.swap(localParticles);
+                eo.addEntry("Particle list index", particleIndex);
+                eo.addEntry("Handler rank buffer", rank);
+                throw eo;
             }
-        }
-    }
-
-    if(not handledDeviceSweep)
-    {
-        for(size_t i = 0; i < activeRanksNum; i++)
+        };
+        const size_t particleCount = std::min(std::max<size_t>(1, this->config.localTransportBatchSize), localParticles.size());
+        for(size_t processed = 0; processed < particleCount; ++processed)
         {
-            rank_t rank = currentActiveRanks[i];
-            if(hasDetachedParticles(rank) or this->engine->LocalSize(rank) != 0)
-            {
-                nextActiveRankList.push_back(rank);
-            }
+            processParticle(localParticles.back(), localParticles.size() - 1);
+            localParticles.pop_back();
         }
-        currentActiveRanks.swap(nextActiveRankList);
     }
+    this->transportRanks.erase(std::remove_if(this->transportRanks.begin(), this->transportRanks.end(),
+                                              [&](rank_t rank) { return not hasParticles(rank); }),
+                               this->transportRanks.end());
 
-    if(not isEmpty)
-    {
-        this->activeRankScanRemaining = 0;
-        completedNeighborSweep = false;
-    }
-    if constexpr(wave::HasWaveTransport<Physics>::value)
-    {
-        if(handledDeviceSweep)
-        {
-            completedNeighborSweep = true;
-            const bool deviceBusy = this->waveTransport and this->waveTransport->Busy();
-            isEmpty = not deviceBusy;
-        }
-    }
-    bool toReturn = isEmpty and completedNeighborSweep and particlesToAdd.empty();
     if(not particlesToAdd.empty())
     {
         this->dynamicallyAdded += particlesToAdd.size();
-        this->AddParticles(particlesToAdd);
-        particlesToAdd.clear();
+        this->AddParticles(std::move(particlesToAdd));
+        return false;
     }
-
-    return toReturn;
+    return isEmpty;
 }
 
 #endif // STORM_MONTE_CARLO_TRANSPORT_HPP

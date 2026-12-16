@@ -455,12 +455,12 @@ InterfaceResult RunVariant(const InterfaceVariant &variant, const InterfaceOptio
         simTime += dt;
 
         // RadiationIMC resets these counters at every preStep.
-        result.advectiveLeaks += physics->getDDMCAdvectiveLeakCount();
+        result.advectiveLeaks += physics->getDDMCDiagnostics().advectiveLeakCount;
         result.ddmcLeaks += physics->getDDMCLeakCount();
         result.ddmcFallbacks += physics->getDDMCFallbackCount();
-        result.movingInterfaceBypasses += physics->getDDMCMovingInterfaceBypassCount();
+        result.movingInterfaceBypasses += physics->getDDMCDiagnostics().movingInterfaceBypassCount;
         result.maxMovingInterfaceFactor = std::max(result.maxMovingInterfaceFactor,
-                                                   physics->getDDMCMovingInterfaceMaxFactor());
+                                                   physics->getDDMCDiagnostics().movingInterfaceMaxFactor);
 
         const std::vector<double> &tally = physics->getEradTimeAvg();
         if(tally.size() != cellCount)
@@ -538,7 +538,7 @@ InterfaceResult RunVariant(const InterfaceVariant &variant, const InterfaceOptio
             ++result.eligibilityMismatches;
         }
     }
-    result.maxCellPeclet = physics->getDDMCMaxCellAdvectionPeclet();
+    result.maxCellPeclet = physics->getDDMCDiagnostics().maxCellAdvectionPeclet;
     result.wallSeconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - wallStart).count();
     return result;
 }

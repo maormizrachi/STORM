@@ -48,11 +48,6 @@ public:
 
     bool HasPendingAsyncReallocations(void) const;
 
-    void ConfigureAsyncPolling(size_t sendPollMinCycles,
-                               size_t incomingPollActiveCycles,
-                               size_t incomingPollIdleCycles,
-                               size_t maxIncomingRequestsPerPoll);
-
 private:
     MPI_Comm comm;
     rank_t rank;
@@ -69,10 +64,11 @@ private:
     MPI_Request incomingAsyncRequest;
     std::set<rank_t> pendingReallocRanks;
     size_t asyncProgressCalls;
-    size_t asyncSendPollMinCycles;
-    size_t asyncIncomingPollActiveCycles;
-    size_t asyncIncomingPollIdleCycles;
-    size_t asyncMaxIncomingRequestsPerPoll;
+    // Every how many progress calls the agent tests its sends and its incoming requests, and how many requests a call
+    // takes at most
+    static constexpr size_t sendPollCycles = 8;
+    static constexpr size_t incomingPollCycles = 8;
+    static constexpr size_t maxIncomingRequestsPerPoll = 4;
 
     struct PendingFactorSend
     {

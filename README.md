@@ -224,4 +224,4 @@ BSD 3-Clause. See [LICENSE](LICENSE) for details.
 
 CPU/GPU execution belongs to the common manager and physics implementation, independently of communication. P2P and RDMA use the same GPU source generation, resident transport, host fallbacks, and deferred census materialization. Pass concrete physics to `CreateMonteCarloManager` to retain its device capabilities. GPU packets are staged through host memory for both engines; GPU-aware MPI is not required.
 
-Communication engines own outgoing packets until transmission completes and transfer received batches to the manager. Completion combines particle creation/retirement accounting with local host/device idleness and pending communication; census retained for the next step does not count as active transport. Legacy manager selection uses the modern RDMA engine and no longer runs the old transport algorithm.
+Communication engines own outgoing packets until transmission completes and transfer received batches to the manager. Completion combines particle creation/retirement accounting with local host/device idleness and pending communication; census retained for the next step does not count as active transport.

@@ -311,8 +311,11 @@ endif()
 target_link_libraries(storm ${_storm_scope} VOLT::volt_host)
 
 # The wave transport's loops (wave/*.cpp) are STORM's only VOLT stages: the only files that link VOLT::volt, so
-# with a CUDA or HIP Kokkos the only ones Kokkos' compiler sees. They share storm's settings. (A function: the
+# with a CUDA or HIP Kokkos the only ones Kokkos' compiler sees. They share storm's settings, and are compiled for
+# the application's particles: Particle<STORM_POINT_TYPE>, declared in STORM_POINT_HEADER. (A function: the
 # examples built without MPI make one of their own, see examples/CMakeLists.txt.)
+set(STORM_POINT_TYPE "Vector3D" CACHE STRING "The particles' point type (a plain struct of x, y, z)")
+set(STORM_POINT_HEADER "examples/Vector3D.hpp" CACHE STRING "The header that declares STORM_POINT_TYPE")
 function(storm_add_wave_library name)
   add_library(${name} STATIC
     "${STORM_SOURCE_DIR}/wave/GreyIMCData.cpp"
@@ -322,6 +325,8 @@ function(storm_add_wave_library name)
   set_target_properties(${name} PROPERTIES POSITION_INDEPENDENT_CODE ON)
   target_include_directories(${name} PRIVATE $<TARGET_PROPERTY:storm,INTERFACE_INCLUDE_DIRECTORIES>)
   target_compile_definitions(${name} PRIVATE $<TARGET_PROPERTY:storm,INTERFACE_COMPILE_DEFINITIONS>)
+  target_compile_definitions(${name} PRIVATE "STORM_POINT_TYPE=${STORM_POINT_TYPE}"
+                             "STORM_POINT_HEADER=\"${STORM_POINT_HEADER}\"")
   target_compile_options(${name} PRIVATE $<TARGET_PROPERTY:storm,INTERFACE_COMPILE_OPTIONS>)
   target_link_libraries(${name} PRIVATE VOLT::volt Boost::boost)
   if(STORM_WITH_MPI)
@@ -477,7 +482,24 @@ if(STORM_WITH_OFI)
   target_link_libraries(storm PUBLIC ${FABRIC_LIBRARY})
 endif()
 
-message(STATUS "STORM RDMA backends: IBV=${STORM_WITH_IBV}, OFI=${STORM_WITH_OFI}")
+# RDMA queues in GPU memory (EasyRMA's EASYRMA_WITH_GPU) when the wave transport can run on a GPU, over OFI
+set(STORM_RDMA_GPU OFF)
+if(STORM_WITH_OFI AND VOLT_HAS_KOKKOS)
+  find_package(Kokkos CONFIG QUIET) # VOLT found it in its own directory: here for Kokkos_DEVICES
+  if(Kokkos_DEVICES MATCHES "HIP")
+    find_package(hip REQUIRED)
+    target_compile_definitions(storm ${_storm_scope} EASYRMA_WITH_GPU)
+    target_link_libraries(storm ${_storm_scope} hip::host)
+    set(STORM_RDMA_GPU ON)
+  elseif(Kokkos_DEVICES MATCHES "CUDA")
+    find_package(CUDAToolkit REQUIRED)
+    target_compile_definitions(storm ${_storm_scope} EASYRMA_WITH_GPU EASYRMA_GPU_CUDA)
+    target_link_libraries(storm ${_storm_scope} CUDA::cudart)
+    set(STORM_RDMA_GPU ON)
+  endif()
+endif()
+
+message(STATUS "STORM RDMA backends: IBV=${STORM_WITH_IBV}, OFI=${STORM_WITH_OFI}, GPU memory=${STORM_RDMA_GPU}")
 
 if(STORM_WITH_VTK)
   target_compile_definitions(storm PUBLIC MADVORO_WITH_VTK)

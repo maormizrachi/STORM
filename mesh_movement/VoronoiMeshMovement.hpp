@@ -16,6 +16,9 @@
 #include <boost/container/flat_map.hpp>
 #include <boost/container/flat_set.hpp>
 #include "VOLT/Host.hpp"
+#ifdef STORM_WITH_MPI
+#include "../utils/MpiExchangeGrid.hpp"
+#endif
 
 #ifdef STORM_WITH_MPI
 #include <MeshDecomposer3D/environment/EnvironmentAgent.hpp>
@@ -59,13 +62,21 @@ struct VoronoiMeshMovement
 
 #ifdef STORM_WITH_MPI
     static void UpdateNewCellsAfterExchange(const Grid &grid, std::vector<ParticleT> &particles);
+    /*! \brief The same for a manager's census: where its transport keeps the census (a GPU) and sends from there, the
+        census moves there at the start of the next step, from GPU to GPU; otherwise on the host, as above */
+    template<typename Manager>
+    static void UpdateNewCellsAfterExchange(const Grid &grid, Manager &manager);
 
 private:
+    using TranslationMap = boost::container::flat_map<size_t, std::pair<rank_t, size_t>>;
+    //! \brief Where the rebalance (the grid's last exchange) put each cell: its old index -> (rank, index there); peers:
+    //! the ranks this rank sent cells to or received cells from
+    static TranslationMap CellsTranslation(const Grid &grid, std::vector<rank_t> &peers);
     static void InternalMovements(const Grid &grid, std::vector<ParticleT> &particles, const std::vector<size_t> &cellIDs);
     static void FirstInaccurateMovements(const Grid &grid, std::vector<ParticleT> &particles);
     static size_t ResolveRemainingParticles(const Grid &grid, std::vector<ParticleT> &particles, const OctTree<IVec> &octTree);
     static void TransferParticlesWithTranslationMap(const Grid &grid, std::vector<ParticleT> &particles,
-                                                    const boost::container::flat_map<size_t, std::pair<rank_t, size_t>> &cellsTranslation);
+                                                    const TranslationMap &cellsTranslation);
 #endif // STORM_WITH_MPI
 };
 
@@ -728,8 +739,7 @@ size_t VoronoiMeshMovement<PointT, Grid>::ResolveRemainingParticles(
 
 template<typename PointT, typename Grid>
 void VoronoiMeshMovement<PointT, Grid>::TransferParticlesWithTranslationMap(
-    const Grid &grid, std::vector<ParticleT> &particles,
-    const boost::container::flat_map<size_t, std::pair<rank_t, size_t>> &cellsTranslation)
+    const Grid &grid, std::vector<ParticleT> &particles, const TranslationMap &cellsTranslation)
 {
     rank_t rank, worldSize;
     MPI_Comm_rank(MPI_COMM_WORLD, &rank);
@@ -791,8 +801,8 @@ void VoronoiMeshMovement<PointT, Grid>::TransferParticlesWithTranslationMap(
 // ============================================================
 
 template<typename PointT, typename Grid>
-void VoronoiMeshMovement<PointT, Grid>::UpdateNewCellsAfterExchange(
-    const Grid &grid, std::vector<ParticleT> &particles)
+typename VoronoiMeshMovement<PointT, Grid>::TranslationMap VoronoiMeshMovement<PointT, Grid>::CellsTranslation(
+    const Grid &grid, std::vector<rank_t> &peers)
 {
     rank_t rank, worldSize;
     MPI_Comm_rank(MPI_COMM_WORLD, &rank);
@@ -835,7 +845,16 @@ void VoronoiMeshMovement<PointT, Grid>::UpdateNewCellsAfterExchange(
     MPI_Alltoall(offsets.data(), 1, MPI_UNSIGNED_LONG_LONG, otherRanksOffsets.data(), 1, MPI_UNSIGNED_LONG_LONG, MPI_COMM_WORLD);
 
     // Step 3: build translation map oldIndex -> (destRank, newIndex)
-    boost::container::flat_map<size_t, std::pair<rank_t, size_t>> translationMap;
+    peers.clear();
+    for(rank_t other = 0; other < worldSize; other++)
+    {
+        if(other != rank and (sendAmounts[other] > 0 or recvAmounts[other] > 0))
+        {
+            peers.push_back(other);
+        }
+    }
+
+    TranslationMap translationMap;
     translationMap.reserve(totalOriginal);
 
     for(size_t i = 0; i < selfIndex.size(); i++)
@@ -854,7 +873,41 @@ void VoronoiMeshMovement<PointT, Grid>::UpdateNewCellsAfterExchange(
         }
     }
 
-    TransferParticlesWithTranslationMap(grid, particles, translationMap);
+    return translationMap;
+}
+
+template<typename PointT, typename Grid>
+void VoronoiMeshMovement<PointT, Grid>::UpdateNewCellsAfterExchange(const Grid &grid, std::vector<ParticleT> &particles)
+{
+    std::vector<rank_t> peers;
+    TransferParticlesWithTranslationMap(grid, particles, CellsTranslation(grid, peers));
+}
+
+template<typename PointT, typename Grid>
+template<typename Manager>
+void VoronoiMeshMovement<PointT, Grid>::UpdateNewCellsAfterExchange(const Grid &grid, Manager &manager)
+{
+    // Every rank moves its census the same way (the host's way is collective)
+    int onDevice = manager.CanRemapCensus() ? 1 : 0;
+    MPI_Allreduce(MPI_IN_PLACE, &onDevice, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+    std::vector<rank_t> peers;
+    const TranslationMap translation = CellsTranslation(grid, peers);
+    if(onDevice == 0)
+    {
+        TransferParticlesWithTranslationMap(grid, manager.getParticles(), translation);
+        return;
+    }
+    std::vector<typename Manager::CellDestination> destinations(translation.empty() ? 0 : translation.rbegin()->first + 1);
+    for(const auto &[oldIndex, owner] : translation)
+    {
+        destinations[oldIndex].rank = owner.first;
+        destinations[oldIndex].cellIndex = static_cast<cell_index_t>(owner.second);
+    }
+    // The census per cell moves with the cells, as their data does
+    std::vector<size_t> cellCounts = manager.CensusCellCounts();
+    cellCounts.resize(destinations.size(), 0);
+    MPI_exchange_data(grid, cellCounts, false);
+    manager.RemapCensus(std::move(destinations), std::move(peers), std::move(cellCounts));
 }
 
 #endif // STORM_WITH_MPI

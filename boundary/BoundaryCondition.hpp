@@ -7,6 +7,7 @@
 #include "../particle/Particle.hpp"
 #include "../particle/ParticleStatus.hpp"
 #include "../elementary/PointOps.hpp"
+#include "SurfaceSource.hpp"
 #ifdef STORM_WITH_MPI
 #include <mpi.h>
 #endif
@@ -61,10 +62,20 @@ enum class DDMCBoundaryFaceBehavior {
 // inspect or mutate application state and therefore must receive a host
 // Particle. ReflectingRigid opts into the device kernel's specular reflection
 // and established two-stage affine nudge toward the current cell centre.
+// Absorbing removes the packet where the loops run (it leaves the domain), adding
+// its weight to the face's escape bin (getDeviceEscapeBin); the boundary gets each
+// step's bins (addDeviceEscapes), the observer their sum, as box escape energy.
 enum class DeviceBoundaryFaceBehavior : std::uint8_t {
     HostOnly,
-    ReflectingRigid
+    ReflectingRigid,
+    Absorbing
 };
+
+//! \brief The escape bins of absorbing faces: a boundary sorts what leaves it into at most this many
+constexpr std::size_t DeviceEscapeBinCount = 8;
+//! \brief Copies of each escape bin that the transport adds into, each packet to one of them by its random stream, so
+//! that the many packets leaving at once do not all add to one address (summed when the step's escapes are read)
+constexpr std::size_t DeviceEscapeTallySpread = 256;
 
 template<typename T, typename Grid>
 class BoundaryCondition
@@ -86,6 +97,15 @@ public:
 
     virtual std::vector<Particle<T>> generateNewBoundaryParticles(double fullDt) = 0;
 
+    /*! \brief The step's thermal surface source as data, for the transport to emit where it runs; false (the default)
+        when the boundary emits through generateNewBoundaryParticles only */
+    virtual bool describeSurfaceSource(double fullDt, SurfaceSource<T> &source)
+    {
+        (void)fullDt;
+        (void)source;
+        return false;
+    }
+
     virtual DeviceBoundaryFaceBehavior getDeviceBoundaryFaceBehavior(
         size_t faceIdx,
         size_t insideCellIndex,
@@ -95,6 +115,21 @@ public:
         (void)insideCellIndex;
         (void)outsidePointIndex;
         return DeviceBoundaryFaceBehavior::HostOnly;
+    }
+
+    //! \brief The escape bin (below DeviceEscapeBinCount) of an Absorbing face
+    virtual std::uint8_t getDeviceEscapeBin(size_t faceIdx, size_t insideCellIndex, size_t outsidePointIndex) const
+    {
+        (void)faceIdx;
+        (void)insideCellIndex;
+        (void)outsidePointIndex;
+        return 0;
+    }
+
+    //! \brief The weight that left through the Absorbing faces in a step, by escape bin
+    virtual void addDeviceEscapes(const std::vector<double> &binWeights)
+    {
+        (void)binWeights;
     }
 
     virtual DDMCBoundaryFaceBehavior getDDMCBoundaryFaceBehavior(
@@ -109,6 +144,24 @@ public:
     }
 
 protected:
+    //! \brief Adds the grid face faceIdx of cell `cell` to a surface source, with its vertices
+    void addSurfaceSourceFace(SurfaceSource<T> &source, std::size_t faceIdx, std::size_t cell, const T &inward,
+                              std::size_t photons, double weight, double nudge) const
+    {
+        typename SurfaceSource<T>::Face face;
+        face.cell = cell;
+        face.firstVertex = source.vertices.size();
+        for(const auto vertex : this->grid.GetPointsInFace(faceIdx))
+            source.vertices.push_back(this->grid.GetFacePoints()[vertex]);
+        face.vertexCount = source.vertices.size() - face.firstVertex;
+        face.inward = inward;
+        face.nudgePoint = this->grid.GetMeshPoint(cell);
+        face.nudge = nudge;
+        face.photons = photons;
+        face.weight = weight;
+        source.faces.push_back(face);
+    }
+
     const Grid &grid;
 
     bool getInwardBoxFaceNormalIfClose(

@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <random>
 #include <vector>
 
@@ -53,20 +54,38 @@ public:
     const Ledger &ledger() const { return ledger_; }
     void resetLedger() { ledger_ = Ledger{}; }
 
-    void tallyRemoval(const Particle<PointT> &particle)
+    //! \brief Where a point on the boundary is, for the ledger: 0 the source disc, 1 the exit disc, 2 another box face, 3 none
+    std::uint8_t ledgerBin(const PointT &point) const
     {
         const auto &[lower, upper] = this->grid.GetBoxCoordinates();
-        const double radius = std::sqrt(particle.location.y * particle.location.y +
-                                        particle.location.z * particle.location.z);
+        const double radius = std::sqrt(point.y * point.y + point.z * point.z);
         constexpr double tolerance = 1.0e-5;
-        const bool onLowerX = std::abs(particle.location.x - lower.x) < tolerance;
-        const bool onUpperX = std::abs(particle.location.x - upper.x) < tolerance;
-        const bool onSide = std::abs(std::abs(particle.location.y) - upper.y) < tolerance or
-                            std::abs(std::abs(particle.location.z) - upper.z) < tolerance;
-        if(onLowerX and radius < 0.5) ledger_.sourceDisc += particle.weight;
-        else if(onUpperX and radius < 0.5) ledger_.exitDisc += particle.weight;
-        else if(onLowerX or onUpperX or onSide) ledger_.sideWall += particle.weight;
-        else { ledger_.interior += particle.weight; ++ledger_.interiorCount; }
+        const bool onLowerX = std::abs(point.x - lower.x) < tolerance;
+        const bool onUpperX = std::abs(point.x - upper.x) < tolerance;
+        const bool onSide = std::abs(std::abs(point.y) - upper.y) < tolerance or
+                            std::abs(std::abs(point.z) - upper.z) < tolerance;
+        if(onLowerX and radius < 0.5) return 0;
+        if(onUpperX and radius < 0.5) return 1;
+        if(onLowerX or onUpperX or onSide) return 2;
+        return 3;
+    }
+
+    void addToLedger(std::uint8_t bin, double weight)
+    {
+        switch(bin)
+        {
+            case 0: ledger_.sourceDisc += weight; break;
+            case 1: ledger_.exitDisc += weight; break;
+            case 2: ledger_.sideWall += weight; break;
+            default: ledger_.interior += weight; break;
+        }
+    }
+
+    void tallyRemoval(const Particle<PointT> &particle)
+    {
+        const std::uint8_t bin = ledgerBin(particle.location);
+        addToLedger(bin, particle.weight);
+        if(bin == 3) ++ledger_.interiorCount;
     }
 
     ParticleStatus apply(Particle<PointT> &particle) override
@@ -120,15 +139,13 @@ public:
         return status == ParticleStatus::REMOVE;
     }
 
-    std::vector<Particle<PointT>> generateNewBoundaryParticles(double fullDt) override
+    // The drive: every channel cell's -x box face emits photonsPerFace_ packets of sigma T^4 A dt / N each, nudged
+    // toward the cell's point, cosine-weighted along +x, grey
+    bool describeSurfaceSource(double fullDt, SurfaceSource<PointT> &source) override
     {
         constexpr double boundaryNudge = 1.0e-8;
         const double temperatureFourth = boost::math::pow<4>(driveTemperature_);
-        std::uniform_real_distribution<double> uniform(0.0, 1.0);
-        static std::mt19937_64 generator(0);
-        std::vector<Particle<PointT>> particles;
         std::size_t cellCount = this->grid.GetPointNo();
-
         for(std::size_t i = 0; i < cellCount; ++i)
         {
             if(materialFlags_[i] != 1)
@@ -157,61 +174,56 @@ public:
                 double particleEnergy = sourceScale_ * units::sigma_sb * temperatureFourth *
                                         this->grid.GetArea(faceIndex) * fullDt / static_cast<double>(photonsPerFace_);
                 ledger_.injected += particleEnergy * static_cast<double>(photonsPerFace_);
-                for(std::size_t j = 0; j < photonsPerFace_; ++j)
-                {
-                    particles.emplace_back();
-                    Particle<PointT> &particle = particles.back();
-                    particle.location = RandomPointOnFace<PointT, GridT>(this->grid, faceIndex);
-                    particle.location = particle.location * (1.0 - boundaryNudge) +
-                                        boundaryNudge * this->grid.GetMeshPoint(i);
-                    double mu = std::sqrt(uniform(generator));
-                    double transverse = std::sqrt(1.0 - mu * mu);
-                    double angle = 2.0 * std::acos(-1.0) * uniform(generator);
-                    particle.velocity.x = mu;
-                    particle.velocity.y = transverse * std::cos(angle);
-                    particle.velocity.z = transverse * std::sin(angle);
-                    particle.velocity *= units::clight;
-                    particle.frequency = 0.0;
-                    particle.weight = particleEnergy;
-                    particle.initialWeight = particleEnergy;
-                    particle.timeLeft = fullDt * uniform(generator);
-                    particle.cellIndex = i;
-                }
+                this->addSurfaceSourceFace(source, faceIndex, i, PointT(1.0, 0.0, 0.0), photonsPerFace_,
+                                           particleEnergy, boundaryNudge);
             }
         }
-        return particles;
+        source.frequency = 0.0;
+        return true;
+    }
+
+    std::vector<Particle<PointT>> generateNewBoundaryParticles(double fullDt) override
+    {
+        SurfaceSource<PointT> source;
+        this->describeSurfaceSource(fullDt, source);
+        return GenerateSurfacePackets(source, fullDt, CounterRNG::makeKey(0x43524f4f4b4544ull, 0, hostEmissions_++),
+                                      units::clight);
     }
 
     // The portable grey kernel tracks packets itself, so a host-side REFLECT leaves it
     // unable to find the next intersection (TransportError::NoIntersection). Faces that
     // should mirror are declared here instead and reflected on the device, exactly as
-    // RigidBoundary does; every other face stays HostOnly and apply() removes the packet.
+    // RigidBoundary does; every other face absorbs there, as apply() removes the packet,
+    // and its escape bin is the ledger's (by the face's centre).
     DeviceBoundaryFaceBehavior getDeviceBoundaryFaceBehavior(std::size_t faceIdx, std::size_t insideCellIndex,
                                                              std::size_t outsidePointIndex) const override
     {
         (void) insideCellIndex;
         (void) outsidePointIndex;
-        if(!(reflectSource_ or reflectExit_))
-        {
-            return DeviceBoundaryFaceBehavior::HostOnly;
-        }
         const auto &[lower, upper] = this->grid.GetBoxCoordinates();
         const PointT centre = this->grid.FaceCM(faceIdx);
         const double scale = std::max(1.0, std::abs(lower.x) + std::abs(upper.x));
         const double radius = std::sqrt(centre.y * centre.y + centre.z * centre.z);
-        if(radius >= 0.5)
-        {
-            return DeviceBoundaryFaceBehavior::HostOnly;
-        }
-        if(reflectSource_ and std::abs(centre.x - lower.x) <= 1.0e-9 * scale)
+        if(radius < 0.5 and reflectSource_ and std::abs(centre.x - lower.x) <= 1.0e-9 * scale)
         {
             return DeviceBoundaryFaceBehavior::ReflectingRigid;
         }
-        if(reflectExit_ and std::abs(centre.x - upper.x) <= 1.0e-9 * scale)
+        if(radius < 0.5 and reflectExit_ and std::abs(centre.x - upper.x) <= 1.0e-9 * scale)
         {
             return DeviceBoundaryFaceBehavior::ReflectingRigid;
         }
-        return DeviceBoundaryFaceBehavior::HostOnly;
+        return DeviceBoundaryFaceBehavior::Absorbing;
+    }
+
+    std::uint8_t getDeviceEscapeBin(std::size_t faceIdx, std::size_t, std::size_t) const override
+    {
+        return ledgerBin(this->grid.FaceCM(faceIdx));
+    }
+
+    void addDeviceEscapes(const std::vector<double> &binWeights) override
+    {
+        for(std::size_t bin = 0; bin < binWeights.size(); ++bin)
+            addToLedger(static_cast<std::uint8_t>(std::min<std::size_t>(bin, 3)), binWeights[bin]);
     }
 
     DDMCBoundaryFaceBehavior getDDMCBoundaryFaceBehavior(std::size_t, std::size_t insideCellIndex, std::size_t outsidePointIndex) const override
@@ -229,6 +241,7 @@ private:
     bool reflectExit_;
     double sourceScale_;
     Ledger ledger_;
+    std::uint64_t hostEmissions_ = 0;
 };
 
 } // namespace examples

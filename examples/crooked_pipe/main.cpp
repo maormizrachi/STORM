@@ -84,7 +84,15 @@ struct Options
     double transportWorkScale = 1.0;
     std::size_t transportInnerSteps = 0;
     std::size_t rebalanceInterval = 10;
+    // Thread subdomains per rank for the Voronoi builds (0: one domain per rank); by default one per host thread
+    std::size_t voronoiSubdomains = std::numeric_limits<std::size_t>::max();
+    // Clipping builds each cell on its own (host threads or a GPU), so it needs no thread subdomains
+    bool clippingBuilder = false;
+    // Move the census through a rebalance on the host even when the transport keeps it on a GPU (for comparisons)
+    bool hostCensusMigration = false;
     std::size_t maxSteps = std::numeric_limits<std::size_t>::max();
+    // The photons' random streams (0 keeps the transport's default); independent runs need different seeds
+    std::uint64_t seed = 0;
     double finalTime = 1.0e-6;
     double maximumDt = 1.0e-9;
     bool withRandomWalk = true;
@@ -98,9 +106,7 @@ struct Options
 
 void PrintUsage(const char *program)
 {
-    std::cerr << "Transport experiments: --optimized-rdma (fixed queues, fair 65536-event slices, 5 ms flush age),\n"
-              << "  --rdma-fixed-queues-off, --receive-scheduling-off,\n"
-              << "  --rdma-ring-size N, --rdma-ring-limit N, --transport-event-budget N, --send-max-age-us N\n";
+    std::cerr << "Transport experiments: --rdma-ring-size N (initial RDMA queue capacity), --rdma-host-queues\n";
     std::cerr << "Usage: mpirun -np <N> " << program << " [points] [new_photons] [min_photons] [options]\n"
               << "  --points <N>                 Background mesh points (default: 20000)\n"
               << "  --wall-layers <N>            Use N geometrically graded thick layers instead of the default width list\n"
@@ -139,11 +145,16 @@ void PrintUsage(const char *program)
               << "  --transport-work-scale <x>    Positive transport weight for mesh balancing\n"
               << "  --transport-inner-steps <N>   Kokkos events per particle per wave (positive)\n"
               << "  --rebalance-interval <N>      Check mesh balance every N cycles after startup (default: 10)\n"
+              << "  --voronoi-subdomains <N>      Voronoi thread subdomains per rank, 0 for one domain (default: host threads)\n"
+              << "  --voronoi-builder <name>      delaunay (default) or clipping; clipping builds without subdomains\n"
+              << "  --host-census-migration       Move the census through a rebalance on the host, not GPU to GPU\n"
               << "  --max-steps <N>               Stop after at most N steps\n"
+              << "  --seed <N>                    Seed of the photons' random streams (default: the transport's own)\n"
               << "  --random-walk                 Enable random-walk acceleration (default)\n"
               << "  --no-random-walk              Disable random-walk acceleration\n"
-              << "  --manager <auto|p2p|rdma|legacy>\n"
+              << "  --manager <auto|p2p|rdma>\n"
               << "  --rdma-engine <auto|ofi|ibv|mpi>\n"
+              << "  --rdma-host-queues            RDMA queues in host memory (default: GPU memory in GPU builds, over OFI)\n"
               << "  --boundary-photons <N>        Drive packets emitted per boundary face (default: 100)\n"
               << "  --help                        Show this message\n";
 }
@@ -171,10 +182,6 @@ STORM::ManagerType ParseManager(const std::string &name)
     if(name == "rdma")
     {
         return STORM::ManagerType::RDMA;
-    }
-    if(name == "legacy")
-    {
-        return STORM::ManagerType::Legacy;
     }
     throw std::runtime_error("Unknown manager: " + name);
 }
@@ -405,34 +412,18 @@ Options ParseOptions(int argc, char *argv[], bool &showHelp)
         {
             options.maximumDt = std::stod(RequireValue(argc, argv, i));
         }
-        else if(argument == "--optimized-rdma")
+        else if(argument == "--rdma-host-queues")
         {
-            options.transportConfig.rdmaFixedStepQueues = true;
-            options.transportConfig.fairReceiveScheduling = true;
-            options.transportConfig.localTransportEventBudget = 65536;
-            options.transportConfig.sendBufferMaxAgeMicroseconds = 5000;
+            options.transportConfig.rdmaDeviceQueues = false;
         }
-        else if(argument == "--rdma-fixed-queues-off")
-        {
-            options.transportConfig.rdmaFixedStepQueues = false;
-        }
-        else if(argument == "--receive-scheduling-off")
-        {
-            options.transportConfig.fairReceiveScheduling = false;
-        }
-        else if(argument == "--rdma-ring-size" || argument == "--rdma-ring-limit" ||
-                argument == "--transport-event-budget" || argument == "--send-max-age-us")
+        else if(argument == "--rdma-ring-size")
         {
             const auto value = RequireValue(argc, argv, i);
-            if(value.empty() || value[0] == '-') throw std::runtime_error(argument + " must be nonnegative");
             size_t consumed = 0;
-            const auto number = std::stoull(value, &consumed);
-            if(consumed != value.size() || (number == 0 && argument != "--send-max-age-us"))
+            const auto number = value.empty() || value[0] == '-' ? 0 : std::stoull(value, &consumed);
+            if(consumed != value.size() || number == 0)
                 throw std::runtime_error("Invalid value for " + argument);
-            if(argument == "--rdma-ring-size") options.transportConfig.initialBufferSize = number;
-            else if(argument == "--rdma-ring-limit") options.transportConfig.rdmaFixedQueueMaxSize = number;
-            else if(argument == "--transport-event-budget") options.transportConfig.localTransportEventBudget = number;
-            else options.transportConfig.sendBufferMaxAgeMicroseconds = number;
+            options.transportConfig.initialBufferSize = number;
         }
         else if(argument == "--transport-work-scale")
         {
@@ -454,6 +445,25 @@ Options ParseOptions(int argc, char *argv[], bool &showHelp)
             options.rebalanceInterval = std::stoull(value);
             if(options.rebalanceInterval == 0)
                 throw std::runtime_error("--rebalance-interval must be positive");
+        }
+        else if(argument == "--voronoi-subdomains")
+        {
+            options.voronoiSubdomains = std::stoull(RequireValue(argc, argv, i));
+        }
+        else if(argument == "--host-census-migration")
+        {
+            options.hostCensusMigration = true;
+        }
+        else if(argument == "--voronoi-builder")
+        {
+            const std::string value = RequireValue(argc, argv, i);
+            if(value != "delaunay" && value != "clipping")
+                throw std::runtime_error("--voronoi-builder must be delaunay or clipping");
+            options.clippingBuilder = (value == "clipping");
+        }
+        else if(argument == "--seed")
+        {
+            options.seed = std::stoull(RequireValue(argc, argv, i));
         }
         else if(argument == "--max-steps")
         {
@@ -1192,6 +1202,27 @@ void ReportMeshQuality(const Grid &grid, const std::vector<int> &materialFlags, 
                       << ", cell size=" << std::cbrt(localData[3]) << std::endl;
         }
     }
+    // the largest cells by faces and by vertices (what a builder with fixed room per cell must hold)
+    unsigned long long cellExtremes[2] = {0, 0};
+    std::vector<std::size_t> cellVertices;
+    for(std::size_t i = 0; i < grid.GetPointNo(); ++i)
+    {
+        cellVertices.clear();
+        for(const std::size_t face : grid.GetCellFaces(i))
+        {
+            const auto &points = grid.GetPointsInFace(face);
+            cellVertices.insert(cellVertices.end(), points.begin(), points.end());
+        }
+        std::sort(cellVertices.begin(), cellVertices.end());
+        const std::size_t vertexCount = std::unique(cellVertices.begin(), cellVertices.end()) - cellVertices.begin();
+        cellExtremes[0] = std::max<unsigned long long>(cellExtremes[0], grid.GetCellFaces(i).size());
+        cellExtremes[1] = std::max<unsigned long long>(cellExtremes[1], vertexCount);
+    }
+    MPI_Allreduce(MPI_IN_PLACE, cellExtremes, 2, MPI_UNSIGNED_LONG_LONG, MPI_MAX, MPI_COMM_WORLD);
+    if(rank == 0)
+    {
+        std::cout << "Largest cell: " << cellExtremes[0] << " faces, " << cellExtremes[1] << " vertices" << std::endl;
+    }
     if(rank == 0)
     {
         std::cout << "Thin channel: " << thinCells << " cells, meshed volume=" << thinVolume
@@ -1204,7 +1235,7 @@ template<typename Physics>
 bool Rebalance(Grid &grid, STORM::MonteCarloManager<Vector3D, Grid, Physics> &manager,
                std::vector<STORM::RadiationCell> &cells, std::vector<STORM::SimpleExtensives> &extensives,
                std::vector<int> &materialFlags, double transportWorkScale,
-               double thickOpacity, double thinOpacity)
+               double thickOpacity, double thinOpacity, bool hostCensusMigration)
 {
     std::size_t cellCount = grid.GetPointNo();
     std::vector<double> weights(cellCount, 50.0);
@@ -1237,7 +1268,10 @@ bool Rebalance(Grid &grid, STORM::MonteCarloManager<Vector3D, Grid, Physics> &ma
         STORM::MPI_exchange_data(grid, materialFlags, false);
         STORM::MPI_exchange_data(grid, manager.GetCellsStepsCounters(), false);
         STORM::MPI_exchange_data(grid, manager.GetBeginningParticleCount(), false);
-        STORM::UpdateNewCellsAfterExchange<Vector3D>(grid, manager.getParticles());
+        if(hostCensusMigration)
+            STORM::UpdateNewCellsAfterExchange<Vector3D>(grid, manager.getParticles());
+        else
+            STORM::UpdateNewCellsAfterExchange<Vector3D>(grid, manager);
         std::size_t const newCellCount = grid.GetPointNo();
         cells.resize(newCellCount);
         extensives.resize(newCellCount);
@@ -1268,7 +1302,12 @@ bool Rebalance(Grid &grid, STORM::MonteCarloManager<Vector3D, Grid, Physics> &ma
     STORM::MPI_exchange_data(grid, materialFlags, false);
     STORM::MPI_exchange_data(grid, manager.GetCellsStepsCounters(), false);
     STORM::MPI_exchange_data(grid, manager.GetBeginningParticleCount(), false);
-    STORM::UpdateNewCellsAfterExchange<Vector3D>(grid, manager.getParticles());
+    // The census moves GPU to GPU at the start of the next step when the transport keeps it there (unless asked to
+    // move it on the host)
+    if(hostCensusMigration)
+        STORM::UpdateNewCellsAfterExchange<Vector3D>(grid, manager.getParticles());
+    else
+        STORM::UpdateNewCellsAfterExchange<Vector3D>(grid, manager);
 
     std::size_t newCellCount = grid.GetPointNo();
     cells.resize(newCellCount);
@@ -1283,7 +1322,9 @@ bool Rebalance(Grid &grid, STORM::MonteCarloManager<Vector3D, Grid, Physics> &ma
 
 int main(int argc, char *argv[])
 {
-    MPI_Init(&argc, &argv);
+    // MPI is called from the main thread only; FUNNELED lets MadVoro answer other ranks' ghost searches on threads
+    int threadLevel = MPI_THREAD_SINGLE;
+    MPI_Init_thread(&argc, &argv, MPI_THREAD_FUNNELED, &threadLevel);
     int rank = 0;
     int processCount = 1;
     MPI_Comm_rank(MPI_COMM_WORLD, &rank);
@@ -1317,6 +1358,22 @@ int main(int argc, char *argv[])
             }
             std::vector<Vector3D> localPoints = MPI_Spread(allPoints, 0, MPI_COMM_WORLD);
             Grid grid(lower, upper);
+            if(options.clippingBuilder)
+            {
+                grid.SetCellBuilder(Grid::CellBuilder::Clipping);
+                options.voronoiSubdomains = 0;
+            }
+            else if(options.voronoiSubdomains == std::numeric_limits<std::size_t>::max())
+            {
+                const int threads = VOLT::Threads();
+                options.voronoiSubdomains = (threads > 1) ? static_cast<std::size_t>(threads) : 0;
+            }
+            grid.SetThreadSubdomains(options.voronoiSubdomains);
+            if(rank == 0)
+            {
+                std::cout << "Voronoi builder: " << (options.clippingBuilder ? "clipping" : "delaunay")
+                          << ", thread subdomains per rank: " << options.voronoiSubdomains << std::endl;
+            }
             grid.BuildParallel(localPoints);
 
             std::size_t localCellCount = grid.GetPointNo();
@@ -1377,6 +1434,10 @@ int main(int argc, char *argv[])
                     grid, materialFlags, driveTemperature, options.boundaryPhotonsPerFace, options.reflectSource,
                     options.reflectExit, options.sourceScale);
             std::shared_ptr<IMC> physics = std::make_shared<IMC>(grid, boundary, cells, extensives, eos, opacity, parameters);
+            if(options.seed != 0)
+            {
+                physics->reseedRNG(options.seed);
+            }
             std::shared_ptr<STORM::CombPopulationControl<Vector3D, Grid>> populationControl =
                 std::make_shared<STORM::CombPopulationControl<Vector3D, Grid>>(
                     grid, options.minPhotonsPerCell, 4.0, options.censusFloorPerCell, options.censusCapPerCell);
@@ -1466,7 +1527,7 @@ int main(int argc, char *argv[])
                 {
                     const auto balanceStart = std::chrono::high_resolution_clock::now();
                     if(Rebalance(grid, manager, cells, extensives, materialFlags, options.transportWorkScale,
-                                 options.thickOpacity, options.thinOpacity) and rank == 0)
+                                 options.thickOpacity, options.thinOpacity, options.hostCensusMigration) and rank == 0)
                     {
                         std::cout << "Rebalanced at cycle " << step << std::endl;
                     }
@@ -1574,6 +1635,12 @@ int main(int argc, char *argv[])
     catch(const std::exception &error)
     {
         std::cerr << "Crooked pipe failure on rank " << rank << ": " << error.what() << std::endl;
+        MPI_Abort(MPI_COMM_WORLD, 1);
+    }
+    catch(const MadVoro::Exception::MadVoroException &error)
+    {
+        std::cerr << "Crooked pipe mesh failure on rank " << rank << ":" << std::endl;
+        MadVoro::Exception::reportError(error, std::cerr);
         MPI_Abort(MPI_COMM_WORLD, 1);
     }
 

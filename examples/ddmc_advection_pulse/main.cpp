@@ -562,7 +562,7 @@ PulseResult RunVariant(const PulseVariant &variant, const PulseOptions &options)
         simTime += dt;
 
         // RadiationIMC resets these counters at every preStep.
-        result.advectiveLeaks += physics->getDDMCAdvectiveLeakCount();
+        result.advectiveLeaks += physics->getDDMCDiagnostics().advectiveLeakCount;
         result.ddmcLeaks += physics->getDDMCLeakCount();
         result.ddmcEvents += physics->getDDMCStepCount();
         result.ddmcFallbacks += physics->getDDMCFallbackCount();
@@ -606,8 +606,8 @@ PulseResult RunVariant(const PulseVariant &variant, const PulseOptions &options)
                     std::abs(ddmcData[i].velocityDivergence) * CELL_WIDTH / speed);
             }
         }
-        result.maxCellPeclet = physics->getDDMCMaxCellAdvectionPeclet();
-        result.pecletHistogram = physics->getDDMCAdvectionPecletHistogram();
+        result.maxCellPeclet = physics->getDDMCDiagnostics().maxCellAdvectionPeclet;
+        result.pecletHistogram = physics->getDDMCDiagnostics().advectionPecletHistogram;
     }
 
     std::size_t const bins = static_cast<std::size_t>(

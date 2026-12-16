@@ -35,7 +35,7 @@ public:
         return true;
     }
 
-    void activateWave(wave::WavePopulationContext &context) const override;
+    void activateWave(wave::WavePopulationContext<T> &context) const override;
 
 private:
     size_t Nmin;
@@ -341,7 +341,7 @@ CombPopulationControl<T, Grid>::CombPopulationControl(
 
 template<typename T, typename Grid>
 void CombPopulationControl<T, Grid>::activateWave(
-    wave::WavePopulationContext &context) const
+    wave::WavePopulationContext<T> &context) const
 {
     context.parameters = this->Parameters();
     wave::ActivateCombOnWaveCensus(context);

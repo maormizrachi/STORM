@@ -10,6 +10,7 @@ namespace STORM
 {
 namespace wave
 {
+template<typename PointT>
 struct WavePopulationContext;
 }
 }
@@ -37,7 +38,7 @@ public:
         return false;
     }
 
-    virtual void activateWave(wave::WavePopulationContext &context) const;
+    virtual void activateWave(wave::WavePopulationContext<T> &context) const;
 
 protected:
     const Grid &grid;
@@ -49,7 +50,7 @@ PopulationControl<T, Grid>::PopulationControl(const Grid &grid)
 {}
 
 template<typename T, typename Grid>
-void PopulationControl<T, Grid>::activateWave(wave::WavePopulationContext &context) const
+void PopulationControl<T, Grid>::activateWave(wave::WavePopulationContext<T> &context) const
 {
     (void)context;
     throw std::logic_error("Population control does not support device activation");

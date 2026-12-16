@@ -80,6 +80,7 @@ protected:
         std::vector<cell_index_t> nextCellIndices;
         std::vector<std::uint8_t> boundaryCrossings;
         std::vector<std::uint8_t> deviceBoundaryBehaviors;
+        std::vector<std::uint8_t> deviceEscapeBins;
         std::vector<std::size_t> tetOffsets;
         std::vector<double> tetCumVolumes;
         std::vector<std::uint32_t> tetTris;
@@ -120,6 +121,7 @@ void MonteCarloPhysics<T, Grid>::updateGridData(void)
     this->gridData.nextCellIndices.resize(directedFaceCount);
     this->gridData.boundaryCrossings.resize(directedFaceCount);
     this->gridData.deviceBoundaryBehaviors.resize(directedFaceCount);
+    this->gridData.deviceEscapeBins.assign(directedFaceCount, 0);
 
     for(std::size_t i = 0; i < Ncells; ++i)
     {
@@ -150,6 +152,15 @@ void MonteCarloPhysics<T, Grid>::updateGridData(void)
             this->gridData.deviceBoundaryBehaviors[directedFace] = static_cast<std::uint8_t>(boundaryCrossing and this->boundary?
                                                                                             this->boundary->getDeviceBoundaryFaceBehavior(faceIdx, i, nextCell)
                                                                                             : DeviceBoundaryFaceBehavior::HostOnly);
+            if(this->gridData.deviceBoundaryBehaviors[directedFace] == static_cast<std::uint8_t>(DeviceBoundaryFaceBehavior::Absorbing))
+            {
+                const std::uint8_t bin = this->boundary->getDeviceEscapeBin(faceIdx, i, nextCell);
+                if(bin >= DeviceEscapeBinCount)
+                {
+                    throw StormError("MonteCarloPhysics: a boundary's escape bin is out of range");
+                }
+                this->gridData.deviceEscapeBins[directedFace] = bin;
+            }
 #endif
             ++directedFace;
         }

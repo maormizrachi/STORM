@@ -484,27 +484,6 @@ public:
     {
         return this->planckOpacities_;
     }
-    const std::vector<double> &getScatteringOpacities() const
-    {
-        return this->scatteringOpacities_;
-    }
-    const std::vector<ComptonCellData> &getComptonData() const
-    {
-        return this->comptonData_;
-    }
-    // Per-step counters of the Thinned Compton event mode (rank-local).
-    const compton_thinned::Diagnostics &getComptonThinnedDiagnostics() const
-    {
-        return this->comptonThinnedDiagnostics_;
-    }
-    const GroupArray &getComptonGroupCenters() const
-    {
-        return this->comptonGroupCenters_;
-    }
-    const GroupArray &getComptonGroupWidths() const
-    {
-        return this->comptonGroupWidths_;
-    }
     const std::vector<double> &getEradTimeAvg() const
     {
         return this->Erad_time_avg_;
@@ -527,7 +506,7 @@ public:
     {
         return this->waveTransport_->UsesWaveTransport();
     }
-    wave::GreyIMCViews<wave::WaveVec3> GetWaveTransportViews() const
+    wave::GreyIMCViews<PointT> GetWaveTransportViews() const
     {
         return this->waveTransport_->GetWaveTransportViews();
     }
@@ -543,13 +522,9 @@ public:
     {
         return this->waveTransport_->SupportsWaveSourceGeneration();
     }
-    std::vector<MCParticle> preStepWave(wave::WaveSourceContext &context)
+    std::vector<MCParticle> preStepWave(wave::WaveSourceContext<PointT> &context)
     {
         return this->lifecycleProcess_->preStepWave(context);
-    }
-    const GroupBoundaries &getEnergyBoundaries() const
-    {
-        return this->energyBoundaries_;
     }
     const Parameters &getParameters() const
     {
@@ -576,10 +551,6 @@ public:
             this->observer_->setPolarizationEnabled(this->polarizationEnabled());
         }
     }
-    const std::shared_ptr<Observer> &getObserver() const
-    {
-        return this->observer_;
-    }
 
     void reseedRNG(std::uint64_t seed)
     {
@@ -603,76 +574,36 @@ public:
     }
     std::size_t getDDMCStepCount() const override
     {
-        return this->ddmcStepCount_;
+        return this->ddmcDiagnostics_.stepCount;
     }
     std::size_t getDDMCLeakCount() const override
     {
-        return this->ddmcLeakCount_;
+        return this->ddmcDiagnostics_.leakCount;
     }
     std::size_t getDDMCCensusCount() const override
     {
-        return this->ddmcCensusCount_;
+        return this->ddmcDiagnostics_.censusCount;
     }
     std::size_t getDDMCUpscatterCount() const override
     {
-        return this->ddmcUpscatterCount_;
+        return this->ddmcDiagnostics_.upscatterCount;
     }
     std::size_t getDDMCFallbackCount() const override
     {
-        return this->ddmcFallbackCount_;
+        return this->ddmcDiagnostics_.fallbackCount;
     }
     std::string getAccelerationDebugInfo(std::size_t cellIndex, double frequency) const override
     {
         return this->transportProcess_->getAccelerationDebugInfo(cellIndex, frequency);
     }
-    std::size_t getDDMCMovingInterfaceBypassCount(void) const
+    //! \brief This rank's DDMC counters: of the last step, and of the transport data since the mesh was last built
+    const radiation_imc_detail::DDMCDiagnostics &getDDMCDiagnostics() const
     {
-        return this->ddmcMovingInterfaceBypassCount_;
-    }
-    inline double getDDMCMovingInterfaceMaxFactor(void) const
-    {
-        return this->ddmcMovingInterfaceMaxFactor_;
-    }
-    // Advection of DDMC radiation with the gas (this rank, this step).
-    inline std::size_t getDDMCAdvectiveLeakCount(void) const
-    {
-        return this->ddmcAdvectiveLeakCount_;
-    }
-    inline std::size_t getDDMCAdvectionDominatedCellCount(void) const
-    {
-        return this->ddmcAdvectionDominatedCellCount_;
-    }
-    inline double getDDMCMaxCellAdvectionPeclet(void) const
-    {
-        return this->ddmcMaxCellAdvectionPeclet_;
-    }
-    inline std::array<std::size_t, 6> const& getDDMCAdvectionPecletHistogram(void) const
-    {
-        return this->ddmcAdvectionPecletHistogram_;
-    }
-    inline double getDDMCLeakReciprocityResidualMax(void) const
-    {
-        return this->ddmcLeakReciprocityResidualMax_;
-    }
-    inline std::size_t getDDMCLeakReciprocityCheckCount(void) const
-    {
-        return this->ddmcLeakReciprocityCheckCount_;
+        return this->ddmcDiagnostics_;
     }
     inline const std::vector<DDMCCellData> &getDDMCCellData(void) const
     {
         return this->ddmcCellData_;
-    }
-    inline const std::vector<PointT> &getDDMCFluxRhsIntegrated(void) const
-    {
-        return this->ddmcFluxRhsIntegrated_;
-    }
-    inline std::size_t getDDMCMomentumFeedbackCount(void) const
-    {
-        return this->ddmcMomentumFeedbackCount_;
-    }
-    inline std::size_t getDDMCMomentumMatrixFallbackCount(void) const
-    {
-        return this->ddmcMomentumMatrixFallbackCount_;
     }
 
     // Post-process volume emission: every local cell with mask[i] != 0 emits
@@ -830,6 +761,13 @@ public:
     {
         return this->postProcessGroupSplitCounters_;
     }
+    // Splits since setPostProcessWeightSplit; skippedResident and skippedNoImportance count the steps a packet heavier
+    // than the smallest window (maxWeight, importance 1) took without a split opportunity: as a DDMC resident or with
+    // a pending DDMC flux, or in a cell with no importance
+    const postprocess_split::ScalarCounters &getPostProcessSplitCounters() const
+    {
+        return this->postProcessSplitCounters_;
+    }
     inline bool postProcessProvenanceEnabled(void) const { return this->postProcessGroupWindow_.provenance; }
     // Lab-frame group of a frequency, the observer's convention
     // ([b_g, b_g+1), clamped to the first and last group).
@@ -892,15 +830,6 @@ public:
         }
         this->postProcessExternalSourceSpectrumTemperature_ = std::move(temperatures);
     }
-    // DDMC comoving-frame compression since the last preStep (see
-    // DDMCDiagnostics): band-top conversions and their energy, steps in which
-    // a packet's compression clock ran out, and the work gained and lost.
-    inline std::size_t getDDMCCompressionCutoffCount(void) const { return this->ddmcCompressionCutoffCount_; }
-    inline double getDDMCCompressionCutoffEnergy(void) const { return this->ddmcCompressionCutoffEnergy_; }
-    inline std::size_t getDDMCCompressionLimitedStepCount(void) const { return this->ddmcCompressionLimitedStepCount_; }
-    inline std::size_t getDDMCCompressionMovingStepCount(void) const { return this->ddmcCompressionMovingStepCount_; }
-    inline double getDDMCCompressionWorkGain(void) const { return this->ddmcCompressionWorkGain_; }
-    inline double getDDMCCompressionWorkLoss(void) const { return this->ddmcCompressionWorkLoss_; }
     // Compression time a packet may still receive in a cell whose clock
     // advances at `rate` (postProcess.compressionMaxDynamicalTimes); infinite
     // without a limit.
@@ -927,17 +856,6 @@ public:
         }
         particle.compressionClock = std::min(particle.compressionClock + rate * dt, 1.0e300);
     }
-    inline std::size_t getPostProcessSplitEvents(void) const { return this->postProcessSplitCounters_.events; }
-    inline std::size_t getPostProcessSplitCopies(void) const { return this->postProcessSplitCounters_.copies; }
-    inline std::size_t getPostProcessSplitCapped(void) const { return this->postProcessSplitCounters_.capped; }
-    inline std::size_t getPostProcessSplitFactorLimited(void) const { return this->postProcessSplitCounters_.factorLimited; }
-    inline std::size_t getPostProcessSplitRefused(void) const { return this->postProcessSplitCounters_.refused; }
-    // Steps since setPostProcessWeightSplit that a packet heavier than the
-    // smallest window (maxWeight, importance 1) took without a split
-    // opportunity: as a DDMC resident or with a pending DDMC flux, or in a
-    // cell with no importance (step counts, not packets).
-    inline std::size_t getPostProcessSplitSkippedResidentSteps(void) const { return this->postProcessSplitCounters_.skippedResident; }
-    inline std::size_t getPostProcessSplitSkippedNoImportanceSteps(void) const { return this->postProcessSplitCounters_.skippedNoImportance; }
     inline bool hasPostProcessVolumeEmission(void) const
     {
         return this->postProcessVolumeEmission_;

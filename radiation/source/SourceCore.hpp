@@ -5,7 +5,9 @@
 #include <cstdint>
 #include <vector>
 
+#include "../../particle/Particle.hpp"
 #include "../../utils/CounterRNG.hpp"
+#include "../../utils/RandomInCell.hpp"
 #include "../../types.hpp"
 #include "../ddmc/DDMCSampling.hpp"
 #include "../DirectionSampling.hpp"
@@ -118,18 +120,6 @@ struct SampleViews
     std::uint8_t clampLabFrequency = 0;
 };
 
-struct EmittedScalars
-{
-    double timeLeft = 0.0;
-    double frequency = 0.0;
-    double weight = 0.0;
-    double initialWeight = 0.0;
-    std::uint64_t rngKey = 0;
-    std::uint64_t rngCounter = 0;
-    cell_index_t cellIndex = 0;
-    cell_id_t cellID = 0;
-};
-
 VOLT_INLINE_FUNCTION double CellEmissionEnergy(const double fleck, const double volume, const double temperature, const double planckOpacity,
                                                 const double dt, const double arad, const double clight)
 {
@@ -150,11 +140,6 @@ VOLT_INLINE_FUNCTION std::size_t PhotonCount(const double cellEnergy, const doub
     return (lo > nMax)? nMax : lo;
 }
 
-VOLT_INLINE_FUNCTION std::uint64_t MakeSourceRngKey(const std::uint64_t seed, const std::uint64_t rank, const std::uint64_t stream)
-{
-    return CounterRNG::makeKey(seed, rank, stream);
-}
-
 VOLT_INLINE_FUNCTION std::uint64_t PhotonRngKey(const std::uint64_t entryKey, const std::uint64_t indexInEntry)
 {
     return CounterRNG::makeKey(entryKey, 0, indexInEntry);
@@ -168,34 +153,6 @@ inline void AssignEntryRngKeys(Plan &plan, const std::uint64_t seed)
     const std::uint64_t callKey = CounterRNG::makeKey(seed, 0, plan.emissionCall);
     for(std::size_t entry = 0; entry < entryCount; ++entry)
         plan.entryRngKey[entry] = CounterRNG::makeKey(callKey, 0, entry);
-}
-
-VOLT_INLINE_FUNCTION void SwapDoubles(double &left, double &right)
-{
-    const double tmp = left;
-    left = right;
-    right = tmp;
-}
-
-template<typename PointT>
-VOLT_INLINE_FUNCTION PointT SampleTetrahedronPosition(const PointT &center, const PointT &a, const PointT &b, const PointT &c, double s, double t, double u)
-{
-    if(s > t)
-    {
-        SwapDoubles(s, t);
-    }
-    if(t > u)
-    {
-        SwapDoubles(t, u);
-    }
-    if(s > t)
-    {
-        SwapDoubles(s, t);
-    }
-    const double oneMinusU = 1.0 - u;
-    return PointT(s * a.x + (t - s) * b.x + (u - t) * c.x + oneMinusU * center.x,
-                    s * a.y + (t - s) * b.y + (u - t) * c.y + oneMinusU * center.y,
-                    s * a.z + (t - s) * b.z + (u - t) * c.z + oneMinusU * center.z);
 }
 
 template<typename PointT>
@@ -233,12 +190,6 @@ VOLT_INLINE_FUNCTION PointT SamplePositionFromTetTables(const SampleViews<PointT
     return SampleTetrahedronPosition(center, a, b, c, s, t, u);
 }
 
-VOLT_INLINE_FUNCTION
-double SampleFrequencyFromCdf(const double *boundaries, const double *cdf, const std::size_t groupCount, const std::size_t cellIndex, const double random)
-{
-    return ddmc::SampleFrequencyFromCellCdf(boundaries, cdf, groupCount, cellIndex, random);
-}
-
 VOLT_INLINE_FUNCTION std::size_t EntryFromPhotonSlot(const std::size_t *offsets, const std::size_t entryCount, const std::size_t slot)
 {
     std::size_t lo = 0;
@@ -258,30 +209,29 @@ VOLT_INLINE_FUNCTION std::size_t EntryFromPhotonSlot(const std::size_t *offsets,
     return lo;
 }
 
-// One source packet: position in the cell, isotropic comoving direction,
-// comoving energy energyPerPhoton and comoving frequency (fixedFrequency when
-// given, else sampled from the cell's thermal spectrum), all boosted to the lab.
+// One source packet, in `particle`: position in the cell, isotropic comoving direction, comoving energy
+// energyPerPhoton and comoving frequency (fixedFrequency when given, else sampled from the cell's thermal spectrum),
+// all boosted to the lab; its transport continues the stream (rngKey) its sampling used.
 template<typename PointT>
 VOLT_INLINE_FUNCTION void EmitSourcePacket(const SampleViews<PointT> &views, const std::size_t cellIndex, const std::uint64_t rngKey,
-                                           const double energyPerPhoton, const double *fixedFrequency, PointT &location, PointT &velocity,
-                                           EmittedScalars &scalars)
+                                           const double energyPerPhoton, const double *fixedFrequency, Particle<PointT> &particle)
 {
-    scalars.rngKey = rngKey;
-    scalars.rngCounter = 0;
-    scalars.cellIndex = static_cast<cell_index_t>(cellIndex);
-    scalars.cellID = (views.cellIDs != nullptr)? views.cellIDs[cellIndex] : static_cast<cell_id_t>(cellIndex);
-    scalars.frequency = 0.0;
-    scalars.weight = energyPerPhoton;
+    particle.rngKey = rngKey;
+    particle.rngCounter = 0;
+    particle.cellIndex = static_cast<cell_index_t>(cellIndex);
+    particle.cellID = (views.cellIDs != nullptr)? views.cellIDs[cellIndex] : static_cast<cell_id_t>(cellIndex);
+    particle.frequency = 0.0;
+    particle.weight = energyPerPhoton;
 
-    location = SamplePositionFromTetTables(views, cellIndex, rngKey, scalars.rngCounter);
-    velocity = SampleIsotropicDirection<PointT>(rngKey, scalars.rngCounter, views.speedOfLight);
+    particle.location = SamplePositionFromTetTables(views, cellIndex, rngKey, particle.rngCounter);
+    particle.velocity = SampleIsotropicDirection<PointT>(rngKey, particle.rngCounter, views.speedOfLight);
 
     if(views.applyLabFrame != 0 && views.cellVelocities != nullptr)
     {
-        LorentzBoost(velocity, scalars.frequency, scalars.weight, Scale(views.cellVelocities[cellIndex], -1.0), views.speedOfLight);
+        LorentzBoost(particle.velocity, particle.frequency, particle.weight, Scale(views.cellVelocities[cellIndex], -1.0), views.speedOfLight);
     }
 
-    scalars.timeLeft = views.fullDt * CounterRNG::unitOpen(rngKey, scalars.rngCounter++);
+    particle.timeLeft = views.fullDt * CounterRNG::unitOpen(rngKey, particle.rngCounter++);
 
     if(fixedFrequency != nullptr or views.sampleFrequency != 0)
     {
@@ -292,35 +242,28 @@ VOLT_INLINE_FUNCTION void EmitSourcePacket(const SampleViews<PointT> &views, con
         }
         else
         {
-            const double random = CounterRNG::unitOpen(rngKey, scalars.rngCounter++);
+            const double random = CounterRNG::unitOpen(rngKey, particle.rngCounter++);
             freqCo = ddmc::SampleFrequencyFromCellCdf(views.energyBoundaries, views.thermalEmissionCdf, views.groupCount, cellIndex, random, views.thermalFrequencyLaw, views.thermalKT ? views.thermalKT[cellIndex] : 0.0);
         }
+        particle.frequency = freqCo;
         if(views.applyLabFrame != 0 and views.cellVelocities != nullptr)
         {
-            const double doppler = DopplerShift(velocity, views.cellVelocities[cellIndex], views.speedOfLight);
+            const double doppler = DopplerShift(particle.velocity, views.cellVelocities[cellIndex], views.speedOfLight);
             if(doppler > 0.0 and VOLT::IsFinite(doppler))
             {
-                scalars.frequency = freqCo / doppler;
-                scalars.weight = energyPerPhoton / doppler;
+                particle.frequency = freqCo / doppler;
+                particle.weight = energyPerPhoton / doppler;
             }
-            else
-            {
-                scalars.frequency = freqCo;
-            }
-        }
-        else
-        {
-            scalars.frequency = freqCo;
         }
         if(views.clampLabFrequency != 0 and views.groupCount > 0)
         {
             const double lowest = views.energyBoundaries[0];
             const double highest = views.energyBoundaries[views.groupCount];
-            scalars.frequency = (scalars.frequency < lowest)? lowest : ((scalars.frequency > highest)? highest : scalars.frequency);
+            particle.frequency = (particle.frequency < lowest)? lowest : ((particle.frequency > highest)? highest : particle.frequency);
         }
     }
 
-    scalars.initialWeight = (scalars.weight < 0.0)? -scalars.weight : scalars.weight;
+    particle.initialWeight = (particle.weight < 0.0)? -particle.weight : particle.weight;
 }
 
 } // namespace source

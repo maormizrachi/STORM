@@ -124,27 +124,6 @@ double PlanckBandMass(const Boundaries &boundaries, const double kT, const std::
     return (VOLT::IsFinite(mass) && mass > 0.0) ? mass : 0.0;
 }
 
-template<typename Boundaries>
-VOLT_INLINE_FUNCTION
-double PlanckBandFraction(const Boundaries &boundaries, const double kT, const std::size_t beginGroup, const std::size_t endGroup, const std::size_t totalEndGroup)
-{
-    const double denominator = PlanckBandMass(boundaries, kT, beginGroup, totalEndGroup);
-    if(!(denominator > 0.0))
-    {
-        return 0.0;
-    }
-    const double value = PlanckBandMass(boundaries, kT, beginGroup, endGroup) / denominator;
-    if(value < 0.0)
-    {
-        return 0.0;
-    }
-    if(value > 1.0)
-    {
-        return 1.0;
-    }
-    return value;
-}
-
 VOLT_INLINE_FUNCTION
 double SampleFrequencyInGroup(const double *boundaries,
                               const std::size_t groupCount,

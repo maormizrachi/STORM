@@ -125,37 +125,37 @@ public:
     {
         const std::size_t Ncells = owner_.componentGrid().GetPointNo();
         owner_.ddmcCellData_.assign(Ncells, DDMCCellData{});
-        owner_.ddmcLeakReciprocityResidualMax_ = 0.0;
-        owner_.ddmcLeakReciprocityCheckCount_ = 0;
-        owner_.ddmcResidentLeakCount_ = 0;
-        owner_.ddmcTransportLeakCount_ = 0;
-        owner_.ddmcRemoteResidentLeakCount_ = 0;
-        owner_.ddmcMPIFaceFluxReductionCount_ = 0;
-        owner_.ddmcLeakInvalidGeometryCount_ = 0;
-        owner_.ddmcUnsupportedBoundaryFaceCount_ = 0;
-        owner_.ddmcInterfaceIncidentCount_ = 0;
-        owner_.ddmcInterfaceAdmittedCount_ = 0;
-        owner_.ddmcInterfaceReflectedCount_ = 0;
-        owner_.ddmcInterfaceGuAppliedCount_ = 0;
-        owner_.ddmcInterfaceGuFallbackCount_ = 0;
-        owner_.ddmcInterfaceBypassCount_ = 0;
-        owner_.ddmcInterfaceSplitPacketCount_ = 0;
-        owner_.ddmcInterfaceFluxTallyCount_ = 0;
-        owner_.ddmcInterfaceMinimumMu_ = std::numeric_limits<double>::infinity();
-        owner_.ddmcDiagnosticEvents_.clear();
-        owner_.ddmcExternalSourceCandidateFaceCount_ = 0;
-        owner_.ddmcExternalSourceAcceleratedFaceCount_ = 0;
-        owner_.ddmcExternalSourceExplicitFallbackFaceCount_ = 0;
-        owner_.ddmcExternalSourceInteriorExcludedCellCount_ = 0;
-        owner_.ddmcExternalSourceThermalizationCount_ = 0;
-        owner_.ddmcExternalSourceStayDDMCCount_ = 0;
-        owner_.ddmcExternalSourceToIMCCount_ = 0;
-        owner_.ddmcExternalSourceThermalizedEnergy_ = 0.0;
-        owner_.ddmcExternalSourceToIMCEnergy_ = 0.0;
-        owner_.ddmcExternalSourceMinimumFaceOpticalDepth_ = std::numeric_limits<double>::infinity();
-        owner_.ddmcAdvectionDominatedCellCount_ = 0;
-        owner_.ddmcMaxCellAdvectionPeclet_ = 0.0;
-        owner_.ddmcAdvectionPecletHistogram_.fill(0);
+        owner_.ddmcDiagnostics_.leakReciprocityResidualMax = 0.0;
+        owner_.ddmcDiagnostics_.leakReciprocityCheckCount = 0;
+        owner_.ddmcDiagnostics_.residentLeakCount = 0;
+        owner_.ddmcDiagnostics_.transportLeakCount = 0;
+        owner_.ddmcDiagnostics_.remoteResidentLeakCount = 0;
+        owner_.ddmcDiagnostics_.mpiFaceFluxReductionCount = 0;
+        owner_.ddmcDiagnostics_.leakInvalidGeometryCount = 0;
+        owner_.ddmcDiagnostics_.unsupportedBoundaryFaceCount = 0;
+        owner_.ddmcDiagnostics_.interfaceIncidentCount = 0;
+        owner_.ddmcDiagnostics_.interfaceAdmittedCount = 0;
+        owner_.ddmcDiagnostics_.interfaceReflectedCount = 0;
+        owner_.ddmcDiagnostics_.interfaceGuAppliedCount = 0;
+        owner_.ddmcDiagnostics_.interfaceGuFallbackCount = 0;
+        owner_.ddmcDiagnostics_.interfaceBypassCount = 0;
+        owner_.ddmcDiagnostics_.interfaceSplitPacketCount = 0;
+        owner_.ddmcDiagnostics_.interfaceFluxTallyCount = 0;
+        owner_.ddmcDiagnostics_.interfaceMinimumMu = std::numeric_limits<double>::infinity();
+        owner_.ddmcDiagnostics_.diagnosticEvents.clear();
+        owner_.ddmcDiagnostics_.externalSourceCandidateFaceCount = 0;
+        owner_.ddmcDiagnostics_.externalSourceAcceleratedFaceCount = 0;
+        owner_.ddmcDiagnostics_.externalSourceExplicitFallbackFaceCount = 0;
+        owner_.ddmcDiagnostics_.externalSourceInteriorExcludedCellCount = 0;
+        owner_.ddmcDiagnostics_.externalSourceThermalizationCount = 0;
+        owner_.ddmcDiagnostics_.externalSourceStayDDMCCount = 0;
+        owner_.ddmcDiagnostics_.externalSourceToIMCCount = 0;
+        owner_.ddmcDiagnostics_.externalSourceThermalizedEnergy = 0.0;
+        owner_.ddmcDiagnostics_.externalSourceToIMCEnergy = 0.0;
+        owner_.ddmcDiagnostics_.externalSourceMinimumFaceOpticalDepth = std::numeric_limits<double>::infinity();
+        owner_.ddmcDiagnostics_.advectionDominatedCellCount = 0;
+        owner_.ddmcDiagnostics_.maxCellAdvectionPeclet = 0.0;
+        owner_.ddmcDiagnostics_.advectionPecletHistogram.fill(0);
 
         // Eligibility is exchanged separately from the local cell data.  This
         // is important for Voronoi/MPI grids: a ghost index is not a local cell
@@ -328,7 +328,7 @@ public:
                         else if(behavior != DDMCBoundaryFaceBehavior::ThermalSource)
                         {
                             ++data.unsupportedBoundaryFaceCount;
-                            ++owner_.ddmcUnsupportedBoundaryFaceCount_;
+                            ++owner_.ddmcDiagnostics_.unsupportedBoundaryFaceCount;
                             if(data.firstUnsupportedBoundaryFace == std::numeric_limits<std::size_t>::max())
                             {
                                 data.firstUnsupportedBoundaryFace = faceIdx;
@@ -352,19 +352,19 @@ public:
                         data.diffusionCoefficient;
                     if(std::isfinite(peclet))
                     {
-                        owner_.ddmcMaxCellAdvectionPeclet_ = std::max(owner_.ddmcMaxCellAdvectionPeclet_, peclet);
+                        owner_.ddmcDiagnostics_.maxCellAdvectionPeclet = std::max(owner_.ddmcDiagnostics_.maxCellAdvectionPeclet, peclet);
                         std::size_t bin = 0;
-                        for(double edge = 0.01; bin + 1 < owner_.ddmcAdvectionPecletHistogram_.size() && peclet >= edge; edge *= 10.0)
+                        for(double edge = 0.01; bin + 1 < owner_.ddmcDiagnostics_.advectionPecletHistogram.size() && peclet >= edge; edge *= 10.0)
                         {
                             ++bin;
                         }
-                        ++owner_.ddmcAdvectionPecletHistogram_[bin];
+                        ++owner_.ddmcDiagnostics_.advectionPecletHistogram[bin];
                     }
                     if(!(peclet <= owner_.parameters_.ddmcMaxCellAdvectionPeclet))
                     {
                         data.eligible = false;
                         data.eligibilityReason = ddmc::EligibilityReason::AdvectionDominated;
-                        ++owner_.ddmcAdvectionDominatedCellCount_;
+                        ++owner_.ddmcDiagnostics_.advectionDominatedCellCount;
                     }
                 }
             }
@@ -398,7 +398,7 @@ public:
                     data.externalSourceInteriorExcluded = true;
                     data.eligible = false;
                     owner_.ddmcPointEligible_[i] = 0;
-                    ++owner_.ddmcExternalSourceInteriorExcludedCellCount_;
+                    ++owner_.ddmcDiagnostics_.externalSourceInteriorExcludedCellCount;
                 }
             }
             for(std::size_t sourceIndex = 0; sourceIndex < owner_.postProcessExternalSources_.size(); sourceIndex++)
@@ -411,13 +411,13 @@ public:
                 }
                 DDMCCellData &data = owner_.ddmcCellData_[i];
                 ++data.externalSourceBoundaryFaceCount;
-                ++owner_.ddmcExternalSourceCandidateFaceCount_;
+                ++owner_.ddmcDiagnostics_.externalSourceCandidateFaceCount;
                 PointT const normal = source.outwardNormal / std::max(fastabs(source.outwardNormal), std::numeric_limits<double>::min());
                 double const faceDistance = std::abs(ScalarProd(owner_.componentGrid().FaceCM(source.faceIndex) - owner_.componentGrid().GetMeshPoint(i), normal));
                 double const faceTau = data.sigmaDiffusion * faceDistance;
                 double const diagnosticFaceTau = (faceTau >= 0.0 && std::isfinite(faceTau)) ? faceTau : 0.0;
                 data.minExternalSourceFaceOpticalDepth = std::min(data.minExternalSourceFaceOpticalDepth, diagnosticFaceTau);
-                owner_.ddmcExternalSourceMinimumFaceOpticalDepth_ = std::min(owner_.ddmcExternalSourceMinimumFaceOpticalDepth_, diagnosticFaceTau);
+                owner_.ddmcDiagnostics_.externalSourceMinimumFaceOpticalDepth = std::min(owner_.ddmcDiagnostics_.externalSourceMinimumFaceOpticalDepth, diagnosticFaceTau);
                 if(not (faceTau >= owner_.parameters_.ddmcExternalSourceMinFaceOpticalDepth) or not std::isfinite(faceTau))
                 {
                     data.externalSourceFaceOpticalDepthExcluded = true;
@@ -429,7 +429,7 @@ public:
             {
                 if(data.externalSourceBoundaryFaceCount > 0 and not data.eligible)
                 {
-                    owner_.ddmcExternalSourceExplicitFallbackFaceCount_ += data.externalSourceBoundaryFaceCount;
+                    owner_.ddmcDiagnostics_.externalSourceExplicitFallbackFaceCount += data.externalSourceBoundaryFaceCount;
                 }
             }
         }
@@ -591,7 +591,7 @@ public:
                     data.fluxMatrix[3] += area * ny * ny;
                     data.fluxMatrix[4] += area * ny * nz;
                     data.fluxMatrix[5] += area * nz * nz;
-                    ++owner_.ddmcExternalSourceAcceleratedFaceCount_;
+                    ++owner_.ddmcDiagnostics_.externalSourceAcceleratedFaceCount;
                     continue;
                 }
                 const std::pair<std::size_t, std::size_t> &neighbors =
@@ -640,7 +640,7 @@ public:
                     if(!(normalMagnitude > 0.0) || !std::isfinite(normalMagnitude) ||
                         !(area > 0.0) || !std::isfinite(area))
                     {
-                        ++owner_.ddmcLeakInvalidGeometryCount_;
+                        ++owner_.ddmcDiagnostics_.leakInvalidGeometryCount;
                         data.boundaryExcluded = true;
                         continue;
                     }
@@ -664,7 +664,7 @@ public:
                     if(!(boundaryRate > 0.0) ||
                         !std::isfinite(boundaryRate))
                     {
-                        ++owner_.ddmcLeakInvalidGeometryCount_;
+                        ++owner_.ddmcDiagnostics_.leakInvalidGeometryCount;
                         continue;
                     }
 
@@ -705,7 +705,7 @@ public:
                 if(!(normalMag > 0.0) || !std::isfinite(normalMag) ||
                     !(area > 0.0) || !std::isfinite(area))
                 {
-                    ++owner_.ddmcLeakInvalidGeometryCount_;
+                    ++owner_.ddmcDiagnostics_.leakInvalidGeometryCount;
                     continue;
                 }
                 normal = normal / normalMag;
@@ -727,7 +727,7 @@ public:
                 }
                 if(!(sourceDistance > 0.0) || !std::isfinite(sourceDistance))
                 {
-                    ++owner_.ddmcLeakInvalidGeometryCount_;
+                    ++owner_.ddmcDiagnostics_.leakInvalidGeometryCount;
                     continue;
                 }
 
@@ -994,9 +994,9 @@ public:
                     double const residual = ddmc::ReciprocityResidual(
                         owner_.componentGrid().GetVolume(i), forward.internalRate,
                         owner_.componentGrid().GetVolume(j), reverse.internalRate);
-                    owner_.ddmcLeakReciprocityResidualMax_ = std::max(
-                        owner_.ddmcLeakReciprocityResidualMax_, residual);
-                    ++owner_.ddmcLeakReciprocityCheckCount_;
+                    owner_.ddmcDiagnostics_.leakReciprocityResidualMax = std::max(
+                        owner_.ddmcDiagnostics_.leakReciprocityResidualMax, residual);
+                    ++owner_.ddmcDiagnostics_.leakReciprocityCheckCount;
                     break;
                 }
             }
@@ -1008,12 +1008,12 @@ public:
         if(advectionActive())
         {
             std::array<unsigned long long, 7> counts{};
-            for(std::size_t bin = 0; bin < owner_.ddmcAdvectionPecletHistogram_.size(); ++bin)
+            for(std::size_t bin = 0; bin < owner_.ddmcDiagnostics_.advectionPecletHistogram.size(); ++bin)
             {
-                counts[bin] = owner_.ddmcAdvectionPecletHistogram_[bin];
+                counts[bin] = owner_.ddmcDiagnostics_.advectionPecletHistogram[bin];
             }
-            counts[6] = owner_.ddmcAdvectionDominatedCellCount_;
-            double maxPeclet = owner_.ddmcMaxCellAdvectionPeclet_;
+            counts[6] = owner_.ddmcDiagnostics_.advectionDominatedCellCount;
+            double maxPeclet = owner_.ddmcDiagnostics_.maxCellAdvectionPeclet;
             int rank = 0;
     #ifdef STORM_WITH_MPI
             MPI_Allreduce(MPI_IN_PLACE, counts.data(), static_cast<int>(counts.size()),
@@ -1063,7 +1063,7 @@ public:
 
     #ifdef STORM_WITH_MPI
             STORM::MPI_reduce_ghost_data(owner_.componentGrid(), owner_.ddmcFluxRhsIntegrated_);
-            ++owner_.ddmcMPIFaceFluxReductionCount_;
+            ++owner_.ddmcDiagnostics_.mpiFaceFluxReductionCount;
     #endif
 
             for(std::size_t i = 0; i < owner_.componentGrid().GetPointNo(); ++i)
@@ -1116,7 +1116,7 @@ public:
                 else
                 {
                     fluxDt = rhs / data.faceAreaSum;
-                    ++owner_.ddmcMomentumMatrixFallbackCount_;
+                    ++owner_.ddmcDiagnostics_.momentumMatrixFallbackCount;
                 }
 
                 PointT const deltaP = owner_.parameters_.momentumForCoupling(data.sigmaMomentum * owner_.componentGrid().GetVolume(i) * owner_.inverseLightSpeed() * fluxDt);
@@ -1133,7 +1133,7 @@ public:
                     (ScalarProd(ext.momentum, deltaP) + 0.5 * ScalarProd(deltaP, deltaP)) / ext.mass;
                 ext.momentum += deltaP;
                 radiation_imc_detail::addTotalEnergyIfPresent(ext, kineticChange);
-                ++owner_.ddmcMomentumFeedbackCount_;
+                ++owner_.ddmcDiagnostics_.momentumFeedbackCount;
             }
         }
     }
@@ -1230,7 +1230,7 @@ public:
         if(!particle.radiationState.invariantHolds())
         {
             exitDDMCToTransport(true);
-            ++owner_.ddmcFallbackCount_;
+            ++owner_.ddmcDiagnostics_.fallbackCount;
             return false;
         }
         DDMCCellData const &data = owner_.ddmcCellData_[cellIndex];
@@ -1246,7 +1246,7 @@ public:
             std::size_t const currentCellID = (exchangedCellID == std::numeric_limits<std::size_t>::max())? cellIndex : exchangedCellID;
             if(currentCellID == particle.radiationState.bypassCellID)
             {
-                ++owner_.ddmcFallbackCount_;
+                ++owner_.ddmcDiagnostics_.fallbackCount;
                 return false;
             }
         }
@@ -1256,7 +1256,7 @@ public:
             if(data.groupCutoff == 0 or data.groupCutoff > NumGroups)
             {
                 exitDDMCToTransport(true);
-                ++owner_.ddmcFallbackCount_;
+                ++owner_.ddmcDiagnostics_.fallbackCount;
                 return false;
             }
             MCParticle frequencyProbe = particle;
@@ -1272,7 +1272,7 @@ public:
             if(coFreq >= owner_.energyBoundaries_[data.groupCutoff])
             {
                 exitDDMCToTransport(true);
-                ++owner_.ddmcFallbackCount_;
+                ++owner_.ddmcDiagnostics_.fallbackCount;
                 return false;
             }
         }
@@ -1340,7 +1340,7 @@ public:
         if(eventRate <= 0.0)
         {
             exitDDMCToTransport(true);
-            ++owner_.ddmcFallbackCount_;
+            ++owner_.ddmcDiagnostics_.fallbackCount;
             return false;
         }
 
@@ -1377,13 +1377,13 @@ public:
         double const compressionDt = std::min(dt, compressionAllowance);
         if(useComovingFrame && data.velocityDivergence != 0.0)
         {
-            ++owner_.ddmcCompressionMovingStepCount_;
+            ++owner_.ddmcDiagnostics_.compressionMovingStepCount;
         }
         if(useComovingFrame && data.velocityDivergence != 0.0 &&
            compressionAllowance > 0.0 && compressionAllowance < dt)
         {
             // The packet's clock runs out during this step.
-            ++owner_.ddmcCompressionLimitedStepCount_;
+            ++owner_.ddmcDiagnostics_.compressionLimitedStepCount;
         }
         owner_.advanceCompressionClock(particle, data.compressionClockRate, dt);
         bool const censusEvent = tCensus <= tEvent && tCensus <= tCutoff;
@@ -1429,11 +1429,11 @@ public:
                     double const work = particle.weight - weightBeforeShift;
                     if(work > 0.0)
                     {
-                        owner_.ddmcCompressionWorkGain_ += work;
+                        owner_.ddmcDiagnostics_.compressionWorkGain += work;
                     }
                     else
                     {
-                        owner_.ddmcCompressionWorkLoss_ -= work;
+                        owner_.ddmcDiagnostics_.compressionWorkLoss -= work;
                     }
                     if(owner_.parameters_.postProcess.enabled and owner_.observer_)
                     {
@@ -1536,16 +1536,16 @@ public:
                     }
                 }
             }
-            ++owner_.ddmcStepCount_;
+            ++owner_.ddmcDiagnostics_.stepCount;
             return true;
         }
 
-        ++owner_.ddmcStepCount_;
+        ++owner_.ddmcDiagnostics_.stepCount;
 
         if(cutoffEvent)
         {
-            ++owner_.ddmcCompressionCutoffCount_;
-            owner_.ddmcCompressionCutoffEnergy_ += particle.weight;
+            ++owner_.ddmcDiagnostics_.compressionCutoffCount;
+            owner_.ddmcDiagnostics_.compressionCutoffEnergy += particle.weight;
             particle.radiationState.set(RadiationTransportState<PointT>::CompressionConverted);
             particle.frequency = std::nextafter(owner_.energyBoundaries_[data.groupCutoff], std::numeric_limits<double>::max());
             owner_.notePostProcessDDMCRedistribution(particle);
@@ -1639,7 +1639,7 @@ public:
                 owner_.observer_->addTimedOutEnergy(particle.weight);
             }
             functionality.change = ParticleStatus::DONE;
-            ++owner_.ddmcCensusCount_;
+            ++owner_.ddmcDiagnostics_.censusCount;
             return true;
         }
 
@@ -1704,8 +1704,8 @@ public:
 
                 nOut = source.outwardNormal / std::max(fastabs(source.outwardNormal), std::numeric_limits<double>::min());
                 double const eventEnergy = std::abs(particle.weight);
-                ++owner_.ddmcExternalSourceThermalizationCount_;
-                owner_.ddmcExternalSourceThermalizedEnergy_ += eventEnergy;
+                ++owner_.ddmcDiagnostics_.externalSourceThermalizationCount;
+                owner_.ddmcDiagnostics_.externalSourceThermalizedEnergy += eventEnergy;
                 if(owner_.parameters_.withMultigroupOpacity)
                 {
                     particle.frequency = owner_.observerProcess_->samplePostProcessExternalSourcePlanckFrequency(owner_.cells_[cellIndex]);
@@ -1739,10 +1739,10 @@ public:
                     particle.location = (1.0 - nudge) * source.location + nudge * owner_.componentGrid().GetMeshPoint(cellIndex);
                     particle.radiationState.clearDDMC();
                     functionality.change = ParticleStatus::NO_CELL_MOVE;
-                    ++owner_.ddmcExternalSourceToIMCCount_;
-                    owner_.ddmcExternalSourceToIMCEnergy_ += eventEnergy;
-                    ++owner_.ddmcLeakCount_;
-                    ++owner_.ddmcTransportLeakCount_;
+                    ++owner_.ddmcDiagnostics_.externalSourceToIMCCount;
+                    owner_.ddmcDiagnostics_.externalSourceToIMCEnergy += eventEnergy;
+                    ++owner_.ddmcDiagnostics_.leakCount;
+                    ++owner_.ddmcDiagnostics_.transportLeakCount;
                     return true;
                 }
 
@@ -1762,9 +1762,9 @@ public:
                 particle.radiationState.set(RadiationTransportState<PointT>::DDMCCellResident);
                 particle.radiationState.set(RadiationTransportState<PointT>::DDMCComovingFrame);
                 functionality.change = ParticleStatus::NO_CELL_MOVE;
-                ++owner_.ddmcExternalSourceStayDDMCCount_;
-                ++owner_.ddmcLeakCount_;
-                ++owner_.ddmcResidentLeakCount_;
+                ++owner_.ddmcDiagnostics_.externalSourceStayDDMCCount;
+                ++owner_.ddmcDiagnostics_.leakCount;
+                ++owner_.ddmcDiagnostics_.residentLeakCount;
                 return true;
             }
 
@@ -1801,13 +1801,13 @@ public:
                 functionality.change = ParticleStatus::CELL_MOVE;
                 functionality.nextCellIndex = chosen->nextCellIndex;
                 functionality.boundaryCrossing = owner_.componentGrid().IsPointOutsideBox(chosen->nextCellIndex);
-                ++owner_.ddmcResidentLeakCount_;
+                ++owner_.ddmcDiagnostics_.residentLeakCount;
                 if(chosen->nextCellIndex >= owner_.componentGrid().GetPointNo())
                 {
-                    ++owner_.ddmcRemoteResidentLeakCount_;
+                    ++owner_.ddmcDiagnostics_.remoteResidentLeakCount;
                 }
-                ++owner_.ddmcAdvectiveLeakCount_;
-                ++owner_.ddmcLeakCount_;
+                ++owner_.ddmcDiagnostics_.advectiveLeakCount;
+                ++owner_.ddmcDiagnostics_.leakCount;
                 return true;
             }
             double mu = useDDMCChannel
@@ -1940,17 +1940,17 @@ public:
             functionality.boundaryCrossing = owner_.componentGrid().IsPointOutsideBox(chosen->nextCellIndex);
             if(targetDDMC)
             {
-                ++owner_.ddmcResidentLeakCount_;
+                ++owner_.ddmcDiagnostics_.residentLeakCount;
                 if(chosen->nextCellIndex >= owner_.componentGrid().GetPointNo())
                 {
-                    ++owner_.ddmcRemoteResidentLeakCount_;
+                    ++owner_.ddmcDiagnostics_.remoteResidentLeakCount;
                 }
             }
             else
             {
-                ++owner_.ddmcTransportLeakCount_;
+                ++owner_.ddmcDiagnostics_.transportLeakCount;
             }
-            ++owner_.ddmcLeakCount_;
+            ++owner_.ddmcDiagnostics_.leakCount;
         }
         else
         {
@@ -1963,7 +1963,7 @@ public:
                     owner_.observer_->addTimedOutEnergy(particle.weight);
                 }
                 functionality.change = ParticleStatus::DONE;
-                ++owner_.ddmcCensusCount_;
+                ++owner_.ddmcDiagnostics_.censusCount;
                 return true;
             }
             CellT &cell = owner_.cells_[cellIndex];
@@ -1988,7 +1988,7 @@ public:
             owner_.notePostProcessStochasticEvent(particle);
             exitDDMCToTransport(false);
             functionality.change = ParticleStatus::NO_CELL_MOVE;
-            ++owner_.ddmcUpscatterCount_;
+            ++owner_.ddmcDiagnostics_.upscatterCount;
             return true;
         }
         return true;
@@ -2038,7 +2038,7 @@ public:
         std::size_t const sourceCellID = pointID(sourceCellIndex);
         std::size_t const targetCellID = pointID(targetCellIndex);
         DDMCDiagnosticEventKey const key{kind, faceIndex, sourceCellID, targetCellID, group};
-        auto inserted = owner_.ddmcDiagnosticEvents_.emplace(key, DDMCDiagnosticEventAccumulator{});
+        auto inserted = owner_.ddmcDiagnostics_.diagnosticEvents.emplace(key, DDMCDiagnosticEventAccumulator{});
         DDMCDiagnosticEventAccumulator &entry = inserted.first->second;
         if(inserted.second)
         {
@@ -2204,8 +2204,8 @@ public:
         {
             return false;
         }
-        ++owner_.ddmcInterfaceIncidentCount_;
-        owner_.ddmcInterfaceMinimumMu_ = std::min(owner_.ddmcInterfaceMinimumMu_, mu);
+        ++owner_.ddmcDiagnostics_.interfaceIncidentCount;
+        owner_.ddmcDiagnostics_.interfaceMinimumMu = std::min(owner_.ddmcDiagnostics_.interfaceMinimumMu, mu);
 
         double movingFactor = 1.0;
         auto bypassMovingInterface = [&]()
@@ -2215,8 +2215,8 @@ public:
                 targetCellIndex, faceIndex, diagnosticGroup, faceComoving.weight,
                 sourceGroupCutoff, targetGroupCutoff, mu,
                 std::numeric_limits<double>::quiet_NaN());
-            ++owner_.ddmcMovingInterfaceBypassCount_;
-            ++owner_.ddmcInterfaceBypassCount_;
+            ++owner_.ddmcDiagnostics_.movingInterfaceBypassCount;
+            ++owner_.ddmcDiagnostics_.interfaceBypassCount;
             functionality.change = ParticleStatus::CELL_MOVE;
             functionality.nextCellIndex = targetCellIndex;
             return true;
@@ -2229,22 +2229,22 @@ public:
                 double const betaNormal = -ScalarProd(faceVelocity, normal) * owner_.inverseLightSpeed();
                 if(not std::isfinite(betaNormal) or std::abs(betaNormal) > owner_.parameters_.ddmcMaxInterfaceVelocityOverC)
                 {
-                    ++owner_.ddmcInterfaceGuFallbackCount_;
+                    ++owner_.ddmcDiagnostics_.interfaceGuFallbackCount;
                     particle.radiationState.bypassCellID = targetID;
                     return bypassMovingInterface();
                 }
                 movingFactor = ddmc::MovingFactor(mu, betaNormal);
                 if(std::isfinite(movingFactor))
                 {
-                    owner_.ddmcMovingInterfaceMaxFactor_ = std::max(owner_.ddmcMovingInterfaceMaxFactor_, movingFactor);
+                    owner_.ddmcDiagnostics_.movingInterfaceMaxFactor = std::max(owner_.ddmcDiagnostics_.movingInterfaceMaxFactor, movingFactor);
                 }
                 if(!(movingFactor > 0.0) or not std::isfinite(movingFactor) or movingFactor > owner_.parameters_.ddmcMaxMovingInterfaceWeightCorrection)
                 {
-                    ++owner_.ddmcInterfaceGuFallbackCount_;
+                    ++owner_.ddmcDiagnostics_.interfaceGuFallbackCount;
                     particle.radiationState.bypassCellID = targetID;
                     return bypassMovingInterface();
                 }
-                ++owner_.ddmcInterfaceGuAppliedCount_;
+                ++owner_.ddmcDiagnostics_.interfaceGuAppliedCount;
             }
         }
 
@@ -2281,7 +2281,7 @@ public:
 
         if(owner_.lifecycleProcess_->randomUnitOpen(particle) > admission)
         {
-            ++owner_.ddmcInterfaceReflectedCount_;
+            ++owner_.ddmcDiagnostics_.interfaceReflectedCount;
             // Diffuse-albedo rejection stays in the source IMC cell.  The
             // incoming direction is not reflected specularly at a transport-
             // diffusion interface.
@@ -2340,7 +2340,7 @@ public:
 
         faceComoving.weight *= movingFactor;
         targetComoving = faceComoving;
-        ++owner_.ddmcInterfaceAdmittedCount_;
+        ++owner_.ddmcDiagnostics_.interfaceAdmittedCount;
         if constexpr(radiation_imc_detail::has_member_velocity<CellT>::value)
         {
             if(useVelocityFrames)
@@ -2402,7 +2402,7 @@ public:
             if(targetCellIndex < owner_.componentGrid().GetPointNo())
             {
                 this->addDDMCFluxContribution(targetCellIndex, contribution);
-                ++owner_.ddmcInterfaceFluxTallyCount_;
+                ++owner_.ddmcDiagnostics_.interfaceFluxTallyCount;
             }
             else
             {
@@ -2433,7 +2433,7 @@ public:
             extra.cellIndex = targetCellIndex;
             extra.location = targetCenter;
             particlesToAdd.push_back(std::move(extra));
-            ++owner_.ddmcInterfaceSplitPacketCount_;
+            ++owner_.ddmcDiagnostics_.interfaceSplitPacketCount;
         }
         this->recordDDMCDiagnosticEvent(
             DDMCDiagnosticEventKind::IMCAdmitted, sourceCellIndex,
@@ -2709,7 +2709,7 @@ public:
             return "unknown";
         };
 
-        for(auto const &item : owner_.ddmcDiagnosticEvents_)
+        for(auto const &item : owner_.ddmcDiagnostics_.diagnosticEvents)
         {
             DDMCDiagnosticEventKey const &key = item.first;
             DDMCDiagnosticEventAccumulator const &entry = item.second;

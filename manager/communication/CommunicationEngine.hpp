@@ -44,9 +44,42 @@ public:
     // memory freed.
     virtual void AppendLocal(std::vector<MCParticle> &&particles) = 0;
     virtual void Detach(rank_t source, std::vector<MCParticle> &particles) = 0;
+    /* Hands the particles queued from source, where they are, to consume(particles, count) and empties the queue:
+       for queues in GPU memory, read in place by a GPU stage. False, and nothing done, when the engine keeps them on
+       the host (Detach them). */
+    virtual bool ConsumeInPlace(rank_t source, const std::function<void(const MCParticle *, size_t)> &consume)
+    {
+        (void)source;
+        (void)consume;
+        return false;
+    }
+    /* For a transport that routes its particles on a GPU: whether the engine sends from GPU memory, and then its
+       outbox, a buffer of at least count particles there (the engine's, so that the network reads it in place; a
+       larger count invalidates the one given before). A GPU stage writes the particles into it, grouped by
+       destination; SendOutbox sends the group [first, first + count) to its destination. */
+    virtual bool SendsInPlace() const
+    {
+        return false;
+    }
+    virtual MCParticle *Outbox(size_t count)
+    {
+        (void)count;
+        return nullptr;
+    }
+    virtual void SendOutbox(rank_t destination, size_t first, size_t count)
+    {
+        (void)destination;
+        (void)first;
+        (void)count;
+    }
     virtual size_t LocalSize(rank_t source) const = 0;
     virtual const std::vector<rank_t> &Neighbors() const = 0;
-    virtual void VisitLocal(const std::function<void(MCParticle &)> &visit) = 0;
+    /* Ranks to connect to at the next Prepare besides the ghosts' owners, for that step only (a rebalance's census
+       goes to the ranks that took its cells). Every rank must name the ranks that name it. */
+    virtual void AddPeers(const std::vector<rank_t> &peers)
+    {
+        (void)peers;
+    }
     virtual void ShrinkBuffers()
     {
     }
@@ -113,12 +146,6 @@ public:
         {
             std::copy_n(local, count, result);
         }
-    }
-    bool Agree(bool local) const
-    {
-        int vote = local;
-        Reduce(&vote, &vote, 1, Reduction::Min, true);
-        return vote != 0;
     }
     void Barrier() const
     {

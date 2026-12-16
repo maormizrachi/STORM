@@ -45,7 +45,11 @@ unchanged:
 | --- | --- | --- |
 | `--transport-work-scale` | Multiplier on measured per-cell transport work in mesh balancing | `1` |
 | `--rebalance-interval` | Cycles between balance checks after the checks at cycles 1 and 2 | `10` |
+| `--voronoi-subdomains` | Voronoi thread subdomains per rank (each builds its Delaunay part on its own host thread); `0` builds each rank as one domain | host threads |
+| `--voronoi-builder` | `delaunay` or `clipping` (each cell clipped on its own, on host threads or the GPU as VOLT configures `madvoro.build.clipping`; no subdomains) | `delaunay` |
+| `--host-census-migration` | Move the census through a rebalance on the host (download, MPI exchange, upload) even when the transport keeps it on the GPU; by default it moves GPU to GPU at the start of the next step | off |
 | `--transport-inner-steps` | Maximum events per particle in a Kokkos transport wave | `64` |
+| `--seed` | Seed of the photons' random streams; independent runs need different seeds (the default seed is fixed, so runs with the same mesh share their first cycle) | the transport's own |
 
 `--transport-inner-steps` requires a Kokkos build.
 

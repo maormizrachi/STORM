@@ -9,11 +9,6 @@
 
 namespace STORM {
 
-inline bool Close2Zero(double x)
-{
-    return std::abs(x) < 1e-12;
-}
-
 // |a - b| within 1e-12 of `scale`, the magnitude of the data. An absolute
 // tolerance would snap every point of data far below 1 (cumulative opacities
 // in cm^-1 can be ~1e-40) onto the next node.

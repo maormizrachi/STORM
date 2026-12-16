@@ -404,12 +404,9 @@ public:
                 const bool sharedDDMC = owner_.waveTransport_->WaveDDMCEligible();
                 const bool sharedDDMCEvent =
                     owner_.waveTransport_->WaveDDMCEventEligible();
-                ddmc::ColdState<PointT> cold;
-                cold.pendingFlux = particle.radiationState.pendingFlux;
                 if(sharedDDMCEvent)
                 {
-                    const ddmc::AdvanceResult<PointT> result = ddmc::AdvanceDDMC(particle, cold, owner_.waveTransport_->GetHostTransportViews());
-                    particle.radiationState.pendingFlux = cold.pendingFlux;
+                    const ddmc::AdvanceResult<PointT> result = ddmc::AdvanceDDMC(particle, owner_.waveTransport_->GetHostTransportViews());
                     if(result.error != ddmc::AdvanceError::None)
                     {
                         if(result.error == ddmc::AdvanceError::HostFallback)
@@ -444,26 +441,26 @@ public:
                                 owner_.observer_->addCutoffEnergy(particle.weight);
                             }
                         }
-                        ++owner_.ddmcStepCount_;
+                        ++owner_.ddmcDiagnostics_.stepCount;
                         if(result.event == ddmc::AdvanceEvent::Census)
                         {
-                            ++owner_.ddmcCensusCount_;
+                            ++owner_.ddmcDiagnostics_.censusCount;
                         }
                         else if(result.event == ddmc::AdvanceEvent::DDMCLeak)
                         {
-                            ++owner_.ddmcLeakCount_;
-                            ++owner_.ddmcResidentLeakCount_;
+                            ++owner_.ddmcDiagnostics_.leakCount;
+                            ++owner_.ddmcDiagnostics_.residentLeakCount;
                             if(result.remotePendingFlux)
-                                ++owner_.ddmcRemoteResidentLeakCount_;
+                                ++owner_.ddmcDiagnostics_.remoteResidentLeakCount;
                         }
                         else if(result.event == ddmc::AdvanceEvent::IMCLeak)
                         {
-                            ++owner_.ddmcLeakCount_;
-                            ++owner_.ddmcTransportLeakCount_;
+                            ++owner_.ddmcDiagnostics_.leakCount;
+                            ++owner_.ddmcDiagnostics_.transportLeakCount;
                         }
                         else if(result.event == ddmc::AdvanceEvent::Upscatter)
                         {
-                            ++owner_.ddmcUpscatterCount_;
+                            ++owner_.ddmcDiagnostics_.upscatterCount;
                         }
                         return result.step;
                     }
@@ -471,8 +468,7 @@ public:
                 if(sharedDDMC)
                 {
                     wave::TransportResult imcResult = transport::AdvanceIMC(particle, owner_.waveTransport_->GetHostTransportViews());
-                    const ddmc::InterfaceResult interface = wave::ApplyDDMCInterface(particle, cold, imcResult, owner_.waveTransport_->GetHostTransportViews());
-                    particle.radiationState.pendingFlux = cold.pendingFlux;
+                    const ddmc::InterfaceResult interface = wave::ApplyDDMCInterface(particle, imcResult, owner_.waveTransport_->GetHostTransportViews());
                     if(interface.taken and interface.event == ddmc::InterfaceEvent::Admitted and interface.extraSplitCount > 0)
                     {
                         const cell_index_t targetCellIndex = imcResult.step.nextCellIndex;
@@ -1127,20 +1123,7 @@ public:
     void postStepImpl(const std::vector<MCParticle> &particles, double fullDt, bool includeDeviceCensus)
     {
         const std::size_t Ncells = owner_.componentGrid().GetPointNo();
-        owner_.waveTransport_->addTallies(
-            owner_.pendingMaterialEnergy_,
-            owner_.pendingRadiationEnergy_,
-            owner_.pendingGroupRadiationEnergy_,
-            owner_.pendingMomentum_,
-            owner_.ddmcFluxRhsIntegrated_,
-            owner_.rwStepCount_,
-            owner_.ddmcStepCount_,
-            owner_.ddmcLeakCount_,
-            owner_.ddmcResidentLeakCount_,
-            owner_.ddmcTransportLeakCount_,
-            owner_.ddmcRemoteResidentLeakCount_,
-            owner_.ddmcCensusCount_);
-        owner_.waveTransport_->addDDMCDiagnostics();
+        owner_.waveTransport_->addTallies();
         owner_.lifecycleProcess_->applyTransportTallies();
         double const tallyDt = owner_.parameters_.postProcess.enabled? owner_.parameters_.postProcess.transportTime : fullDt;
         for(std::size_t i = 0; i < Ncells; ++i)
@@ -1357,23 +1340,23 @@ public:
             << " ddmc_channel_rate_sum=" << ddmcChannelRate
             << " ddmc_transport_channel_rate_sum=" << transportChannelRate
             << " ddmc_mixed_face_count=" << mixedFaces
-            << " ddmc_resident_leaks=" << owner_.ddmcResidentLeakCount_
-            << " ddmc_transport_leaks=" << owner_.ddmcTransportLeakCount_
-            << " ddmc_remote_resident_leaks=" << owner_.ddmcRemoteResidentLeakCount_
-            << " ddmc_mpi_face_flux_reductions=" << owner_.ddmcMPIFaceFluxReductionCount_
-            << " ddmc_leak_invalid_geometry=" << owner_.ddmcLeakInvalidGeometryCount_
-            << " ddmc_leak_reciprocity_max=" << owner_.ddmcLeakReciprocityResidualMax_
-            << " ddmc_interface_incident=" << owner_.ddmcInterfaceIncidentCount_
-            << " ddmc_interface_admitted=" << owner_.ddmcInterfaceAdmittedCount_
-            << " ddmc_interface_reflected=" << owner_.ddmcInterfaceReflectedCount_
-            << " ddmc_interface_gu_applied=" << owner_.ddmcInterfaceGuAppliedCount_
-            << " ddmc_interface_gu_fallback=" << owner_.ddmcInterfaceGuFallbackCount_
-            << " ddmc_interface_bypass=" << owner_.ddmcInterfaceBypassCount_
-            << " ddmc_interface_split_packets=" << owner_.ddmcInterfaceSplitPacketCount_
-            << " ddmc_interface_min_mu=" << owner_.ddmcInterfaceMinimumMu_
-            << " ddmc_interface_max_gu=" << owner_.ddmcMovingInterfaceMaxFactor_
-            << " ddmc_interface_flux_tallies=" << owner_.ddmcInterfaceFluxTallyCount_
-            << " ddmc_leak_reciprocity_checks=" << owner_.ddmcLeakReciprocityCheckCount_;
+            << " ddmc_resident_leaks=" << owner_.ddmcDiagnostics_.residentLeakCount
+            << " ddmc_transport_leaks=" << owner_.ddmcDiagnostics_.transportLeakCount
+            << " ddmc_remote_resident_leaks=" << owner_.ddmcDiagnostics_.remoteResidentLeakCount
+            << " ddmc_mpi_face_flux_reductions=" << owner_.ddmcDiagnostics_.mpiFaceFluxReductionCount
+            << " ddmc_leak_invalid_geometry=" << owner_.ddmcDiagnostics_.leakInvalidGeometryCount
+            << " ddmc_leak_reciprocity_max=" << owner_.ddmcDiagnostics_.leakReciprocityResidualMax
+            << " ddmc_interface_incident=" << owner_.ddmcDiagnostics_.interfaceIncidentCount
+            << " ddmc_interface_admitted=" << owner_.ddmcDiagnostics_.interfaceAdmittedCount
+            << " ddmc_interface_reflected=" << owner_.ddmcDiagnostics_.interfaceReflectedCount
+            << " ddmc_interface_gu_applied=" << owner_.ddmcDiagnostics_.interfaceGuAppliedCount
+            << " ddmc_interface_gu_fallback=" << owner_.ddmcDiagnostics_.interfaceGuFallbackCount
+            << " ddmc_interface_bypass=" << owner_.ddmcDiagnostics_.interfaceBypassCount
+            << " ddmc_interface_split_packets=" << owner_.ddmcDiagnostics_.interfaceSplitPacketCount
+            << " ddmc_interface_min_mu=" << owner_.ddmcDiagnostics_.interfaceMinimumMu
+            << " ddmc_interface_max_gu=" << owner_.ddmcDiagnostics_.movingInterfaceMaxFactor
+            << " ddmc_interface_flux_tallies=" << owner_.ddmcDiagnostics_.interfaceFluxTallyCount
+            << " ddmc_leak_reciprocity_checks=" << owner_.ddmcDiagnostics_.leakReciprocityCheckCount;
         return out.str();
     }
 

@@ -161,31 +161,12 @@ public:
             const std::size_t entry = source::EntryFromPhotonSlot(plan.entryOffsets.data(), entryCount, slot);
             const std::size_t cellIndex = plan.entryCell[entry];
             const std::uint64_t rngKey = source::PhotonRngKey(plan.entryRngKey[entry], slot - plan.entryOffsets[entry]);
-            source::EmittedScalars scalars;
-            PointT location{};
-            PointT velocity{};
-            source::EmitSourcePacket(
-                views,
-                cellIndex,
-                rngKey,
-                plan.energyPerPhoton[entry],
-                plan.fixedFrequencies ? &plan.fixedFrequency[entry] : nullptr,
-                location,
-                velocity,
-                scalars);
             MCParticle &particle = newParticles[firstSlot + slot];
-            particle.location = location;
-            particle.velocity = velocity;
-            particle.frequency = scalars.frequency;
-            particle.weight = scalars.weight;
-            particle.initialWeight = scalars.initialWeight;
-            particle.rngKey = scalars.rngKey;
-            particle.rngCounter = scalars.rngCounter;
-            particle.cellIndex = scalars.cellIndex;
+            source::EmitSourcePacket(views, cellIndex, rngKey, plan.energyPerPhoton[entry],
+                                     plan.fixedFrequencies ? &plan.fixedFrequency[entry] : nullptr, particle);
             particle.cellID = radiation_imc_detail::cellID(owner_.cells_[cellIndex]);
             particle.sourceCellID = particle.cellID;
             particle.id = std::numeric_limits<std::size_t>::max();
-            particle.timeLeft = scalars.timeLeft;
             particle.steps = 0;
             particle.compressionClock = 0.0;
             particle.radiationState.set(
@@ -236,7 +217,7 @@ public:
         owner_.sourceRngStreamCounter_ = plan.rngStreamBase + plan.totalPhotons;
     }
 
-    void emitPlanToDevice(wave::WaveSourceContext &context, source::Plan &plan)
+    void emitPlanToDevice(wave::WaveSourceContext<PointT> &context, source::Plan &plan)
     {
         this->assignPlanRngKeys(plan);
         context.plan = &plan;

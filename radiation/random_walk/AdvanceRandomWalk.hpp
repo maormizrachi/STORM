@@ -36,9 +36,9 @@ struct RandomWalkResult
     std::uint8_t invalid = 0;
 };
 
-template<typename ParticleT, typename ColdT, typename ViewsT>
+template<typename ParticleT, typename ViewsT>
 VOLT_INLINE_FUNCTION
-RandomWalkResult TryAdvanceRandomWalk(ParticleT &particle, ColdT &cold, const ViewsT &views)
+RandomWalkResult TryAdvanceRandomWalk(ParticleT &particle, const ViewsT &views)
 {
     RandomWalkResult result;
     const RandomWalkView &randomWalk = views.randomWalk;
@@ -146,10 +146,10 @@ RandomWalkResult TryAdvanceRandomWalk(ParticleT &particle, ColdT &cold, const Vi
     }
     particle.weight *= 1.0 + expFactor;
     particle.timeLeft -= dt;
-    ddmc::NotePostProcessStochastic(particle, cold, views);
+    ddmc::NotePostProcessStochastic(particle, views);
     if(views.postProcessEnabled != 0 && views.ddmc.compressionClockRate != nullptr && cellIndex < views.ddmc.cellCount)
     {
-        ddmc::AdvanceCompressionClock(particle, cold, views, views.ddmc.compressionClockRate[cellIndex], dt);
+        ddmc::AdvanceCompressionClock(particle, views, views.ddmc.compressionClockRate[cellIndex], dt);
     }
 
     if(VOLT::Abs(particle.weight) < particle.initialWeight * 1.0e-4)
@@ -263,13 +263,6 @@ RandomWalkResult TryAdvanceRandomWalk(ParticleT &particle, ColdT &cold, const Vi
     return result;
 }
 
-template<typename ParticleT, typename ViewsT>
-VOLT_INLINE_FUNCTION
-RandomWalkResult TryAdvanceRandomWalk(ParticleT &particle, const ViewsT &views)
-{
-    ddmc::ColdState<typename ViewsT::point_type> cold;
-    return TryAdvanceRandomWalk(particle, cold, views);
-}
 
 } // namespace transport
 } // namespace STORM

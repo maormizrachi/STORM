@@ -31,6 +31,18 @@ public:
         return {};
     }
 
+    // Packets leave through every face where the transport runs, as apply() removes them
+    DeviceBoundaryFaceBehavior getDeviceBoundaryFaceBehavior(size_t, size_t, size_t) const override
+    {
+        return DeviceBoundaryFaceBehavior::Absorbing;
+    }
+
+    void addDeviceEscapes(const std::vector<double> &binWeights) override
+    {
+        for(const double weight : binWeights)
+            escapedEnergy_ += weight;
+    }
+
     DDMCBoundaryFaceBehavior getDDMCBoundaryFaceBehavior(
         size_t faceIdx,
         size_t insideCellIndex,

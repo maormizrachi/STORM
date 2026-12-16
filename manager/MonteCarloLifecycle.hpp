@@ -5,11 +5,6 @@ template<typename T, typename Grid, typename Physics>
 void MonteCarloManager<T, Grid, Physics>::step(dt_t fullDt)
 {
     const VOLT::Region profileRegion("storm/step");
-    // if(this->nCells != this->grid.GetPointNo())
-    // {
-    //     std::cout << "Changed grid for rank " << this->rankWorld << ": " << this->nCells << " -> " << this->grid.GetPointNo() <<  std::endl;
-    // }
-
     std::chrono::high_resolution_clock::time_point stepStart = std::chrono::high_resolution_clock::now();
 
     this->nCells = this->grid.GetPointNo();
@@ -19,16 +14,17 @@ void MonteCarloManager<T, Grid, Physics>::step(dt_t fullDt)
         this->ranksGhostMap = GetGhostMap(this->grid);
     }
 #endif
+    this->UploadGhostRoutes();
     std::tie(this->ll, this->ur) = this->grid.GetBoxCoordinates();
 
+    if(this->censusRemapPending)
+    {
+        this->engine->AddPeers(this->censusPeers);
+    }
     this->engine->Prepare();
     this->neighbors = this->engine->Neighbors();
-    this->activeRanks.clear();
-    this->nextActiveRanks.clear();
-    this->activeRankScanCursor = 0;
-    this->activeRankScanRemaining = 0;
-    bool reuseDeviceCensus = false;
-    reuseDeviceCensus = this->deviceCensusValid and not this->HaveParticlesChanged() and this->waveTransport;
+    this->transportRanks.clear();
+    const bool reuseDeviceCensus = this->deviceCensusValid and not this->particlesChanged and this->waveTransport;
     if(this->deviceCensusValid and not reuseDeviceCensus)
     {
         this->MaterializeDeviceCensus();
@@ -78,7 +74,22 @@ void MonteCarloManager<T, Grid, Physics>::step(dt_t fullDt)
                                      : this->ownedParticles.size();
     this->initialParticleCount = initialParticlesNum;
     this->cellsParticleCounters.assign(this->nCells, 0);
-    if(reuseDeviceCensus)
+    if(this->censusRemapPending)
+    {
+        if(not reuseDeviceCensus)
+        {
+            STORMError eo("MonteCarloManager::step: a census to move through a rebalance is not where the transport keeps it");
+            throw eo;
+        }
+        // The packets of cells now on other ranks leave for them in the first transport round
+        this->waveTransport->RemapPendingCensus(this->censusDestinations, this->rankWorld, fullDt);
+        this->cellsParticleCounters = std::move(this->remappedCensusCellCounts);
+        this->cellsParticleCounters.resize(this->nCells, 0);
+        this->censusRemapPending = false;
+        std::vector<CellDestination>().swap(this->censusDestinations);
+        this->censusPeers.clear();
+    }
+    else if(reuseDeviceCensus)
     {
         this->waveTransport->CopyPendingCensusCellCounts(this->nCells, this->cellsParticleCounters);
     }
@@ -112,13 +123,12 @@ void MonteCarloManager<T, Grid, Physics>::step(dt_t fullDt)
         this->PutSelfParticles(std::move(this->ownedParticles));
     }
     this->hostParticlesValid = false;
-    this->ClearParticlesChanged();
+    this->particlesChanged = false;
     this->physics->updateGridData();
 
     // Per-step state; the transport of every generation batch adds to it.
     this->currentStep++;
     this->allStepsCounter = 0;
-    // this->neighbors = this->grid.GetDuplicatedProcs();
     this->cellsStepsCounters.assign(this->nCells, 0);
     this->preStepParticleCount = 0;
     this->startParticleCount = 0;
@@ -134,7 +144,7 @@ void MonteCarloManager<T, Grid, Physics>::step(dt_t fullDt)
     // so a generation never holds all its particles at once. Works on both
     // host transport and WaveTransport whenever source generation runs on host.
     this->stepBatchGeneration = this->config.maxGeneratedParticlesPerRank > 0;
-    if constexpr(wave::HasWaveSourceGeneration<Physics>::value)
+    if constexpr(wave::HasWaveSourceGeneration<Physics, T>::value)
     {
         if(this->physics->SupportsWaveSourceGeneration())
         {
@@ -174,11 +184,11 @@ void MonteCarloManager<T, Grid, Physics>::step(dt_t fullDt)
     std::size_t deviceEmitted = 0;
     {
         const VOLT::Region profileRegion("storm/generation");
-        if constexpr(wave::HasWaveSourceGeneration<Physics>::value)
+        if constexpr(wave::HasWaveSourceGeneration<Physics, T>::value)
         {
             if(this->physics->SupportsWaveSourceGeneration())
             {
-                wave::WaveSourceContext context;
+                wave::WaveSourceContext<T> context;
                 context.transport = &this->WaveTransport();
                 context.firstParticleId =
                     static_cast<particle_id_t>(this->myIDCounter);
@@ -236,7 +246,7 @@ void MonteCarloManager<T, Grid, Physics>::step(dt_t fullDt)
             {
                 if(this->populationControl->SupportsDeviceActivation())
                 {
-                    wave::WavePopulationContext context;
+                    wave::WavePopulationContext<T> context;
                     context.transport = this->waveTransport.get();
                     context.cellCount = this->nCells;
                     context.activationEpoch =
@@ -404,7 +414,7 @@ void MonteCarloManager<T, Grid, Physics>::step(dt_t fullDt)
                       << " remotes=" << globalGpuCounts[10]
                       << " census=" << globalGpuCounts[11]
                       << " splits_created=" << globalGpuCounts[12]
-                      << " removal_unpacks_elided=" << globalGpuCounts[13]
+                      << " removed_on_device=" << globalGpuCounts[13]
                       << " max_ingest=" << globalStagingMaxima[0]
                       << " max_active=" << globalStagingMaxima[1]
                       << std::endl;
@@ -475,7 +485,7 @@ void MonteCarloManager<T, Grid, Physics>::step(dt_t fullDt)
         }
     }
 
-    this->ClearParticlesChanged();
+    this->particlesChanged = false;
 }
 
 
@@ -499,7 +509,7 @@ void MonteCarloManager<T, Grid, Physics>::TransportGenerated(
     }
     size_t preStepParticlesNum = deviceEmitted + newParticles1.size();
     this->preStepParticleCount += preStepParticlesNum;
-    if constexpr(wave::HasWaveSourceGeneration<Physics>::value)
+    if constexpr(wave::HasWaveSourceGeneration<Physics, T>::value)
     {
         if(deviceEmitted > 0)
         {
@@ -576,7 +586,14 @@ void MonteCarloManager<T, Grid, Physics>::TransportGenerated(
     };
 
     this->engine->BeginTransport();
-    this->engine->VisitLocal(initializeParticle);
+    // The packets already queued (in host or GPU memory) join the detached ones, to be initialized on the host
+    for(rank_t rank = 0; rank < static_cast<rank_t>(this->detachedRankParticles.size()); rank++)
+    {
+        std::vector<MCParticle> queued;
+        this->engine->Detach(rank, queued);
+        std::vector<MCParticle> &detached = this->detachedRankParticles[static_cast<size_t>(rank)];
+        detached.insert(detached.end(), queued.begin(), queued.end());
+    }
     for(std::vector<MCParticle> &particles : this->detachedRankParticles)
     {
         for(MCParticle &particle : particles)
@@ -593,14 +610,9 @@ void MonteCarloManager<T, Grid, Physics>::TransportGenerated(
                 const std::size_t peakEstimate = this->stepBatchGeneration
                     ? batchCount
                     : std::max(this->startParticleCount, this->gpuLastStepMaxActive);
-                const std::size_t activeTarget = std::max(this->config.wavePoolMinCapacity,
-                                                          static_cast<std::size_t>(std::ceil(static_cast<double>(peakEstimate) * this->config.wavePoolHeadroomFactor)));
-                std::size_t hostIngestTarget = this->config.waveIngestCapacity;
-                if(hostIngestTarget == 0)
-                {
-                    hostIngestTarget = std::max<std::size_t>(262144, this->config.localTransportBatchSize);
-                }
-                this->WaveTransport().ReservePoolCapacity(activeTarget, hostIngestTarget);
+                const std::size_t activeTarget =
+                    static_cast<std::size_t>(std::ceil(static_cast<double>(peakEstimate) * this->config.wavePoolHeadroomFactor));
+                this->WaveTransport().ReservePoolCapacity(activeTarget, std::max<std::size_t>(262144, this->config.localTransportBatchSize));
             }
             if(this->physics->UsesWaveTransport())
             {
@@ -636,7 +648,11 @@ void MonteCarloManager<T, Grid, Physics>::TransportGenerated(
 
     this->handlerMemoryBytes = this->engine->MemoryBytes();
 
-    this->PrintMemoryDiagnostics(initialParticlesNum, preStepParticlesNum);
+    if(this->rankWorld == 0)
+    {
+        std::cout << "Communication memory on rank 0: " << this->engine->MemoryBytes()
+                  << " bytes; starting local particles: " << initialParticlesNum + preStepParticlesNum << std::endl;
+    }
 
     MEMORY_DEBUG_PRINT("Before main loop in MCM");
 
@@ -768,14 +784,9 @@ void MonteCarloManager<T, Grid, Physics>::TransportGenerated(
 #endif
                 if(needsCompletionVerification)
                 {
-                    // An incomplete chunked scan is not evidence of work.
-                    // Verification retains every negative vote until the
-                    // attempt ends; periodic partial scans can therefore
-                    // veto every attempt forever, even with empty queues.
-                    // Rescan all neighbors before voting, including on the
-                    // iteration that first receives the verification request.
+                    // A round of transport right before voting: the vote is about every queue, as it is now
                     const auto verifyHandleStart = std::chrono::steady_clock::now();
-                    const bool verificationWorkDone = this->HandleAll(data, true);
+                    const bool verificationWorkDone = this->HandleAll(data);
                     this->loopHandleSeconds += std::chrono::duration<double>(
                         std::chrono::steady_clock::now() - verifyHandleStart).count();
                     this->engine->FlushAll();

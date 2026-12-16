@@ -8,10 +8,10 @@
 
 #include "VOLT/Host.hpp"
 
-#include "WaveParticle.hpp"
 #include "GreyIMCKernel.hpp"
 #include "../types.hpp"
 #include "../radiation/RandomWalk.hpp"
+#include "../radiation/ddmc/DDMCDiagnostics.hpp"
 #include "../radiation/ddmc/DDMCTypes.hpp"
 
 namespace STORM
@@ -24,10 +24,10 @@ namespace wave
     Views() gives the loops of storm.transport their pointers, valid until the host next touches this data. The
     pointers are used by many stages, so every stage that uses them is of storm.transport itself, never of one of its
     children (a child could run elsewhere). */
+template<typename PointT>
 class GreyIMCData
 {
 public:
-    template<typename PointT>
     void UploadGrid(const std::vector<std::size_t> &cellFaceOffsets,
                     const std::vector<PointT> &cellCenters,
                     const std::vector<cell_id_t> &cellIDs,
@@ -35,27 +35,29 @@ public:
                     const std::vector<double> &facePlaneOffsets,
                     const std::vector<cell_index_t> &nextCellIndices,
                     const std::vector<std::uint8_t> &boundaryCrossings,
-                    const std::vector<std::uint8_t> &deviceBoundaryBehaviors)
+                    const std::vector<std::uint8_t> &deviceBoundaryBehaviors,
+                    const std::vector<std::uint8_t> &deviceEscapeBins)
     {
         const std::size_t directedFaceCount = normals.size();
         if(cellIDs.size() != cellCenters.size() or
            facePlaneOffsets.size() != directedFaceCount or nextCellIndices.size() != directedFaceCount or
-           boundaryCrossings.size() != directedFaceCount or deviceBoundaryBehaviors.size() != directedFaceCount)
+           boundaryCrossings.size() != directedFaceCount or deviceBoundaryBehaviors.size() != directedFaceCount or
+           deviceEscapeBins.size() != directedFaceCount)
         {
             throw std::runtime_error("GreyIMCData::UploadGrid: directed-face table size mismatch");
         }
         Assign(this->cellFaceOffsets_, cellFaceOffsets);
-        AssignPoints(this->cellCenters_, cellCenters);
+        Assign(this->cellCenters_, cellCenters);
         Assign(this->cellIDs_, cellIDs);
-        AssignPoints(this->normals_, normals);
+        Assign(this->normals_, normals);
         Assign(this->facePlaneOffsets_, facePlaneOffsets);
         Assign(this->nextCellIndices_, nextCellIndices);
         Assign(this->boundaryCrossings_, boundaryCrossings);
         Assign(this->deviceBoundaryBehaviors_, deviceBoundaryBehaviors);
+        Assign(this->deviceEscapeBins_, deviceEscapeBins);
         this->cellCount_ = cellFaceOffsets.empty() ? 0 : cellFaceOffsets.size() - 1;
     }
 
-    template<typename PointT>
     void UploadSourceTets(const std::vector<std::size_t> &tetOffsets,
                           const std::vector<double> &tetCumVolumes,
                           const std::vector<std::uint32_t> &tetTris,
@@ -72,17 +74,16 @@ public:
         Assign(this->sourceTetOffsets_, tetOffsets);
         Assign(this->sourceTetCumVolumes_, tetCumVolumes);
         Assign(this->sourceTetTris_, tetTris);
-        AssignPoints(this->sourceVertices_, vertices);
+        Assign(this->sourceVertices_, vertices);
     }
 
-    template<typename PointT>
     void UploadHydro(const std::vector<PointT> &cellVelocities)
     {
         if(cellVelocities.size() != this->cellCount_)
         {
             throw std::runtime_error("GreyIMCData::UploadHydro: cell count mismatch");
         }
-        AssignPoints(this->cellVelocities_, cellVelocities);
+        Assign(this->cellVelocities_, cellVelocities);
         this->ResetTally(Tally::Momentum, cellVelocities.size());
     }
 
@@ -147,7 +148,6 @@ public:
         groupRadiationEnergy = this->censusGroupRadiationEnergy_.to_std();
     }
 
-    template<typename PointT>
     void UploadDDMC(const ddmc::HostSnapshot<PointT> &snapshot)
     {
         if(snapshot.cellEligible.size() != this->cellCount_)
@@ -172,18 +172,18 @@ public:
         Assign(this->ddmcFaceKinds_, snapshot.faceKinds);
         Assign(this->ddmcTargetEligible_, snapshot.targetDDMCEligible);
         Assign(this->ddmcTargetGroupCutoff_, snapshot.targetGroupCutoff);
-        AssignPoints(this->ddmcOutwardNormals_, snapshot.outwardNormals);
-        AssignPoints(this->ddmcFaceCenters_, snapshot.faceCenters);
+        Assign(this->ddmcOutwardNormals_, snapshot.outwardNormals);
+        Assign(this->ddmcFaceCenters_, snapshot.faceCenters);
         Assign(this->ddmcInterfaceTargetEligible_, snapshot.interfaceTargetEligible);
         Assign(this->ddmcInterfaceTargetSigmaDiffusion_, snapshot.interfaceTargetSigmaDiffusion);
         Assign(this->ddmcInterfaceTargetSingleScatterAlbedo_, snapshot.interfaceTargetSingleScatterAlbedo);
         Assign(this->ddmcInterfaceTargetDistance_, snapshot.interfaceTargetDistance);
         Assign(this->ddmcInterfaceTargetGroupCutoff_, snapshot.interfaceTargetGroupCutoff);
         Assign(this->ddmcInterfaceTargetCellID_, snapshot.interfaceTargetCellID);
-        AssignPoints(this->ddmcInterfaceNormals_, snapshot.interfaceNormals);
-        AssignPoints(this->ddmcInterfaceFaceCenters_, snapshot.interfaceFaceCenters);
-        AssignPoints(this->ddmcInterfaceFaceVelocities_, snapshot.interfaceFaceVelocities);
-        AssignPoints(this->ddmcInterfaceTargetVelocities_, snapshot.interfaceTargetVelocities);
+        Assign(this->ddmcInterfaceNormals_, snapshot.interfaceNormals);
+        Assign(this->ddmcInterfaceFaceCenters_, snapshot.interfaceFaceCenters);
+        Assign(this->ddmcInterfaceFaceVelocities_, snapshot.interfaceFaceVelocities);
+        Assign(this->ddmcInterfaceTargetVelocities_, snapshot.interfaceTargetVelocities);
         const ddmc::WollaegerKernelView wollaeger =
             snapshot.movingInterfaceCorrection ? ddmc::GetKernelTable().View() : ddmc::WollaegerKernelView{};
         this->ddmcWollaegerMu_.assign(wollaeger.mu, wollaeger.mu + wollaeger.size);
@@ -282,6 +282,18 @@ public:
         this->cellTables_.append(fleckFactors.begin(), fleckFactors.end());
         this->ResetTally(Tally::Material, n);
         this->ResetTally(Tally::Radiation, n);
+        this->ResetTally(Tally::Escape, DeviceEscapeBinCount * DeviceEscapeTallySpread);
+    }
+
+    //! \brief The step's weight that left through Absorbing faces, by escape bin (its copies summed)
+    std::vector<double> EscapeTallies() const
+    {
+        const VOLT::vector<double> &escape = this->escapeEnergy_;
+        std::vector<double> bins(DeviceEscapeBinCount, 0.0);
+        for(std::size_t bin = 0; bin < DeviceEscapeBinCount and (bin + 1) * DeviceEscapeTallySpread <= escape.size(); ++bin)
+            for(std::size_t copy = 0; copy < DeviceEscapeTallySpread; ++copy)
+                bins[bin] += escape[bin * DeviceEscapeTallySpread + copy];
+        return bins;
     }
 
     void UploadRandomWalk(const std::vector<std::uint8_t> &cellEligible,
@@ -318,30 +330,23 @@ public:
 
     /*! \brief The transport views, where the loops of storm.transport run. Valid until the host next touches this
         data (an upload, a reset, or reading the tallies). */
-    GreyIMCViews<WaveVec3> Views(double speedOfLight, bool depositMaterialEnergy, bool comovingTransport,
+    GreyIMCViews<PointT> Views(double speedOfLight, bool depositMaterialEnergy, bool comovingTransport,
                                  bool depositMomentum, bool staticScatterers,
                                  bool postProcessEnabled = false, bool recordObserverEnergies = false);
 
-    //! \brief Adds the step's tallies and counters to the host's
-    template<typename PointT>
+    //! \brief Adds the step's energy and momentum tallies, and its random walk steps, to the host's
     void AddTallies(std::vector<double> &materialEnergy,
                     std::vector<double> &radiationEnergy,
                     std::vector<double> &groupRadiationEnergy,
                     std::vector<PointT> &momentum,
                     std::vector<PointT> &ddmcFluxRhs,
-                    std::size_t &randomWalkSteps,
-                    std::size_t &ddmcSteps,
-                    std::size_t &ddmcLeaks,
-                    std::size_t &ddmcResidentLeaks,
-                    std::size_t &ddmcTransportLeaks,
-                    std::size_t &ddmcRemoteResidentLeaks,
-                    std::size_t &ddmcCensus) const
+                    std::size_t &randomWalkSteps) const
     {
         const VOLT::vector<double> &material = this->pendingMaterialEnergy_;
         const VOLT::vector<double> &radiation = this->pendingRadiationEnergy_;
         const VOLT::vector<double> &group = this->pendingGroupRadiationEnergy_;
-        const VOLT::vector<WaveVec3> &pendingMomentum = this->pendingMomentum_;
-        const VOLT::vector<WaveVec3> &flux = this->ddmcFluxRhs_;
+        const VOLT::vector<PointT> &pendingMomentum = this->pendingMomentum_;
+        const VOLT::vector<PointT> &flux = this->ddmcFluxRhs_;
         for(std::size_t i = 0; i < this->cellCount_; i++)
         {
             materialEnergy[i] += material[i];
@@ -367,60 +372,40 @@ public:
             }
         }
         randomWalkSteps += this->Count(this->randomWalkSteps_, 0);
-        ddmcSteps += this->Count(this->ddmcCounts_, Steps);
-        ddmcLeaks += this->Count(this->ddmcCounts_, Leaks);
-        ddmcResidentLeaks += this->Count(this->ddmcCounts_, ResidentLeaks);
-        ddmcTransportLeaks += this->Count(this->ddmcCounts_, TransportLeaks);
-        ddmcRemoteResidentLeaks += this->Count(this->ddmcCounts_, RemoteResidentLeaks);
-        ddmcCensus += this->Count(this->ddmcCounts_, Census);
     }
 
-    void AddDDMCDiagnostics(std::size_t &interfaceIncident,
-                            std::size_t &interfaceAdmitted,
-                            std::size_t &interfaceReflected,
-                            std::size_t &interfaceGuApplied,
-                            std::size_t &interfaceGuFallback,
-                            std::size_t &interfaceBypass,
-                            std::size_t &interfaceSplitPackets,
-                            std::size_t &fallbackCount,
-                            std::size_t &externalSourceThermalization,
-                            std::size_t &externalSourceStayDDMC,
-                            std::size_t &externalSourceToIMC,
-                            double &externalSourceThermalizedEnergy,
-                            double &externalSourceToIMCEnergy) const
+    //! \brief Adds the step's DDMC counters to the host's
+    void AddDDMCCounters(radiation_imc_detail::DDMCDiagnostics &diagnostics) const
     {
-        interfaceIncident += this->Count(this->ddmcCounts_, InterfaceIncident);
-        interfaceAdmitted += this->Count(this->ddmcCounts_, InterfaceAdmitted);
-        interfaceReflected += this->Count(this->ddmcCounts_, InterfaceReflected);
-        interfaceGuApplied += this->Count(this->ddmcCounts_, InterfaceGuApplied);
-        interfaceGuFallback += this->Count(this->ddmcCounts_, InterfaceGuFallback);
-        interfaceBypass += this->Count(this->ddmcCounts_, InterfaceBypass);
-        interfaceSplitPackets += this->Count(this->ddmcCounts_, InterfaceSplitPackets);
-        fallbackCount += this->Count(this->ddmcCounts_, HostFallbacks);
-        externalSourceThermalization += this->Count(this->ddmcCounts_, ExternalSourceThermalization);
-        externalSourceStayDDMC += this->Count(this->ddmcCounts_, ExternalSourceStayDDMC);
-        externalSourceToIMC += this->Count(this->ddmcCounts_, ExternalSourceToIMC);
-        externalSourceThermalizedEnergy += this->Count(this->ddmcEnergies_, ExternalSourceThermalizedEnergy);
-        externalSourceToIMCEnergy += this->Count(this->ddmcEnergies_, ExternalSourceToIMCEnergy);
-    }
-
-    void AddDDMCExtraDiagnostics(std::size_t &advectiveLeaks,
-                                 std::size_t &upscatter,
-                                 std::size_t &compressionCutoffs,
-                                 std::size_t &compressionLimitedSteps,
-                                 std::size_t &compressionMovingSteps,
-                                 double &compressionCutoffEnergy,
-                                 double &compressionWorkGain,
-                                 double &compressionWorkLoss) const
-    {
-        advectiveLeaks += this->Count(this->ddmcCounts_, AdvectiveLeaks);
-        upscatter += this->Count(this->ddmcCounts_, Upscatter);
-        compressionCutoffs += this->Count(this->ddmcCounts_, CompressionCutoffs);
-        compressionLimitedSteps += this->Count(this->ddmcCounts_, CompressionLimitedSteps);
-        compressionMovingSteps += this->Count(this->ddmcCounts_, CompressionMovingSteps);
-        compressionCutoffEnergy += this->Count(this->ddmcEnergies_, CompressionCutoffEnergy);
-        compressionWorkGain += this->Count(this->ddmcEnergies_, CompressionWorkGain);
-        compressionWorkLoss += this->Count(this->ddmcEnergies_, CompressionWorkLoss);
+        const auto count = [this](const DDMCCount index) { return this->Count(this->ddmcCounts_, index); };
+        const auto energy = [this](const DDMCEnergy index) { return this->Count(this->ddmcEnergies_, index); };
+        diagnostics.stepCount += count(Steps);
+        diagnostics.leakCount += count(Leaks);
+        diagnostics.residentLeakCount += count(ResidentLeaks);
+        diagnostics.transportLeakCount += count(TransportLeaks);
+        diagnostics.remoteResidentLeakCount += count(RemoteResidentLeaks);
+        diagnostics.advectiveLeakCount += count(AdvectiveLeaks);
+        diagnostics.censusCount += count(Census);
+        diagnostics.upscatterCount += count(Upscatter);
+        diagnostics.compressionCutoffCount += count(CompressionCutoffs);
+        diagnostics.compressionLimitedStepCount += count(CompressionLimitedSteps);
+        diagnostics.compressionMovingStepCount += count(CompressionMovingSteps);
+        diagnostics.interfaceIncidentCount += count(InterfaceIncident);
+        diagnostics.interfaceAdmittedCount += count(InterfaceAdmitted);
+        diagnostics.interfaceReflectedCount += count(InterfaceReflected);
+        diagnostics.interfaceGuAppliedCount += count(InterfaceGuApplied);
+        diagnostics.interfaceGuFallbackCount += count(InterfaceGuFallback);
+        diagnostics.interfaceBypassCount += count(InterfaceBypass);
+        diagnostics.interfaceSplitPacketCount += count(InterfaceSplitPackets);
+        diagnostics.fallbackCount += count(HostFallbacks);
+        diagnostics.externalSourceThermalizationCount += count(ExternalSourceThermalization);
+        diagnostics.externalSourceStayDDMCCount += count(ExternalSourceStayDDMC);
+        diagnostics.externalSourceToIMCCount += count(ExternalSourceToIMC);
+        diagnostics.externalSourceThermalizedEnergy += energy(ExternalSourceThermalizedEnergy);
+        diagnostics.externalSourceToIMCEnergy += energy(ExternalSourceToIMCEnergy);
+        diagnostics.compressionCutoffEnergy += energy(CompressionCutoffEnergy);
+        diagnostics.compressionWorkGain += energy(CompressionWorkGain);
+        diagnostics.compressionWorkLoss += energy(CompressionWorkLoss);
     }
 
     void AddObserverDDMCEnergies(double &absorbedEnergy,
@@ -473,7 +458,7 @@ private:
     // The tallies the transport adds to, zeroed where the loops run (Tally::Census zeroes the per-cell census)
     enum class Tally
     {
-        Material, Radiation, Momentum, GroupRadiation, Census, GroupCensus, DDMCFlux
+        Material, Radiation, Momentum, GroupRadiation, Census, GroupCensus, DDMCFlux, Escape
     };
 
     //! \brief Resizes the tally to `size` zeroes
@@ -491,32 +476,25 @@ private:
         destination.assign(source.begin(), source.end());
     }
 
-    template<typename PointT>
-    static void AssignPoints(VOLT::vector<WaveVec3> &destination, const std::vector<PointT> &source)
-    {
-        destination.resize(source.size(), VOLT::uninitialized);
-        VOLT::vector<WaveVec3> &points = destination;
-        for(std::size_t i = 0; i < source.size(); ++i)
-            points[i] = WaveVec3(source[i].x, source[i].y, source[i].z);
-    }
-
     VOLT::vector<std::size_t> cellFaceOffsets_;
-    VOLT::vector<WaveVec3> cellCenters_;
+    VOLT::vector<PointT> cellCenters_;
     VOLT::vector<cell_id_t> cellIDs_;
-    VOLT::vector<WaveVec3> normals_;
+    VOLT::vector<PointT> normals_;
     VOLT::vector<double> facePlaneOffsets_;
     VOLT::vector<cell_index_t> nextCellIndices_;
     VOLT::vector<std::uint8_t> boundaryCrossings_;
     VOLT::vector<std::uint8_t> deviceBoundaryBehaviors_;
+    VOLT::vector<std::uint8_t> deviceEscapeBins_;
+    VOLT::vector<double> escapeEnergy_;
     VOLT::vector<std::size_t> sourceTetOffsets_;
     VOLT::vector<double> sourceTetCumVolumes_;
     VOLT::vector<std::uint32_t> sourceTetTris_;
-    VOLT::vector<WaveVec3> sourceVertices_;
+    VOLT::vector<PointT> sourceVertices_;
     VOLT::vector<double> cellTables_; // [absorption | scattering | fleck], each of length cellCount_
-    VOLT::vector<WaveVec3> cellVelocities_;
+    VOLT::vector<PointT> cellVelocities_;
     VOLT::vector<double> pendingMaterialEnergy_;
     VOLT::vector<double> pendingRadiationEnergy_;
-    VOLT::vector<WaveVec3> pendingMomentum_;
+    VOLT::vector<PointT> pendingMomentum_;
     VOLT::vector<double> pendingGroupRadiationEnergy_;
     VOLT::vector<double> censusRadiationEnergy_;
     VOLT::vector<double> censusGroupRadiationEnergy_;
@@ -544,21 +522,21 @@ private:
     VOLT::vector<std::uint8_t> ddmcFaceKinds_;
     VOLT::vector<std::uint8_t> ddmcTargetEligible_;
     VOLT::vector<std::size_t> ddmcTargetGroupCutoff_;
-    VOLT::vector<WaveVec3> ddmcOutwardNormals_;
-    VOLT::vector<WaveVec3> ddmcFaceCenters_;
+    VOLT::vector<PointT> ddmcOutwardNormals_;
+    VOLT::vector<PointT> ddmcFaceCenters_;
     VOLT::vector<std::uint8_t> ddmcInterfaceTargetEligible_;
     VOLT::vector<double> ddmcInterfaceTargetSigmaDiffusion_;
     VOLT::vector<double> ddmcInterfaceTargetSingleScatterAlbedo_;
     VOLT::vector<double> ddmcInterfaceTargetDistance_;
     VOLT::vector<std::size_t> ddmcInterfaceTargetGroupCutoff_;
     VOLT::vector<cell_id_t> ddmcInterfaceTargetCellID_;
-    VOLT::vector<WaveVec3> ddmcInterfaceNormals_;
-    VOLT::vector<WaveVec3> ddmcInterfaceFaceCenters_;
-    VOLT::vector<WaveVec3> ddmcInterfaceFaceVelocities_;
-    VOLT::vector<WaveVec3> ddmcInterfaceTargetVelocities_;
+    VOLT::vector<PointT> ddmcInterfaceNormals_;
+    VOLT::vector<PointT> ddmcInterfaceFaceCenters_;
+    VOLT::vector<PointT> ddmcInterfaceFaceVelocities_;
+    VOLT::vector<PointT> ddmcInterfaceTargetVelocities_;
     VOLT::vector<double> ddmcWollaegerMu_;
     VOLT::vector<double> ddmcWollaegerScaledKernel_;
-    VOLT::vector<WaveVec3> ddmcFluxRhs_;
+    VOLT::vector<PointT> ddmcFluxRhs_;
     VOLT::vector<std::size_t> ddmcCounts_ = VOLT::vector<std::size_t>(DDMCCountNumber, 0);
     VOLT::vector<double> ddmcEnergies_ = VOLT::vector<double>(DDMCEnergyNumber, 0.0);
     VOLT::vector<std::uint8_t> randomWalkEligible_;

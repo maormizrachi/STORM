@@ -25,7 +25,6 @@ enum class ManagerType
 {
     Auto,
     RDMA,
-    Legacy,
     P2P
 };
 
@@ -89,10 +88,6 @@ std::unique_ptr<CommunicationEngine<T>> CreateCommunicationEngine(
     case ManagerType::P2P:
         engine = std::make_unique<P2PCommunicationEngine<T, Grid>>(grid, config, comm);
         log("Using P2P (two-sided MPI)");
-        break;
-    case ManagerType::Legacy:
-        log("Legacy manager is deprecated; using the unified manager with RDMA");
-        engine = std::make_unique<RDMACommunicationEngine<T, Grid>>(grid, config, comm, ToRDMAType(rdmaEngine));
         break;
     case ManagerType::RDMA:
         engine = std::make_unique<RDMACommunicationEngine<T, Grid>>(grid, config, comm, ToRDMAType(rdmaEngine));
