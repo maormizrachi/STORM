@@ -193,7 +193,7 @@ int main(int argc, char *argv[])
         MonteCarloManager<Vector3D, Grid, IMC> manager = CreateMonteCarloManager<Vector3D, Grid>(
             grid, physics, popControl, boundary);
 #else
-    MonteCarloManager<Vector3D, Grid> manager(grid, physics, popControl, boundary);
+    MonteCarloManager<Vector3D, Grid, IMC> manager(grid, physics, popControl, boundary);
 #endif
 
         manager.getParticles().clear();

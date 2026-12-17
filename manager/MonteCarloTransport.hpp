@@ -388,9 +388,12 @@ void MonteCarloManager<T, Grid, Physics>::TransportOnDevice(MonteCarloStepFinalD
     const std::chrono::steady_clock::time_point mergeStart = std::chrono::steady_clock::now();
     std::vector<MCParticle> &arrivals = this->mergedParticleBuffer;
     arrivals.clear();
-    // The first batch keeps its storage; the others are appended to it
+    // The first batch keeps its storage; the others are appended to it. An empty batch is skipped: swapping it would
+    // hand it the merged buffer's storage, and so, round after round, every rank's slot would keep a buffer of its own
     const auto append = [&arrivals](std::vector<MCParticle> &batch)
     {
+        if(batch.empty())
+            return;
         if(arrivals.empty())
             arrivals.swap(batch);
         else

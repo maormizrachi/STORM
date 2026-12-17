@@ -19,6 +19,9 @@
 #include "radiation/RadiationCell.hpp"
 #include "population/CombPopulationControl.hpp"
 #include "manager/MonteCarloManager.hpp"
+#ifdef STORM_WITH_MPI
+#include "manager/MonteCarloManagerFactory.hpp"
+#endif
 #include "MarshakOpacity.hpp"
 #include "MarshakBoundary.hpp"
 
@@ -349,7 +352,12 @@ inline int RunMarshakWave(int problem, int argc, char *argv[])
     std::shared_ptr<CombPopulationControl<Vector3D, MarshakGrid>> popControl =
         std::make_shared<CombPopulationControl<Vector3D, MarshakGrid>>(grid, 15, 6.0);
 
-    MonteCarloManager<Vector3D, MarshakGrid> manager(grid, physics, popControl, boundary);
+#ifdef STORM_WITH_MPI
+    MonteCarloManager<Vector3D, MarshakGrid, IMC> manager =
+        CreateMonteCarloManager<Vector3D, MarshakGrid>(grid, physics, popControl, boundary);
+#else
+    MonteCarloManager<Vector3D, MarshakGrid, IMC> manager(grid, physics, popControl, boundary);
+#endif
     manager.getParticles().clear();
 
     double dt = params.initialDt * dtFactor;
