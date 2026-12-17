@@ -5,7 +5,7 @@
 #include <cmath>
 #include <cstdint>
 #include "../particle/Particle.hpp"
-#include "../particle/ParticleStatus.hpp"
+#include "../particle/StepResult.hpp"
 #include "../elementary/PointOps.hpp"
 #include "SurfaceSource.hpp"
 #ifdef STORM_WITH_MPI

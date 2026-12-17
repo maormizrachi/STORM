@@ -81,13 +81,13 @@ void ActivateCombOnWaveCensus(WavePopulationContext<PointT> &context)
     const std::uint64_t activationEpoch = context.activationEpoch;
 
     VOLT::Stage stage("storm.transport");
-    const VOLT::Span<const Particle<PointT>> census = stage.Read(transport.PendingCensusPackets());
+    const Particle<PointT> *census = stage.Read(transport.PendingCensusPackets());
 
     // Each cell's packets (counting is order-free), and where the cell's packets go: the counts become offsets, the
     // last element the total
     VOLT::vector<std::size_t> cellOffsets(cellCount + 1, 0);
     {
-        const VOLT::Span<std::size_t> counts = stage.Write(cellOffsets);
+        std::size_t *counts = stage.Write(cellOffsets);
         stage.For(censusCount, VOLT_LAMBDA(std::size_t i) {
             const std::size_t cell = static_cast<std::size_t>(census[i].cellIndex);
             if(cell < cellCount and census[i].weight > 0.0)
@@ -99,11 +99,11 @@ void ActivateCombOnWaveCensus(WavePopulationContext<PointT> &context)
     VOLT::vector<double> binnedWeights(binned, VOLT::uninitialized);
     {
         VOLT::vector<std::size_t> cursor(cellCount, VOLT::uninitialized);
-        const VOLT::Span<const std::size_t> offsets = stage.Read(cellOffsets);
-        const VOLT::Span<std::size_t> next = stage.Write(cursor);
+        const std::size_t *offsets = stage.Read(cellOffsets);
+        std::size_t *next = stage.Write(cursor);
         stage.For(cellCount, VOLT_LAMBDA(std::size_t cell) { next[cell] = offsets[cell]; });
-        const VOLT::Span<std::size_t> indices = stage.Write(binnedIndices);
-        const VOLT::Span<double> weights = stage.Write(binnedWeights);
+        std::size_t *indices = stage.Write(binnedIndices);
+        double *weights = stage.Write(binnedWeights);
         stage.For(censusCount, VOLT_LAMBDA(std::size_t i) {
             const std::size_t cell = static_cast<std::size_t>(census[i].cellIndex);
             const double weight = census[i].weight;
@@ -159,19 +159,19 @@ void ActivateCombOnWaveCensus(WavePopulationContext<PointT> &context)
     // Each cell's survivors: counted, then written from the cell's first output slot
     VOLT::vector<double> particleWeights(censusCount, VOLT::uninitialized);
     VOLT::vector<std::size_t> outputOffsets(cellCount + 1, 0);
-    const VOLT::Span<const std::size_t> offsets = stage.Read(cellOffsets);
-    const VOLT::Span<const std::size_t> indices = stage.Read(binnedIndices);
-    const VOLT::Span<const double> weights = stage.Read(cellWeights);
-    const VOLT::Span<const std::size_t> target = stage.Read(targets);
-    const VOLT::Span<const double> combOffset = stage.Read(combOffsets);
-    const VOLT::Span<const std::uint64_t> keys = stage.Read(binKeys);
+    const std::size_t *offsets = stage.Read(cellOffsets);
+    const std::size_t *indices = stage.Read(binnedIndices);
+    const double *weights = stage.Read(cellWeights);
+    const std::size_t *target = stage.Read(targets);
+    const double *combOffset = stage.Read(combOffsets);
+    const std::uint64_t *keys = stage.Read(binKeys);
     {
-        const VOLT::Span<double> gathered = stage.Write(particleWeights);
+        double *gathered = stage.Write(particleWeights);
         stage.For(censusCount, VOLT_LAMBDA(std::size_t i) { gathered[i] = census[i].weight; });
-        const VOLT::Span<const double> packetWeights = gathered;
-        const VOLT::Span<std::size_t> counts = stage.Write(outputOffsets);
+        const double *packetWeights = gathered;
+        std::size_t *counts = stage.Write(outputOffsets);
         stage.For(cellCount, VOLT_LAMBDA(std::size_t cell) {
-            counts[cell] = comb::CountBin(packetWeights.data(), indices.data() + offsets[cell],
+            counts[cell] = comb::CountBin(packetWeights, indices + offsets[cell],
                                           offsets[cell + 1] - offsets[cell], weights[cell], target[cell],
                                           combOffset[cell]);
         });
@@ -180,13 +180,13 @@ void ActivateCombOnWaveCensus(WavePopulationContext<PointT> &context)
 
     VOLT::vector<Particle<PointT>> outputPackets(outputCount, VOLT::uninitialized);
     {
-        const VOLT::Span<const double> packetWeights = stage.Read(particleWeights);
-        const VOLT::Span<const std::size_t> firstOutput = stage.Read(outputOffsets);
-        Particle<PointT> *packetsOut = stage.Write(outputPackets).data();
+        const double *packetWeights = stage.Read(particleWeights);
+        const std::size_t *firstOutput = stage.Read(outputOffsets);
+        Particle<PointT> *packetsOut = stage.Write(outputPackets);
         stage.For(cellCount, VOLT_LAMBDA(std::size_t cell) {
             std::size_t outputIndex = firstOutput[cell];
-            const WaveCombEmitter<PointT> emitter{census.data(), packetsOut, &outputIndex, keys[cell]};
-            comb::EmitBin(indices.data() + offsets[cell], packetWeights.data(), offsets[cell + 1] - offsets[cell],
+            const WaveCombEmitter<PointT> emitter{census, packetsOut, &outputIndex, keys[cell]};
+            comb::EmitBin(indices + offsets[cell], packetWeights, offsets[cell + 1] - offsets[cell],
                           weights[cell], target[cell], cell, combOffset[cell], emitter);
         });
     }

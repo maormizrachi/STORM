@@ -65,7 +65,7 @@
 #include "population/CombPopulationControl.hpp"
 #include "radiation/RadiationCell.hpp"
 #include "radiation/RadiationIMC.hpp"
-#include "radiation/SphericalObserver.hpp"
+#include "radiation/observer/SphericalObserver.hpp"
 
 #ifndef MONTECARLO_POLARIZATION
 // Stated here as well as in REGRESSION_INFO and the examples CMakeLists, because

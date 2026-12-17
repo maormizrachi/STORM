@@ -10,7 +10,7 @@
 
 #include "GreyIMCKernel.hpp"
 #include "../types.hpp"
-#include "../radiation/RandomWalk.hpp"
+#include "../radiation/random_walk/RandomWalk.hpp"
 #include "../radiation/ddmc/DDMCDiagnostics.hpp"
 #include "../radiation/ddmc/DDMCTypes.hpp"
 

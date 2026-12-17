@@ -482,6 +482,25 @@ void lorentzTransformToLab(ParticleT &particle, const CellT &cell,
     }
 }
 
+// Replaces a packet by an edited copy of itself. Draws taken during the edit
+// must come from the copy: if the packet's counter-based stream has moved past
+// the copy's (same key), the assignment would roll the stream back and the
+// next draws would reuse numbers that already set the packet's state (the face
+// re-emission once did this). A copy on another key (a fresh stream) is fine.
+template<typename Packet>
+void replaceWithEditedCopy(Packet &particle, const Packet &edited)
+{
+    if(edited.rngKey == particle.rngKey && edited.rngCounter < particle.rngCounter)
+    {
+        StormError eo("Replacing a packet by an edited copy would roll its RNG stream back");
+        eo.addEntry("Counter of the packet", particle.rngCounter);
+        eo.addEntry("Counter of the copy", edited.rngCounter);
+        eo.addEntry("Particle", particle);
+        throw eo;
+    }
+    particle = edited;
+}
+
 } // namespace radiation_imc_detail
 
 #endif // STORM_RADIATION_IMC_MATERIAL_ACCESS_HPP

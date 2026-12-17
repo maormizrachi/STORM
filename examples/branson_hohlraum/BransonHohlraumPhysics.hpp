@@ -7,7 +7,7 @@
 //   sigma_a = opacA + opacB * T^opacC        [1/cm, T in keV]
 //   material energy density = rho * CV * T   [jerk/cm^3]
 //   f = 1 / (1 + dt * sigma_a * c * 4aT^3 / (CV rho))
-// STORM's Fleck factor (IMCLifecycleProcess.hpp:805) is
+// STORM's Fleck factor (radiation/imc/IMCLifecycle.hpp) is
 //   f = 1 / (1 + 4 a T^3 sigma_P c dt / cv_volumetric)
 // so the two agree exactly once cv_volumetric = rho * CV and the opacity matches.
 

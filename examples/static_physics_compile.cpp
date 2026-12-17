@@ -16,12 +16,30 @@ using ErasedManager = STORM::MonteCarloManager<Vector3D, Grid>;
 
 static_assert(not std::is_same<StaticManager, ErasedManager>::value,
               "The concrete physics type must remain part of the manager type");
+// An MPI build's manager takes its communication engine; a serial one keeps its own
+#ifdef STORM_WITH_MPI
+static_assert(std::is_constructible<StaticManager,
+                                    const Grid &,
+                                    const std::shared_ptr<Physics> &,
+                                    const std::shared_ptr<STORM::PopulationControl<Vector3D, Grid>> &,
+                                    const std::shared_ptr<STORM::BoundaryCondition<Vector3D, Grid>> &,
+                                    const STORM::MonteCarloConfig &,
+                                    std::unique_ptr<STORM::CommunicationEngine<Vector3D>>>::value,
+              "The manager must accept concrete derived physics");
+static_assert(not std::is_constructible<StaticManager,
+                                        const Grid &,
+                                        const std::shared_ptr<Physics> &,
+                                        const std::shared_ptr<STORM::PopulationControl<Vector3D, Grid>> &,
+                                        const std::shared_ptr<STORM::BoundaryCondition<Vector3D, Grid>> &>::value,
+              "An MPI build's manager must be given its communication engine");
+#else
 static_assert(std::is_constructible<StaticManager,
                                     const Grid &,
                                     const std::shared_ptr<Physics> &,
                                     const std::shared_ptr<STORM::PopulationControl<Vector3D, Grid>> &,
                                     const std::shared_ptr<STORM::BoundaryCondition<Vector3D, Grid>> &>::value,
               "The manager must accept concrete derived physics");
+#endif
 
 [[maybe_unused]] STORM::MonteCarloManager<Vector3D, Grid, Physics> InstantiateStaticPhysicsFactory(
     const Grid &grid,

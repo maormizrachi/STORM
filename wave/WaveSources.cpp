@@ -64,20 +64,20 @@ void EmitWaveSources(WaveSourceContext<PointT> &context)
     sampleViews.clampLabFrequency = plan.clampLabFrequency ? 1 : 0;
 
     VOLT::Stage stage("storm.transport");
-    const VOLT::Span<const std::size_t> offsets = stage.Read(entryOffsets);
-    const VOLT::Span<const std::size_t> cells = stage.Read(entryCell);
-    const VOLT::Span<const double> energies = stage.Read(energyPerPhoton);
-    const VOLT::Span<const std::uint64_t> rngKeys = stage.Read(entryRngKey);
-    const VOLT::Span<const double> frequencies = stage.Read(fixedFrequency);
-    const VOLT::Span<Particle<PointT>> packets = stage.Write(transport.ActivePackets());
+    const std::size_t *offsets = stage.Read(entryOffsets);
+    const std::size_t *cells = stage.Read(entryCell);
+    const double *energies = stage.Read(energyPerPhoton);
+    const std::uint64_t *rngKeys = stage.Read(entryRngKey);
+    const double *frequencies = stage.Read(fixedFrequency);
+    Particle<PointT> *packets = stage.Write(transport.ActivePackets());
     const particle_id_t firstId = context.firstParticleId;
     [[maybe_unused]] const rank_t rank = static_cast<rank_t>(context.rank);
     // Each entry's four-momentum (energy, px, py, pz), which the material is debited
     VOLT::vector<double> fourMomentum(4 * entryCount);
-    const VOLT::Span<double> sums = stage.Write(fourMomentum);
+    double *sums = stage.Write(fourMomentum);
     const double invClight2 = context.invClight2;
     stage.For(plan.totalPhotons, VOLT_LAMBDA(std::size_t slot) {
-        const std::size_t entry = source::EntryFromPhotonSlot(offsets.data(), entryCount, slot);
+        const std::size_t entry = source::EntryFromPhotonSlot(offsets, entryCount, slot);
         const std::uint64_t rngKey = source::PhotonRngKey(rngKeys[entry], slot - offsets[entry]);
         Particle<PointT> particle;
         source::EmitSourcePacket(sampleViews, cells[entry], rngKey, energies[entry],
@@ -124,20 +124,20 @@ std::size_t EmitSurfaceSource(WaveTransport<PointT> &transport, const SurfaceSou
     const SurfaceEmission start = emission;
 
     VOLT::Stage stage("storm.transport");
-    const VOLT::Span<const Face> faces = stage.Read(faceTable);
-    const VOLT::Span<const std::size_t> offsets = stage.Read(offsetTable);
-    const VOLT::Span<const PointT> vertices = stage.Read(vertexTable);
-    const VOLT::Span<const double> cdf = stage.Read(cdfTable);
-    const VOLT::Span<const double> frequencies = stage.Read(frequencyTable);
-    const VOLT::Span<Particle<PointT>> packets = stage.Write(transport.ActivePackets());
+    const Face *faces = stage.Read(faceTable);
+    const std::size_t *offsets = stage.Read(offsetTable);
+    const PointT *vertices = stage.Read(vertexTable);
+    const double *cdf = stage.Read(cdfTable);
+    const double *frequencies = stage.Read(frequencyTable);
+    Particle<PointT> *packets = stage.Write(transport.ActivePackets());
     stage.For(total, VOLT_LAMBDA(std::size_t slot) {
-        const Face &face = faces[source::EntryFromPhotonSlot(offsets.data(), faceCount, slot)];
+        const Face &face = faces[source::EntryFromPhotonSlot(offsets, faceCount, slot)];
         const std::uint64_t key = CounterRNG::makeKey(start.seed, start.creationRank, start.firstStream + slot);
         std::uint64_t counter = 0;
         Particle<PointT> particle;
         PointT direction{};
         double birth = 0.0;
-        SampleSurfacePacket(face, vertices.data(), cdf.data(), frequencies.data(), spectrumSize, frequency, key, counter,
+        SampleSurfacePacket(face, vertices, cdf, frequencies, spectrumSize, frequency, key, counter,
                             particle.location, direction, particle.frequency, birth);
         particle.velocity = PointT(direction.x * start.speed, direction.y * start.speed, direction.z * start.speed);
         particle.id = start.firstParticleId + static_cast<particle_id_t>(slot);

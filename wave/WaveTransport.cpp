@@ -91,8 +91,8 @@ void WaveTransport<PointT>::FlushEnergyTallies()
     VOLT::Stage stage("storm.transport");
     const std::size_t cells = this->threadViews_.empty() ? 0 : this->threadViews_.front().grid.cellCount;
     const std::size_t rows = this->threadViews_.size();
-    const VOLT::Span<double> material = stage.Write(this->threadMaterial_);
-    const VOLT::Span<double> radiation = stage.Write(this->threadRadiation_);
+    double *material = stage.Write(this->threadMaterial_);
+    double *radiation = stage.Write(this->threadRadiation_);
     double *materialTarget = this->privateMaterialTarget_;
     double *radiationTarget = this->privateRadiationTarget_;
     stage.For(cells, VOLT_LAMBDA(std::size_t cell) {
@@ -154,7 +154,7 @@ void WaveTransport<PointT>::PromotePendingCensus(const dt_t fullDt)
         return;
     this->packets_.swap(this->censusPackets_);
     VOLT::Stage stage("storm.transport");
-    const VOLT::Span<Particle<PointT>> packets = stage.Write(this->packets_);
+    Particle<PointT> *packets = stage.Write(this->packets_);
     stage.For(count, VOLT_LAMBDA(std::size_t i) {
         Particle<PointT> &particle = packets[i];
         particle.timeLeft = fullDt;
@@ -184,20 +184,23 @@ std::size_t WaveTransport<PointT>::AssignPendingCensusIdentities(const rank_t ra
     VOLT::Stage stage("storm.transport");
     this->EnsureCapacity(this->scratch_, count);
     {
-        const VOLT::Span<const Particle<PointT>> census = stage.Read(this->censusPackets_);
-        const VOLT::Span<std::size_t> missing = stage.Write(this->scratch_);
+        const Particle<PointT> *census = stage.Read(this->censusPackets_);
+        std::size_t *missing = stage.Write(this->scratch_);
         stage.For(count, VOLT_LAMBDA(std::size_t i) { missing[i] = census[i].id == noID ? 1 : 0; });
     }
     const std::size_t missingCount = stage.ExclusiveScan(this->scratch_, count);
-    const VOLT::Span<Particle<PointT>> census = stage.Write(this->censusPackets_);
-    const VOLT::Span<const std::size_t> offsets = stage.Read(this->scratch_);
+    Particle<PointT> *census = stage.Write(this->censusPackets_);
+    const std::size_t *offsets = stage.Read(this->scratch_);
     stage.For(count, VOLT_LAMBDA(std::size_t i) {
         if(census[i].id == noID)
         {
             census[i].id = firstID + offsets[i];
+#ifdef STORM_WITH_MPI
             census[i].rank = rank;
+#endif
         }
     });
+    (void)rank;
     return missingCount;
 }
 
@@ -210,8 +213,8 @@ void WaveTransport<PointT>::CopyPendingCensusCellCounts(const std::size_t cellCo
     VOLT::Stage stage("storm.transport");
     this->scratch_.resize(std::max(this->scratch_.size(), cellCount), VOLT::uninitialized);
     stage.Fill(this->scratch_, std::size_t(0));
-    const VOLT::Span<std::size_t> cellCounts = stage.Write(this->scratch_);
-    const VOLT::Span<const Particle<PointT>> census = stage.Read(this->censusPackets_);
+    std::size_t *cellCounts = stage.Write(this->scratch_);
+    const Particle<PointT> *census = stage.Read(this->censusPackets_);
     stage.For(this->pendingCensusCount_, VOLT_LAMBDA(std::size_t i) {
         const std::size_t cell = static_cast<std::size_t>(census[i].cellIndex);
         if(cell < cellCount)
@@ -258,23 +261,20 @@ void WaveTransport<PointT>::RemapPendingCensus(const std::vector<CellDestination
     this->EnsureCapacity(this->routedNeighbor_, count);
     this->EnsureCapacity(this->nextPackets_, count);
     this->scratch_.resize(std::max(this->scratch_.size(), count), VOLT::uninitialized);
-    DiscardElements(this->routed_);
-    DiscardElements(this->routedNeighbor_);
-    DiscardElements(this->nextPackets_);
     VOLT::vector<std::size_t> leaving;
     leaving.resize(1, VOLT::uninitialized);
     VOLT::Stage stage("storm.transport");
     stage.Fill(this->routeOffsets_, std::size_t(0));
     stage.Fill(leaving, std::size_t(0));
     {
-        const VOLT::Span<const std::uint32_t> neighbor = stage.Read(neighborOf);
-        const VOLT::Span<const cell_index_t> newIndex = stage.Read(newIndexOf);
-        const VOLT::Span<Particle<PointT>> census = stage.Write(this->censusPackets_);
-        const VOLT::Span<std::size_t> staysFlags = stage.Write(this->scratch_);
-        const VOLT::Span<Particle<PointT>> routed = stage.Write(this->routed_);
-        const VOLT::Span<std::uint32_t> routedNeighbor = stage.Write(this->routedNeighbor_);
-        std::size_t *routeCounts = stage.Write(this->routeOffsets_).data();
-        std::size_t *leavingCount = stage.Write(leaving).data();
+        const std::uint32_t *neighbor = stage.Read(neighborOf);
+        const cell_index_t *newIndex = stage.Read(newIndexOf);
+        Particle<PointT> *census = stage.Write(this->censusPackets_);
+        std::size_t *staysFlags = stage.Write(this->scratch_);
+        Particle<PointT> *routed = stage.Overwrite(this->routed_);
+        std::uint32_t *routedNeighbor = stage.Overwrite(this->routedNeighbor_);
+        std::size_t *routeCounts = stage.Write(this->routeOffsets_);
+        std::size_t *leavingCount = stage.Write(leaving);
         stage.For(count, VOLT_LAMBDA(std::size_t i) {
             Particle<PointT> particle = census[i];
             const std::size_t cell = static_cast<std::size_t>(particle.cellIndex);
@@ -300,9 +300,9 @@ void WaveTransport<PointT>::RemapPendingCensus(const std::vector<CellDestination
     // The packets that stay, compacted in their order
     const std::size_t kept = stage.ExclusiveScan(this->scratch_, count);
     {
-        const VOLT::Span<const std::size_t> offsets = stage.Read(this->scratch_);
-        const VOLT::Span<const Particle<PointT>> census = stage.Read(this->censusPackets_);
-        const VOLT::Span<Particle<PointT>> compacted = stage.Write(this->nextPackets_);
+        const std::size_t *offsets = stage.Read(this->scratch_);
+        const Particle<PointT> *census = stage.Read(this->censusPackets_);
+        Particle<PointT> *compacted = stage.Overwrite(this->nextPackets_);
         stage.For(count, VOLT_LAMBDA(std::size_t i) {
             const std::size_t output = offsets[i];
             if((i + 1 < count ? offsets[i + 1] : kept) != output)
@@ -322,7 +322,7 @@ template<typename PointT, typename Source>
 void AppendToPool(VOLT::Stage &stage, VOLT::vector<Particle<PointT>> &pool, const std::size_t offset,
                   const std::size_t count, const Source source)
 {
-    const VOLT::Span<Particle<PointT>> packets = stage.Write(pool);
+    Particle<PointT> *packets = stage.Write(pool);
     stage.For(count, VOLT_LAMBDA(std::size_t i) { packets[offset + i] = source[i]; });
 }
 } // namespace
@@ -403,7 +403,7 @@ CompletedBatch<PointT> WaveTransport<PointT>::AdvanceWave(const GreyIMCViews<Poi
         VOLT::Region kernel("storm/transport/kernel");
         this->LaunchTransport(views, launchCount);
     }
-    this->counters_.CopyToHostAsync(0, 1).Wait();
+    this->counters_.CopyPrefixToHost(1);
     const WaveCounters counters = std::as_const(this->counters_)[0];
     ++this->metrics_.synchronizationCount;
     if(counters.overflow != 0)
@@ -476,8 +476,8 @@ void WaveTransport<PointT>::LaunchTransport(const GreyIMCViews<PointT> &views, c
             this->threadMaterial_.assign(rows * cells, 0.0);
             this->threadRadiation_.assign(rows * cells, 0.0);
         }
-        double *material = stage.Write(this->threadMaterial_).data();
-        double *radiation = stage.Write(this->threadRadiation_).data();
+        double *material = stage.Write(this->threadMaterial_);
+        double *radiation = stage.Write(this->threadRadiation_);
         this->threadViews_.assign(rows, views);
         for(std::size_t row = 0; row < rows; ++row)
         {
@@ -492,36 +492,32 @@ void WaveTransport<PointT>::LaunchTransport(const GreyIMCViews<PointT> &views, c
         this->privateRadiationTarget_ = views.pendingRadiationEnergy;
     }
     const GreyIMCViews<PointT> *threadViews = privateTallies ? this->threadViews_.data() : nullptr;
-    std::size_t *cellSteps = onHost ? stage.Write(this->cellSteps_).data() : nullptr;
+    std::size_t *cellSteps = onHost ? stage.Write(this->cellSteps_) : nullptr;
     // A device wavefront retires with its slowest lane, so there each packet stops after a few events; a host thread
     // takes the next packet as soon as one leaves, so there each packet runs until it leaves the wave
     const std::size_t maximumInnerSteps =
         stage.OnDevice() ? this->maximumInnerSteps_ : std::numeric_limits<std::size_t>::max();
     // The wave writes these anew (the next pool from its end: the census)
-    DiscardElements(this->nextPackets_);
-    DiscardElements(this->survivorOffsets_);
-    DiscardElements(this->survivorSplitCounts_);
-    DiscardElements(this->completedTransports_);
-    DiscardElements(this->fallbackTransports_);
-    DiscardElements(this->remoteTransports_);
-    const VOLT::Span<Particle<PointT>> packets = stage.Write(this->packets_);
-    const VOLT::Span<Particle<PointT>> nextPackets = stage.Write(this->nextPackets_);
-    const VOLT::Span<std::size_t> survivorFlags = stage.Write(this->survivorOffsets_);
-    const VOLT::Span<std::size_t> survivorSplitCounts = stage.Write(this->survivorSplitCounts_);
-    const VOLT::Span<CompletedTransport<PointT>> completedTransports = stage.Write(this->completedTransports_);
-    const VOLT::Span<CompletedTransport<PointT>> fallbackTransports = stage.Write(this->fallbackTransports_);
-    const VOLT::Span<CompletedTransport<PointT>> remoteTransports = stage.Write(this->remoteTransports_);
-    WaveCounters *counters = stage.Write(this->counters_).data();
+    Particle<PointT> *packets = stage.Write(this->packets_);
+    Particle<PointT> *nextPackets = stage.Overwrite(this->nextPackets_);
+    std::size_t *survivorFlags = stage.Overwrite(this->survivorOffsets_);
+    std::size_t *survivorSplitCounts = stage.Overwrite(this->survivorSplitCounts_);
+    CompletedTransport<PointT> *completedTransports = stage.Overwrite(this->completedTransports_);
+    CompletedTransport<PointT> *fallbackTransports = stage.Overwrite(this->fallbackTransports_);
+    CompletedTransport<PointT> *remoteTransports = stage.Overwrite(this->remoteTransports_);
+    const std::size_t completedCapacity = this->completedTransports_.size();
+    const std::size_t fallbackCapacity = this->fallbackTransports_.size();
+    const std::size_t remoteCapacity = this->remoteTransports_.size();
+    WaveCounters *counters = stage.Write(this->counters_);
     // Routing: the routed packets, their route's rank index, and the count per rank
     const std::size_t routeCount = this->routes_.size();
-    const GhostRoute<PointT> *routes = routeCount != 0 ? stage.Read(this->routes_).data() : nullptr;
+    const GhostRoute<PointT> *routes = routeCount != 0 ? stage.Read(this->routes_) : nullptr;
     if(routeCount != 0)
         stage.Fill(this->routeOffsets_, std::size_t(0));
-    DiscardElements(this->routed_);
-    DiscardElements(this->routedNeighbor_);
-    const VOLT::Span<Particle<PointT>> routed = stage.Write(this->routed_);
-    const VOLT::Span<std::uint32_t> routedNeighbor = stage.Write(this->routedNeighbor_);
-    std::size_t *routeCounts = routeCount != 0 ? stage.Write(this->routeOffsets_).data() : nullptr;
+    Particle<PointT> *routed = stage.Overwrite(this->routed_);
+    std::uint32_t *routedNeighbor = stage.Overwrite(this->routedNeighbor_);
+    const std::size_t routedCapacity = this->routed_.size();
+    std::size_t *routeCounts = routeCount != 0 ? stage.Write(this->routeOffsets_) : nullptr;
 
     stage.For(launchCount, VOLT_LAMBDA(std::size_t i) {
         const GreyIMCViews<PointT> &particleViews = threadViews != nullptr ? threadViews[VOLT::ThreadIndex()] : views;
@@ -551,7 +547,7 @@ void WaveTransport<PointT>::LaunchTransport(const GreyIMCViews<PointT> &views, c
             transport.particle = particle;
             transport.result = result;
             const std::size_t index = VOLT::AtomicFetchAdd(&counters->fallback, std::size_t(1));
-            if(index < fallbackTransports.size())
+            if(index < fallbackCapacity)
                 fallbackTransports[index] = transport;
             else
                 VOLT::AtomicAdd(&counters->overflow, std::size_t(1));
@@ -600,7 +596,7 @@ void WaveTransport<PointT>::LaunchTransport(const GreyIMCViews<PointT> &views, c
             particle.location.z = (1.0 - epsilon) * particle.location.z + epsilon * route.meshPoint.z;
             particle.cellIndex = route.cellIndex;
             const std::size_t index = VOLT::AtomicFetchAdd(&counters->routed, std::size_t(1));
-            if(index < routed.size())
+            if(index < routedCapacity)
             {
                 routed[index] = particle;
                 routedNeighbor[index] = route.neighbor;
@@ -612,7 +608,7 @@ void WaveTransport<PointT>::LaunchTransport(const GreyIMCViews<PointT> &views, c
         else if(IsRankHopTerminal(particle, result, particleViews))
         {
             const std::size_t index = VOLT::AtomicFetchAdd(&counters->remote, std::size_t(1));
-            if(index < remoteTransports.size())
+            if(index < remoteCapacity)
                 remoteTransports[index] = transport;
             else
                 VOLT::AtomicAdd(&counters->overflow, std::size_t(1));
@@ -620,7 +616,7 @@ void WaveTransport<PointT>::LaunchTransport(const GreyIMCViews<PointT> &views, c
         else
         {
             const std::size_t index = VOLT::AtomicFetchAdd(&counters->terminal, std::size_t(1));
-            if(index < completedTransports.size())
+            if(index < completedCapacity)
                 completedTransports[index] = transport;
             else
                 VOLT::AtomicAdd(&counters->overflow, std::size_t(1));
@@ -631,14 +627,13 @@ void WaveTransport<PointT>::LaunchTransport(const GreyIMCViews<PointT> &views, c
 template<typename PointT>
 std::size_t WaveTransport<PointT>::CompactSurvivors(const std::size_t launchCount)
 {
-    DiscardElements(this->compactedSplitCounts_); // written for the survivors
     VOLT::Stage stage("storm.transport");
     const std::size_t survivors = stage.ExclusiveScan(this->survivorOffsets_, launchCount);
-    const VOLT::Span<const std::size_t> offsets = stage.Read(this->survivorOffsets_);
-    const VOLT::Span<const Particle<PointT>> packets = stage.Read(this->packets_);
-    const VOLT::Span<const std::size_t> splitCounts = stage.Read(this->survivorSplitCounts_);
-    const VOLT::Span<Particle<PointT>> nextPackets = stage.Write(this->nextPackets_);
-    const VOLT::Span<std::size_t> compactedSplitCounts = stage.Write(this->compactedSplitCounts_);
+    const std::size_t *offsets = stage.Read(this->survivorOffsets_);
+    const Particle<PointT> *packets = stage.Read(this->packets_);
+    const std::size_t *splitCounts = stage.Read(this->survivorSplitCounts_);
+    Particle<PointT> *nextPackets = stage.Write(this->nextPackets_);
+    std::size_t *compactedSplitCounts = stage.Overwrite(this->compactedSplitCounts_); // written for the survivors
     stage.For(launchCount, VOLT_LAMBDA(std::size_t i) {
         const std::size_t output = offsets[i];
         if((i + 1 < launchCount ? offsets[i + 1] : survivors) == output)
@@ -657,8 +652,8 @@ void WaveTransport<PointT>::HarvestWaveCensus(const std::size_t censusOffset, co
         return;
     this->EnsureCapacity(this->censusPackets_, censusOffset + censusCount);
     VOLT::Stage stage("storm.transport");
-    const VOLT::Span<const Particle<PointT>> nextPackets = stage.Read(this->nextPackets_);
-    const VOLT::Span<Particle<PointT>> censusPackets = stage.Write(this->censusPackets_);
+    const Particle<PointT> *nextPackets = stage.Read(this->nextPackets_);
+    Particle<PointT> *censusPackets = stage.Write(this->censusPackets_);
     stage.For(censusCount, VOLT_LAMBDA(std::size_t i) {
         censusPackets[censusOffset + i] = nextPackets[launchCount - censusCount + i];
     });
@@ -671,8 +666,8 @@ void WaveTransport<PointT>::ExpandInterfaceSplits(const std::size_t totalSurvivo
     this->EnsureCapacity(this->nextPackets_, totalSurvivors);
     VOLT::Stage stage("storm.transport");
     stage.ExclusiveScan(this->compactedSplitCounts_, primarySurvivors);
-    const VOLT::Span<const std::size_t> offsets = stage.Read(this->compactedSplitCounts_);
-    const VOLT::Span<Particle<PointT>> packets = stage.Write(this->nextPackets_);
+    const std::size_t *offsets = stage.Read(this->compactedSplitCounts_);
+    Particle<PointT> *packets = stage.Write(this->nextPackets_);
     const std::size_t appended = totalSurvivors - primarySurvivors;
     stage.For(primarySurvivors, VOLT_LAMBDA(std::size_t survivor) {
         const std::size_t first = offsets[survivor];
@@ -699,8 +694,8 @@ void WaveTransport<PointT>::RefillPool(const std::size_t launchCount, const std:
     const std::size_t end = previousActiveCount - moved;
     this->EnsureCapacity(this->packets_, end + totalSurvivors - front);
     VOLT::Stage stage("storm.transport");
-    const VOLT::Span<const Particle<PointT>> survivors = stage.Read(this->nextPackets_);
-    const VOLT::Span<Particle<PointT>> packets = stage.Write(this->packets_);
+    const Particle<PointT> *survivors = stage.Read(this->nextPackets_);
+    Particle<PointT> *packets = stage.Write(this->packets_);
     // [front, front + moved) and [end, previousActiveCount) do not overlap: moved <= leftover and moved <= launchCount - front
     stage.For(moved, VOLT_LAMBDA(std::size_t i) {
         packets[front + i] = packets[end + i];
@@ -763,11 +758,11 @@ OutboundBatch WaveTransport<PointT>::GroupOutbound(const rank_t rank, const part
         VOLT::Stage stage("storm.transport");
         stage.ExclusiveScan(this->routeOffsets_, ranks + 1);
     }
-    this->routeOffsets_.CopyToHostAsync(0, ranks + 1).Wait();
+    this->routeOffsets_.CopyPrefixToHost(ranks + 1);
     const VOLT::vector<std::size_t> &offsets = this->routeOffsets_;
     outbound.offsets.assign(offsets.begin(), offsets.begin() + static_cast<std::ptrdiff_t>(ranks + 1));
     this->ScatterOutbound(rank, firstID, outbox);
-    this->assignedIDs_.CopyToHostAsync(0, 1).Wait();
+    this->assignedIDs_.CopyPrefixToHost(1);
     outbound.assignedIDs = std::as_const(this->assignedIDs_)[0];
     this->routedCount_ = 0;
     return outbound;
@@ -782,12 +777,12 @@ void WaveTransport<PointT>::ScatterOutbound([[maybe_unused]] const rank_t rank, 
     const std::size_t ranks = this->routeRanks_.size();
     VOLT::Stage stage("storm.transport");
     stage.Fill(this->assignedIDs_, std::size_t(0));
-    const VOLT::Span<const std::size_t> offsets = stage.Read(this->routeOffsets_);
-    const VOLT::Span<std::size_t> cursors = stage.Write(this->routeCursors_);
+    const std::size_t *offsets = stage.Read(this->routeOffsets_);
+    std::size_t *cursors = stage.Write(this->routeCursors_);
     stage.For(ranks, VOLT_LAMBDA(std::size_t k) { cursors[k] = offsets[k]; });
-    const VOLT::Span<const Particle<PointT>> routed = stage.Read(this->routed_);
-    const VOLT::Span<const std::uint32_t> routedNeighbor = stage.Read(this->routedNeighbor_);
-    std::size_t *assigned = stage.Write(this->assignedIDs_).data();
+    const Particle<PointT> *routed = stage.Read(this->routed_);
+    const std::uint32_t *routedNeighbor = stage.Read(this->routedNeighbor_);
+    std::size_t *assigned = stage.Write(this->assignedIDs_);
     stage.For(count, VOLT_LAMBDA(std::size_t i) {
         Particle<PointT> particle = routed[i];
         if(particle.id == noID) // a split copy: it gets its identity here, as the host gives one before sending
@@ -804,16 +799,16 @@ void WaveTransport<PointT>::ScatterOutbound([[maybe_unused]] const rank_t rank, 
 }
 
 template<typename PointT>
-CompletedTransportSpan<PointT> WaveTransport<PointT>::CopyToHost(VOLT::vector<CompletedTransport<PointT>> &transports, const std::size_t count)
+HostView<CompletedTransport<PointT>> WaveTransport<PointT>::CopyToHost(VOLT::vector<CompletedTransport<PointT>> &transports, const std::size_t count)
 {
     if(count == 0)
         return {};
-    transports.CopyToHostAsync(0, count).Wait();
+    transports.CopyPrefixToHost(count);
     const std::size_t bytes = count * sizeof(CompletedTransport<PointT>);
     this->metrics_.d2hBytes += bytes;
     this->metrics_.eliminatedHostCopyBytes += bytes;
     ++this->metrics_.synchronizationCount;
-    return CompletedTransportSpan<PointT>(std::as_const(transports).data(), count);
+    return HostView<CompletedTransport<PointT>>{std::as_const(transports).data(), count};
 }
 
 template<typename PointT>
@@ -823,8 +818,8 @@ void WaveTransport<PointT>::CopyCensusToHost(CompletedBatch<PointT> &completed, 
     if(count == 0)
         return;
     const std::chrono::steady_clock::time_point copyBackStart = std::chrono::steady_clock::now();
-    this->censusPackets_.CopyToHostAsync(0, count).Wait();
-    completed.census.packets = VOLT::Span<const Particle<PointT>>(std::as_const(this->censusPackets_).data(), count);
+    this->censusPackets_.CopyPrefixToHost(count);
+    completed.census = HostView<Particle<PointT>>{std::as_const(this->censusPackets_).data(), count};
     this->metrics_.censusCopyCount += count;
     completed.copyBackSeconds += SecondsSince(copyBackStart);
     if(clear)

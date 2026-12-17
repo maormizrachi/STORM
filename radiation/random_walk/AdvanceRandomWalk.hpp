@@ -5,7 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 
-#include "../RandomWalk.hpp"
+#include "RandomWalk.hpp"
 #include "../ddmc/AdvanceDDMC.hpp"
 #include "../transport/Accumulate.hpp"
 #include "VOLT/Math.hpp"

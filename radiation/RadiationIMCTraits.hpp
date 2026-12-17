@@ -11,6 +11,21 @@ namespace STORM {
 
 namespace radiation_imc_detail {
 
+/// Detect position samplers exposing the reusable-decomposition API.
+template<typename SamplerT, typename = void>
+struct sampler_decomposition
+{
+    struct type {};
+    static constexpr bool supported = false;
+};
+
+template<typename SamplerT>
+struct sampler_decomposition<SamplerT, std::void_t<typename SamplerT::Decomposition>>
+{
+    using type = typename SamplerT::Decomposition;
+    static constexpr bool supported = true;
+};
+
 template<typename T, typename = void>
 struct has_static_energy_boundaries : std::false_type {};
 

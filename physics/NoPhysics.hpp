@@ -71,8 +71,4 @@ void NoPhysics<T, Grid>::postStep(const std::vector<MCParticle> &particles, doub
 
 } // namespace STORM
 
-// Back-compat alias
-template<typename T, typename Grid>
-using NoMonteCarloPhysics = STORM::NoPhysics<T, Grid>;
-
 #endif // STORM_NO_PHYSICS_HPP

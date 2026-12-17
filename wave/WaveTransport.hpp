@@ -72,26 +72,27 @@ struct OutboundBatch
     std::size_t assignedIDs = 0; // the ids given to packets without one, from the firstID given
 };
 
-//! \brief Completed packets on the host, borrowed until the next call to the wave transport
-template<typename PointT>
-using CompletedTransportSpan = VOLT::Span<const CompletedTransport<PointT>>;
-
-//! \brief The census packets on the host, borrowed until the next call to the wave transport
-template<typename PointT>
-struct CensusSpan
+//! \brief Packets on the host, borrowed until the next call to the wave transport
+template<typename T>
+struct HostView
 {
-    VOLT::Span<const Particle<PointT>> packets;
-    std::size_t size() const { return this->packets.size(); }
-    bool empty() const { return this->packets.size() == 0; }
+    const T *data = nullptr;
+    std::size_t count = 0;
+
+    const T *begin() const { return this->data; }
+    const T *end() const { return this->data + this->count; }
+    const T &operator[](std::size_t i) const { return this->data[i]; }
+    std::size_t size() const { return this->count; }
+    bool empty() const { return this->count == 0; }
 };
 
 template<typename PointT>
 struct CompletedBatch
 {
-    CompletedTransportSpan<PointT> terminals;
-    CompletedTransportSpan<PointT> fallbacks;
-    CompletedTransportSpan<PointT> remotes;
-    CensusSpan<PointT> census;
+    HostView<CompletedTransport<PointT>> terminals;
+    HostView<CompletedTransport<PointT>> fallbacks;
+    HostView<CompletedTransport<PointT>> remotes;
+    HostView<Particle<PointT>> census;
     double packSeconds = 0.0;
     double deviceSeconds = 0.0;
     double copyBackSeconds = 0.0;
@@ -250,15 +251,7 @@ private:
         values.clear();
         values.shrink_to_fit();
     }
-    //! \brief For a buffer the next stage fills anew: keeps its size, and its elements become undefined (not uploaded)
-    template<typename T>
-    static void DiscardElements(VOLT::vector<T> &values)
-    {
-        const std::size_t size = values.size();
-        values.clear();
-        values.resize(size, VOLT::uninitialized);
-    }
-    CompletedTransportSpan<PointT> CopyToHost(VOLT::vector<CompletedTransport<PointT>> &transports, std::size_t count);
+    HostView<CompletedTransport<PointT>> CopyToHost(VOLT::vector<CompletedTransport<PointT>> &transports, std::size_t count);
     void CopyCensusToHost(CompletedBatch<PointT> &completed, bool clear);
 
 public:

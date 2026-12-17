@@ -40,7 +40,7 @@
 #include <stdexcept>
 #include <vector>
 
-#include "radiation/Observer.hpp"
+#include "radiation/observer/Observer.hpp"
 #include "radiation/Polarization.hpp"
 
 namespace STORM {

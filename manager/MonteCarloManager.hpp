@@ -106,11 +106,19 @@ public:
         size_t leavingCount = 0;
     };
 
+#ifdef STORM_WITH_MPI
+    //! \brief engine: how this rank exchanges particles with the others (CreateCommunicationEngine)
     MonteCarloManager(const Grid &grid, const std::shared_ptr<Physics> &physics,
                           const std::shared_ptr<PopulationControl<T, Grid>> &populationControl,
                           const std::shared_ptr<BoundaryCondition<T, Grid>> &boundaryCondition,
-                          const MonteCarloConfig &config = MonteCarloConfig(),
-                          std::unique_ptr<CommunicationEngine<T>> engine = std::make_unique<SerialCommunicationEngine<T>>());
+                          const MonteCarloConfig &config, std::unique_ptr<CommunicationEngine<T>> engine);
+#else
+    //! \brief A serial manager keeps its particles in a SerialCommunicationEngine
+    MonteCarloManager(const Grid &grid, const std::shared_ptr<Physics> &physics,
+                          const std::shared_ptr<PopulationControl<T, Grid>> &populationControl,
+                          const std::shared_ptr<BoundaryCondition<T, Grid>> &boundaryCondition,
+                          const MonteCarloConfig &config = MonteCarloConfig());
+#endif
 
     ~MonteCarloManager() = default;
 
@@ -351,7 +359,7 @@ private:
     };
 
     TransportEventAction ApplyTransportEvent(MCParticle &particle,
-                                             const MonteCarloFunctionality &functionality,
+                                             const StepResult &functionality,
                                              MonteCarloStepFinalData &stepData,
                                              const TransportStepContext &context);
 
@@ -369,7 +377,7 @@ private:
         const std::size_t d2hBefore = this->waveTransport->Metrics().d2hBytes;
         wave::CompletedBatch<T> census = this->waveTransport->SnapshotPendingCensus();
         this->gpuDeferredD2HBytes += this->waveTransport->Metrics().d2hBytes - d2hBefore;
-        this->ownedParticles.assign(census.census.packets.data(), census.census.packets.data() + census.census.size());
+        this->ownedParticles.assign(census.census.begin(), census.census.end());
         this->hostParticlesValid = true;
     }
 

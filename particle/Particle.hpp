@@ -13,7 +13,7 @@
     #include <mpi_utils/serialize/Serializer.hpp>
 #endif // STORM_WITH_MPI
 #include "../StormError.hpp"
-#include "ParticleStatus.hpp"
+#include "StepResult.hpp"
 #include "../elementary/PointOps.hpp"
 #include "RadiationTransportState.hpp"
 #include "../types.hpp"
@@ -189,8 +189,7 @@ struct Particle
                         stream << " pendingFlux=" << particle.radiationState.pendingFlux;
                     }
                 }
-                if(particle.radiationState.bypassCellID !=
-                   std::numeric_limits<size_t>::max())
+                if(particle.radiationState.bypassCellID != std::numeric_limits<size_t>::max())
                 {
                     stream << ", ddmcBypassCellID="
                            << particle.radiationState.bypassCellID;

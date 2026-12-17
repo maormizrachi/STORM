@@ -156,12 +156,10 @@ void MonteCarloManager<T, Grid, Physics>::step(dt_t fullDt)
         this->physics->setGenerationBatchSink(
             [this, &data, &batchTransportSeconds, fullDt](std::vector<MCParticle> &batch)
             {
-                const std::chrono::high_resolution_clock::time_point batchStart =
-                    std::chrono::high_resolution_clock::now();
+                const std::chrono::high_resolution_clock::time_point batchStart = std::chrono::high_resolution_clock::now();
                 this->TransportGenerated(std::move(batch), 0, data, fullDt);
                 batch.clear();
-                batchTransportSeconds += std::chrono::duration<double>(
-                    std::chrono::high_resolution_clock::now() - batchStart).count();
+                batchTransportSeconds += std::chrono::duration<double>(std::chrono::high_resolution_clock::now() - batchStart).count();
             },
             this->config.maxGeneratedParticlesPerRank);
     }
@@ -208,10 +206,7 @@ void MonteCarloManager<T, Grid, Physics>::step(dt_t fullDt)
             newParticles1 = this->physics->preStep(fullDt);
         }
     }
-    double generationSeconds = std::chrono::duration<double>(
-                                   std::chrono::high_resolution_clock::now() - generationStart)
-                                   .count()
-                               - batchTransportSeconds;
+    double generationSeconds = std::chrono::duration<double>(std::chrono::high_resolution_clock::now() - generationStart).count() - batchTransportSeconds;
     if(this->stepBatchGeneration)
     {
         this->physics->setGenerationBatchSink(nullptr, 0);
@@ -227,13 +222,10 @@ void MonteCarloManager<T, Grid, Physics>::step(dt_t fullDt)
     bool retainDeviceCensus = false;
     {
         const VOLT::Region profileRegion("storm/census/device_post_step");
-        const std::chrono::high_resolution_clock::time_point deviceCensusStart =
-            std::chrono::high_resolution_clock::now();
+        const std::chrono::high_resolution_clock::time_point deviceCensusStart = std::chrono::high_resolution_clock::now();
         if constexpr(wave::HasWaveCensusPostStep<Physics>::value)
         {
-            bool canUseDevicePostStep =
-                this->physics->SupportsWaveCensusPostStep() &&
-                data.remaining.empty();
+            bool canUseDevicePostStep = this->physics->SupportsWaveCensusPostStep() and data.remaining.empty();
 #ifdef STORM_WITH_MPI
             // Device activation may run collectives, and data.remaining is a
             // per-rank quantity, so the whole communicator has to agree before
@@ -249,8 +241,7 @@ void MonteCarloManager<T, Grid, Physics>::step(dt_t fullDt)
                     wave::WavePopulationContext<T> context;
                     context.transport = this->waveTransport.get();
                     context.cellCount = this->nCells;
-                    context.activationEpoch =
-                        this->populationActivationEpoch;
+                    context.activationEpoch = this->populationActivationEpoch;
                     context.rank = this->rankWorld;
 #ifdef STORM_WITH_MPI
                     context.communicator = this->commWorld;
@@ -259,11 +250,9 @@ void MonteCarloManager<T, Grid, Physics>::step(dt_t fullDt)
                     ++this->populationActivationEpoch;
                     usedDevicePopulationControl = true;
                 }
-                if(this->populationControl->IsIdentity() ||
-                   usedDevicePopulationControl)
+                if(this->populationControl->IsIdentity() or usedDevicePopulationControl)
                 {
-                    this->physics->postStepWithDeviceCensus(
-                        data.remaining, fullDt);
+                    this->physics->postStepWithDeviceCensus(data.remaining, fullDt);
                     usedDeviceCensusPostStep = true;
                 }
             }
@@ -495,9 +484,7 @@ void MonteCarloManager<T, Grid, Physics>::step(dt_t fullDt)
 // collective. Per-step tallies (cell step counters, tracker, census in
 // `data`) accumulate over the batches.
 template<typename T, typename Grid, typename Physics>
-void MonteCarloManager<T, Grid, Physics>::TransportGenerated(
-    std::vector<MCParticle> &&newParticles1, std::size_t deviceEmitted,
-    MonteCarloStepFinalData &data, dt_t fullDt)
+void MonteCarloManager<T, Grid, Physics>::TransportGenerated(std::vector<MCParticle> &&newParticles1, std::size_t deviceEmitted, MonteCarloStepFinalData &data, dt_t fullDt)
 {
     const size_t initialParticlesNum = this->stepPendingInitialParticles;
     this->stepPendingInitialParticles = 0;
@@ -787,14 +774,13 @@ void MonteCarloManager<T, Grid, Physics>::TransportGenerated(
                     // A round of transport right before voting: the vote is about every queue, as it is now
                     const auto verifyHandleStart = std::chrono::steady_clock::now();
                     const bool verificationWorkDone = this->HandleAll(data);
-                    this->loopHandleSeconds += std::chrono::duration<double>(
-                        std::chrono::steady_clock::now() - verifyHandleStart).count();
+                    this->loopHandleSeconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - verifyHandleStart).count();
                     this->engine->FlushAll();
                     this->engine->Progress();
                     // A second transport pass can also complete device work.
                     // Its count updates must reach AmountManager on the next
                     // iteration before this rank can vote for completion.
-                    const bool idle = verificationWorkDone && this->localDecrementAmount == 0 && !this->engine->Pending();
+                    const bool idle = verificationWorkDone and this->localDecrementAmount == 0 and not this->engine->Pending();
 #ifdef STORM_WITH_MPI
                     if(this->amountManager)
                     {
@@ -803,7 +789,7 @@ void MonteCarloManager<T, Grid, Physics>::TransportGenerated(
                     else
 #endif
                     {
-                        this->completionDone = idle && this->completionRemaining == 0;
+                        this->completionDone = idle and (this->completionRemaining == 0);
                     }
                 }
 
@@ -820,9 +806,10 @@ void MonteCarloManager<T, Grid, Physics>::TransportGenerated(
     this->engine->EndTransport();
     this->engine->FinishCounters();
     if(this->waveTransport)
+    {
         this->waveTransport->FlushEnergyTallies();
-    this->stepLoopSeconds += std::chrono::duration<double>(
-        std::chrono::high_resolution_clock::now() - loopStart).count();
+    }
+    this->stepLoopSeconds += std::chrono::duration<double>(std::chrono::high_resolution_clock::now() - loopStart).count();
 }
 
 #endif // STORM_MONTE_CARLO_LIFECYCLE_HPP

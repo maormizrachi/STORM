@@ -5,7 +5,7 @@
 // packet and the installed window, independent of the transport object so it
 // can be tested directly. RadiationIMC::setPostProcessWeightSplit installs the
 // scalar window, setPostProcessGroupWindow the per-group windows and the
-// provenance candidates; IMCTransportProcess::step calls apply() before every
+// provenance candidates; RadiationIMC::step calls apply() before every
 // step.
 
 #include <algorithm>

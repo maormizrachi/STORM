@@ -6,16 +6,23 @@ MonteCarloManager<T, Grid, Physics>::MonteCarloManager(
     const Grid &grid, const std::shared_ptr<Physics> &physics,
     const std::shared_ptr<PopulationControl<T, Grid>> &populationControl,
     const std::shared_ptr<BoundaryCondition<T, Grid>> &boundaryCondition,
-    const MonteCarloConfig &config, std::unique_ptr<CommunicationEngine<T>> engine)
-    : grid(grid), config(config),
 #ifdef STORM_WITH_MPI
-      commWorld(engine->Communicator()),
-#endif
+    const MonteCarloConfig &config, std::unique_ptr<CommunicationEngine<T>> engine)
+    : grid(grid), config(config), commWorld(engine->Communicator()),
       rankWorld(engine->Rank()), sizeWorld(engine->Size()), physics(physics),
+#else
+    const MonteCarloConfig &config)
+    : grid(grid), config(config), rankWorld(0), sizeWorld(1), physics(physics),
+#endif
       populationControl(populationControl), boundaryCondition(boundaryCondition),
       myIDCounter(0), currentStep(0),
       lastBuildGeneration(std::numeric_limits<size_t>::max()),
-      engine(std::move(engine)), detachedRankParticles(sizeWorld)
+#ifdef STORM_WITH_MPI
+      engine(std::move(engine)),
+#else
+      engine(std::make_unique<SerialCommunicationEngine<T>>()),
+#endif
+      detachedRankParticles(sizeWorld)
 {
     cellsStepsCounters.assign(grid.GetPointNo(), 0);
     cellsParticleCounters.assign(grid.GetPointNo(), 0);
@@ -149,11 +156,11 @@ void MonteCarloManager<T, Grid, Physics>::StageLocalParticlesForDevice(std::vect
 template<typename T, typename Grid, typename Physics>
 typename MonteCarloManager<T, Grid, Physics>::TransportEventAction
 MonteCarloManager<T, Grid, Physics>::ApplyTransportEvent(MCParticle &particle,
-                                                             const MonteCarloFunctionality &functionality,
+                                                             const StepResult &functionality,
                                                              MonteCarloStepFinalData &stepData,
                                                              [[maybe_unused]] const TransportStepContext &context)
 {
-    if(functionality.change == MonteCarloParticleStatus::CELL_MOVE)
+    if(functionality.change == ParticleStatus::CELL_MOVE)
     {
         size_t nextCellIndex = functionality.nextCellIndex;
 
@@ -250,9 +257,9 @@ MonteCarloManager<T, Grid, Physics>::ApplyTransportEvent(MCParticle &particle,
                 T preReflectLoc = particle.location;
                 T preReflectVel = particle.velocity;
 #endif // STORM_WITH_TRACING_HISTORY
-                MonteCarloParticleStatus status = this->boundaryCondition->apply(particle);
+                ParticleStatus status = this->boundaryCondition->apply(particle);
                 this->physics->onBoundaryResult(particle, status, functionality.boundaryCrossing && this->boundaryCondition->isEscape(status));
-                if(status == MonteCarloParticleStatus::REFLECT)
+                if(status == ParticleStatus::REFLECT)
                 {
 #ifdef STORM_WITH_TRACING_HISTORY
                     particle.markLastHistoryReflected(preReflectLoc, preReflectVel);
@@ -260,7 +267,7 @@ MonteCarloManager<T, Grid, Physics>::ApplyTransportEvent(MCParticle &particle,
                     particle.location = (1 - MONTECARLO_EPSILON) * particle.location + MONTECARLO_EPSILON * this->grid.GetMeshPoint(particle.cellIndex);
                     return TransportEventAction::Continue;
                 }
-                else if(status == MonteCarloParticleStatus::REMOVE)
+                else if(status == ParticleStatus::REMOVE)
                 {
                     stepData.leavingCount++;
                     this->allStepsCounter += particle.steps;
@@ -331,20 +338,20 @@ MonteCarloManager<T, Grid, Physics>::ApplyTransportEvent(MCParticle &particle,
             return TransportEventAction::Finished;
         }
     }
-    else if(functionality.change == MonteCarloParticleStatus::REMOVE)
+    else if(functionality.change == ParticleStatus::REMOVE)
     {
         this->allStepsCounter += particle.steps;
         this->localDecrementAmount += 1;
         return TransportEventAction::Finished;
     }
-    else if(functionality.change == MonteCarloParticleStatus::DONE)
+    else if(functionality.change == ParticleStatus::DONE)
     {
         stepData.remaining.push_back(particle);
         this->allStepsCounter += particle.steps;
         this->localDecrementAmount += 1;
         return TransportEventAction::Finished;
     }
-    else if(functionality.change == MonteCarloParticleStatus::NO_CELL_MOVE)
+    else if(functionality.change == ParticleStatus::NO_CELL_MOVE)
     {
         return TransportEventAction::Continue;
     }
@@ -523,9 +530,9 @@ void MonteCarloManager<T, Grid, Physics>::ApplyWaveCompletions(wave::CompletedBa
         }
     };
 
-    auto processFallbacks = [this, &stepData, &context, &bounced, &ensureHostIdentity](const wave::CompletedTransportSpan<T> span)
+    auto processFallbacks = [this, &stepData, &context, &bounced, &ensureHostIdentity](const wave::HostView<wave::CompletedTransport<T>> transports)
     {
-        for(const wave::CompletedTransport<T> &transported : span)
+        for(const wave::CompletedTransport<T> &transported : transports)
         {
             if(transported.result.error != wave::TransportError::HostFallback)
             {
@@ -537,8 +544,8 @@ void MonteCarloManager<T, Grid, Physics>::ApplyWaveCompletions(wave::CompletedBa
             MCParticle particle = transported.particle;
             ensureHostIdentity(particle);
             std::vector<MCParticle> particlesToAdd;
-            MonteCarloFunctionality functionality = this->physics->step(particle, particlesToAdd);
-            if(functionality.change == MonteCarloParticleStatus::NO_CELL_MOVE or
+            StepResult functionality = this->physics->step(particle, particlesToAdd);
+            if(functionality.change == ParticleStatus::NO_CELL_MOVE or
                this->ApplyTransportEvent(particle, functionality, stepData, context) == TransportEventAction::Continue)
             {
                 bounced.push_back(std::move(particle));
@@ -553,9 +560,9 @@ void MonteCarloManager<T, Grid, Physics>::ApplyWaveCompletions(wave::CompletedBa
         }
     };
 
-    auto processOrdinary = [this, &stepData, &context, &bounced, &ensureHostIdentity](const wave::CompletedTransportSpan<T> span)
+    auto processOrdinary = [this, &stepData, &context, &bounced, &ensureHostIdentity](const wave::HostView<wave::CompletedTransport<T>> transports)
     {
-        for(const wave::CompletedTransport<T> &transported : span)
+        for(const wave::CompletedTransport<T> &transported : transports)
         {
             if(transported.result.error != wave::TransportError::None)
             {
@@ -568,7 +575,7 @@ void MonteCarloManager<T, Grid, Physics>::ApplyWaveCompletions(wave::CompletedBa
 
             MCParticle particle = transported.particle;
             ensureHostIdentity(particle);
-            if(transported.result.step.change == MonteCarloParticleStatus::NO_CELL_MOVE or
+            if(transported.result.step.change == ParticleStatus::NO_CELL_MOVE or
                this->ApplyTransportEvent(particle, transported.result.step, stepData, context) == TransportEventAction::Continue)
             {
                 bounced.push_back(std::move(particle));
@@ -603,7 +610,7 @@ void MonteCarloManager<T, Grid, Physics>::DrainDeviceCensus(MonteCarloStepFinalD
     stepData.remaining.reserve(stepData.remaining.size() + census.census.size());
     for(std::size_t i = 0; i < census.census.size(); ++i)
     {
-        MCParticle particle = census.census.packets[i];
+        MCParticle particle = census.census[i];
         if(particle.id == std::numeric_limits<particle_id_t>::max())
         {
 #ifdef STORM_WITH_MPI
@@ -826,11 +833,11 @@ bool MonteCarloManager<T, Grid, Physics>::HandleAll(MonteCarloStepFinalData &ste
                     }
 #endif // STORM_DEBUG
 
-                    MonteCarloFunctionality functionality = this->physics->step(particle, particlesToAdd);
+                    StepResult functionality = this->physics->step(particle, particlesToAdd);
 
 #ifdef STORM_DEBUG
-                    if(__builtin_expect(functionality.change != MonteCarloParticleStatus::REMOVE &&
-                                            functionality.change != MonteCarloParticleStatus::CELL_MOVE &&
+                    if(__builtin_expect(functionality.change != ParticleStatus::REMOVE &&
+                                            functionality.change != ParticleStatus::CELL_MOVE &&
                                             this->grid.IsPointOutsideBox(particle.location),
                                         0))
                     {
@@ -842,7 +849,7 @@ bool MonteCarloManager<T, Grid, Physics>::HandleAll(MonteCarloStepFinalData &ste
                         STORMError eo("MonteCarloManager: physics step moved particle outside the box");
                         eo.addEntry("Rank", this->rankWorld);
                         eo.addEntry("Particle after step", particle);
-                        eo.addEntry("Functionality", MonteCarloParticleStatusToString(functionality.change));
+                        eo.addEntry("Functionality", ParticleStatusToString(functionality.change));
                         eo.addEntry("Next cell index", functionality.nextCellIndex);
                         eo.addEntry("Location before step", beforeStepLocation);
                         eo.addEntry("Velocity before step", beforeStepVelocity);

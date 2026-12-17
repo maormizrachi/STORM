@@ -110,7 +110,7 @@ int main(int argc, char **argv)
 #endif
         // The initial radiation is a 0.01 keV Planck spectrum, not the
         // opacity-weighted spectrum used for thermal material emission.
-        manager.getParticles() = physics->sourceProcess_->generateInitialParticles(4);
+        manager.getParticles() = physics->generateInitialParticles(4);
         for(STORM::Particle<Vector3D> &packet : manager.getParticles())
         {
             packet.frequency = bc->BlackbodyEnergy(.01);

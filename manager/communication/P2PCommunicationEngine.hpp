@@ -118,6 +118,7 @@ public:
         }
         return false;
     }
+    
     void Send(rank_t destination, const MCParticle &particle) override
     {
         if(!buffers)
